@@ -14,7 +14,7 @@ use crate::workspace::{self, WorkspaceError, WorkspaceGraph};
 const JSON_PREFIX: &str = "PERF_GATE_JSON:";
 const DEFAULT_BASELINE_ROUNDS: usize = 7;
 const MIN_REGRESSION_DELTA_US: f64 = 5.0;
-pub(crate) const PERF_GATE_PACKAGES: [&str; 10] = [
+pub(crate) const PERF_GATE_PACKAGES: [&str; 11] = [
     "ui",
     "widget",
     "widget_candlestick",
@@ -25,6 +25,7 @@ pub(crate) const PERF_GATE_PACKAGES: [&str; 10] = [
     "widget_perpetual_metrics",
     "widget_volume_heatmap",
     "kytrix",
+    "kytrix_client",
 ];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -216,24 +217,7 @@ pub fn run(root: &Path, options: &PerfGateOptions) -> Result<PerfGateReport, Per
                 )));
             }
         }
-        match &mut combined_report {
-            None => combined_report = Some(pkg_report),
-            Some(acc) => {
-                if pkg_report.backend != acc.backend {
-                    return Err(PerfGateError::InvalidReport(format!(
-                        "inconsistent backend across packages: `{}` vs `{}` (package `{pkg}`)",
-                        acc.backend, pkg_report.backend
-                    )));
-                }
-                if pkg_report.profile != acc.profile {
-                    return Err(PerfGateError::InvalidReport(format!(
-                        "inconsistent profile across packages: `{}` vs `{}` (package `{pkg}`)",
-                        acc.profile, pkg_report.profile
-                    )));
-                }
-                acc.metrics.extend(pkg_report.metrics);
-            }
-        }
+        merge_pkg_report(&mut combined_report, pkg, pkg_report)?;
     }
     let report = combined_report.ok_or(PerfGateError::MissingPayload)?;
     validate_report(&report)?;
@@ -278,6 +262,34 @@ pub fn run(root: &Path, options: &PerfGateOptions) -> Result<PerfGateReport, Per
     }
 
     Ok(report)
+}
+
+pub(crate) fn merge_pkg_report(
+    combined: &mut Option<PerfGateReport>,
+    pkg: &str,
+    pkg_report: PerfGateReport,
+) -> Result<(), PerfGateError> {
+    match combined {
+        None => *combined = Some(pkg_report),
+        Some(acc) => {
+            if acc.backend == "none" {
+                acc.backend = pkg_report.backend;
+            } else if pkg_report.backend != "none" && pkg_report.backend != acc.backend {
+                return Err(PerfGateError::InvalidReport(format!(
+                    "inconsistent backend across packages: `{}` vs `{}` (package `{pkg}`)",
+                    acc.backend, pkg_report.backend
+                )));
+            }
+            if pkg_report.profile != acc.profile {
+                return Err(PerfGateError::InvalidReport(format!(
+                    "inconsistent profile across packages: `{}` vs `{}` (package `{pkg}`)",
+                    acc.profile, pkg_report.profile
+                )));
+            }
+            acc.metrics.extend(pkg_report.metrics);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_rounds(options: &PerfGateOptions) -> Result<usize, PerfGateError> {

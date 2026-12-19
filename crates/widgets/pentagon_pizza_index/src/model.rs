@@ -1,11 +1,8 @@
-use std::{
-    fmt,
-    time::{Duration, Instant},
-};
+use std::fmt;
 
-use data_core::{error::LocalizedError as _, time::UnixMillis};
+use data_core::{error::LocalizedError as _, stream::StreamCloseReason};
 use i18n::t;
-use kytrix_model::{domains::PentagonPizzaIndex, error::KytrixError};
+use kytrix_model::{domains::PentagonPizzaIndexSnapshot, error::KytrixError};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
@@ -13,8 +10,6 @@ use widget::{
     services::LanguageState,
     status::{FailureSpec, LocalizedText, NoticeSpec},
 };
-
-pub const REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum DefconLevel {
@@ -106,20 +101,18 @@ pub struct PentagonPizzaReading {
 }
 
 impl PentagonPizzaReading {
-    pub fn from_model(index: PentagonPizzaIndex) -> Result<Self, PizzaDataError> {
-        if index.observed_at == UnixMillis::ZERO {
+    pub fn from_model(index: PentagonPizzaIndexSnapshot) -> Result<Self, PizzaDataError> {
+        if index.observed_at_ms.as_i64() <= 0 {
             return Err(PizzaDataError::MissingObservation);
         }
-        let level = u8::try_from(index.defcon_level)
-            .ok()
-            .and_then(DefconLevel::from_number)
-            .ok_or(PizzaDataError::UnknownLevel {
+        let level =
+            DefconLevel::from_number(index.defcon_level).ok_or(PizzaDataError::UnknownLevel {
                 level: index.defcon_level,
             })?;
         Ok(Self {
             level,
-            observed_at: index.observed_at.as_i64(),
-            published_at: index.timestamp.as_i64(),
+            observed_at: index.observed_at_ms.as_i64(),
+            published_at: index.updated_at_ms.as_i64(),
         })
     }
 }
@@ -128,7 +121,6 @@ impl PentagonPizzaReading {
 pub struct PentagonPizzaWarm {
     pub account_id: SmolStr,
     pub reading: PentagonPizzaReading,
-    pub next_refresh_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -136,7 +128,7 @@ pub enum PizzaDataError {
     #[error("the Pentagon Pizza Index has not observed a point yet")]
     MissingObservation,
     #[error("the Pentagon Pizza Index published the unknown level {level}")]
-    UnknownLevel { level: u32 },
+    UnknownLevel { level: u8 },
 }
 
 impl PizzaDataError {
@@ -167,6 +159,8 @@ pub enum PentagonPizzaError {
     Unavailable,
     #[error("the Pentagon Pizza Index request failed: {0}")]
     Service(KytrixError),
+    #[error("the Pentagon Pizza Index stream closed: {0:?}")]
+    StreamClosed(StreamCloseReason),
     #[error("the Pentagon Pizza Index answer was invalid: {0}")]
     Data(#[from] PizzaDataError),
 }
@@ -180,12 +174,26 @@ impl From<KytrixError> for PentagonPizzaError {
     }
 }
 
+impl From<StreamCloseReason> for PentagonPizzaError {
+    fn from(reason: StreamCloseReason) -> Self {
+        match reason {
+            StreamCloseReason::Authentication => Self::Service(KytrixError::Authentication),
+            StreamCloseReason::EntitlementRequired => Self::EntitlementRequired,
+            other => Self::StreamClosed(other),
+        }
+    }
+}
+
 impl PentagonPizzaError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::EntitlementRequired => "entitlement_required",
             Self::Unavailable => "unavailable",
             Self::Data(data) => data.code(),
+            Self::StreamClosed(reason) => {
+                let key = reason.i18n_key();
+                key.strip_prefix("error.stream.").unwrap_or(key)
+            }
             Self::Service(service) => {
                 let key = service.i18n_key();
                 key.strip_prefix("error.kytrix.").unwrap_or(key)
@@ -207,6 +215,7 @@ impl PentagonPizzaError {
             }
             Self::Unavailable => lang.text("error.pentagon_pizza_index.unavailable"),
             Self::Data(data) => data.localized_message(lang),
+            Self::StreamClosed(reason) => lang.text(reason.i18n_key()),
             Self::Service(service) => localize_kytrix_error(service, lang),
         }
     }
@@ -288,17 +297,4 @@ pub fn format_utc_offset(offset: UtcOffset) -> SmolStr {
         hours.unsigned_abs(),
         minutes.unsigned_abs()
     )
-}
-
-pub fn format_countdown(remaining_secs: u64) -> SmolStr {
-    if remaining_secs >= 3600 {
-        let hours = remaining_secs / 3600;
-        let minutes = (remaining_secs % 3600).div_ceil(60);
-        format_smolstr!("{hours}h{minutes:02}m")
-    } else if remaining_secs > 60 {
-        let minutes = remaining_secs.div_ceil(60);
-        format_smolstr!("{minutes}m")
-    } else {
-        format_smolstr!("{remaining_secs}s")
-    }
 }

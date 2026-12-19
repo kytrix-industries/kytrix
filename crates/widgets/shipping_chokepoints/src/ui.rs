@@ -614,9 +614,9 @@ pub fn render_hover_card(
 
     let card_w = HOVER_CARD_WIDTH_PX.min((vw - 16.0).max(160.0));
     let natural_h = HOVER_CARD_PADDING_Y_PX * 2.0
-        + HOVER_SINGLE_ROW_HEIGHT_PX * 14.0
+        + HOVER_SINGLE_ROW_HEIGHT_PX * 9.0
         + HOVER_STACKED_ROW_HEIGHT_PX * 2.0
-        + HOVER_ROW_GAP_PX * 15.0;
+        + HOVER_ROW_GAP_PX * 10.0;
     let card_h = natural_h.min((vh - 16.0).max(80.0));
 
     let left = if anchor[0] + HOVER_CARD_MARGIN_PX + card_w <= vw - 6.0 {
@@ -636,7 +636,7 @@ pub fn render_hover_card(
         .animate_enter(false)
         .open_anchored(ctx, stage.map_root, |ctx, card| {
             for (index, (label, value)) in rows.into_iter().enumerate() {
-                let is_stacked = index >= 14;
+                let is_stacked = index >= 9;
                 if is_stacked {
                     let row = ctx.mount_box(
                         card,

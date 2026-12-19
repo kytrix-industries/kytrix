@@ -2,10 +2,10 @@ use std::sync::{Arc, OnceLock, mpsc::Sender};
 
 use ahash::AHashMap;
 use bytes::Bytes;
-use config::schema::{AccountMeta, AccountWalletKind, AppConfig};
-use i18n::locale::Locale;
+use config::schema::{AccountMeta, AppConfig, LinkedAccountMeta};
+use i18n::translate::Translate;
 use kytrix_model::session::{
-    AccountIdentity, AuthSessionState, EntitlementValue, PlanCode, WalletKind,
+    AccountIdentity, AuthSessionState, OAuthProvider, PlanCode, PlanFeatures,
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
@@ -20,6 +20,7 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, px},
     resources::{DecodedImage, ImageContent, ImageFit, ResourceId, ResourceManager},
     style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, TextRole},
     tree::NodeId,
 };
@@ -35,7 +36,6 @@ const AVATAR_RESOURCE_BASE: u32 = 500_000;
 pub enum AccountAction {
     StartSignIn,
     CancelSignIn,
-    CopyWalletAddress(SmolStr),
     OpenDashboard,
     RequestSignOut,
     ConfirmSignOut,
@@ -44,7 +44,6 @@ pub enum AccountAction {
 #[derive(Default)]
 pub(super) struct AccountState {
     pub error: Option<SmolStr>,
-    pub copied_address: bool,
     pub login_cancelled: bool,
     pub dashboard_loading: bool,
     pub sign_out_pending: bool,
@@ -109,23 +108,41 @@ impl AvatarImageCache {
     }
 }
 
-pub fn shorten_wallet_address(kind: WalletKind, addr: &str) -> SmolStr {
-    let prefix_len = match kind {
-        WalletKind::Ethereum => 10,
-        WalletKind::Solana => 8,
-    };
-    let suffix_len = 8;
-    let total_chars = addr.chars().count();
-    if total_chars <= prefix_len + suffix_len + 3 {
-        return SmolStr::new(addr);
+pub(crate) fn account_meta_from_identity(identity: &AccountIdentity) -> AccountMeta {
+    AccountMeta {
+        user_id: identity.user_id.clone(),
+        display_name: identity.display_name.clone(),
+        plan: SmolStr::new_static(identity.plan.as_str()),
+        identities: identity
+            .identities
+            .iter()
+            .map(|id| LinkedAccountMeta {
+                provider: SmolStr::new_static(id.provider.as_str()),
+                display_handle: id.display_handle.clone(),
+            })
+            .collect(),
     }
-    let prefix: String = addr.chars().take(prefix_len).collect();
-    let suffix: String = addr
-        .chars()
-        .skip(total_chars - suffix_len)
-        .take(suffix_len)
-        .collect();
-    format_smolstr!("{prefix}...{suffix}")
+}
+
+pub(super) fn display_name_or_id(identity: &AccountIdentity) -> SmolStr {
+    let trimmed = identity.display_name.trim();
+    if trimmed.is_empty() {
+        identity.user_id.clone()
+    } else {
+        identity.display_name.clone()
+    }
+}
+
+pub(super) fn oauth_provider_label(provider: OAuthProvider, tr: &Translate) -> SmolStr {
+    let key = match provider {
+        OAuthProvider::Google => "shell.settings.oauth_providers.google",
+        OAuthProvider::GitHub => "shell.settings.oauth_providers.github",
+        OAuthProvider::Microsoft => "shell.settings.oauth_providers.microsoft",
+        OAuthProvider::Telegram => "shell.settings.oauth_providers.telegram",
+        OAuthProvider::Discord => "shell.settings.oauth_providers.discord",
+        OAuthProvider::X => "shell.settings.oauth_providers.x",
+    };
+    tr.text(key)
 }
 
 fn json_escape_string(input: &str) -> String {
@@ -188,27 +205,17 @@ pub(super) fn plan_badge(plan: PlanCode) -> (SmolStr, BadgeTone) {
     }
 }
 
-fn chain_badge(kind: WalletKind) -> (SmolStr, BadgeTone) {
-    match kind {
-        WalletKind::Ethereum => (SmolStr::new_static("ETH"), BadgeTone::Info),
-        WalletKind::Solana => (SmolStr::new_static("SOL"), BadgeTone::Success),
-    }
-}
-
-fn wallet_monogram(addr: &str) -> SmolStr {
-    let trimmed = addr.strip_prefix("0x").unwrap_or(addr);
-    let chars: String = trimmed.chars().take(2).collect();
+fn identity_monogram(identity: &AccountIdentity) -> SmolStr {
+    let source = if identity.display_name.trim().is_empty() {
+        identity.user_id.as_str()
+    } else {
+        identity.display_name.trim()
+    };
+    let chars: String = source.chars().take(2).collect();
     if chars.is_empty() {
         SmolStr::new_static("KX")
     } else {
         SmolStr::new(chars.to_ascii_uppercase())
-    }
-}
-
-fn to_account_wallet_kind(kind: WalletKind) -> AccountWalletKind {
-    match kind {
-        WalletKind::Ethereum => AccountWalletKind::Ethereum,
-        WalletKind::Solana => AccountWalletKind::Solana,
     }
 }
 
@@ -260,11 +267,9 @@ pub(super) fn mount_avatar_circle(
 ) -> NodeId {
     let radius = ui.theme.radius.pill;
     let raster_dim = (size_px.round().max(16.0) as u32).saturating_mul(2);
-    if let Some((resource_id, image)) = cache.avatar_for(
-        identity.wallet_address.as_str(),
-        cfg.avatar.as_deref(),
-        raster_dim,
-    ) {
+    if let Some((resource_id, image)) =
+        cache.avatar_for(identity.user_id.as_str(), cfg.avatar.as_deref(), raster_dim)
+    {
         let content = ImageContent::new(resource_id, image).with_fit(ImageFit::Cover);
         return ui.mount_image(
             parent,
@@ -290,7 +295,7 @@ pub(super) fn mount_avatar_circle(
     );
     ui.mount_text(
         badge,
-        wallet_monogram(identity.wallet_address.as_str()),
+        identity_monogram(identity),
         if size_px >= 40.0 {
             TextRole::PanelTitle
         } else {
@@ -308,7 +313,7 @@ pub(super) fn apply_action(
     sub_modal: &mut Option<SubModal>,
     ctx: &SettingsContext<'_>,
     async_tx: &Sender<AsyncResult>,
-    events: &mut Vec<SettingsEvent>,
+    _events: &mut Vec<SettingsEvent>,
 ) {
     match action {
         AccountAction::StartSignIn => {
@@ -326,13 +331,8 @@ pub(super) fn apply_action(
                         });
                         match completion.await {
                             Ok(identity) => {
-                                let svg =
-                                    generate_gaze_avatar_svg(identity.wallet_address.as_str());
-                                let meta = AccountMeta {
-                                    user_id: identity.user_id.clone(),
-                                    wallet_address: identity.wallet_address.clone(),
-                                    wallet_kind: to_account_wallet_kind(identity.wallet_kind),
-                                };
+                                let svg = generate_gaze_avatar_svg(identity.user_id.as_str());
+                                let meta = account_meta_from_identity(&identity);
                                 let avatar_opt = (!svg.is_empty()).then_some(svg);
                                 let _ = config.update(|cfg| {
                                     cfg.account = Some(meta);
@@ -363,10 +363,6 @@ pub(super) fn apply_action(
                 *sub_modal = None;
             }
         }
-        AccountAction::CopyWalletAddress(addr) => {
-            state.copied_address = true;
-            events.push(SettingsEvent::CopyClipboard(addr));
-        }
         AccountAction::OpenDashboard => {
             if state.dashboard_loading {
                 return;
@@ -392,7 +388,6 @@ pub(super) fn apply_action(
                 return;
             }
             state.sign_out_pending = true;
-            state.copied_address = false;
             *sub_modal = None;
             let auth = Arc::clone(&ctx.services.auth);
             let config = Arc::clone(&ctx.services.config);
@@ -565,62 +560,101 @@ fn mount_signed_in_panel(
         LayoutStyle::default()
             .column()
             .flex_grow(1.0)
+            .min_width(px(0.0))
             .gap(px(0.0), sp.xs),
         VisualStyle::default(),
     );
-    let badge_row = ui.mount_box(
+    let title_row = ui.mount_box(
         info_col,
         LayoutStyle::default()
             .row()
+            .width_percent(1.0)
             .align_center()
             .gap(sp.sm, px(0.0)),
         VisualStyle::default(),
     );
-    let (chain_label, chain_tone) = chain_badge(identity.wallet_kind);
-    Badge::new(chain_label)
-        .tone(chain_tone)
-        .mount(ui, badge_row);
+    let title_style = ui
+        .theme
+        .text_style(TextRole::SectionTitle, ui.theme.palette.text_primary)
+        .with_wrap(TextWrap::NoWrap)
+        .with_overflow(TextOverflow::Ellipsis)
+        .with_max_lines(Some(1));
+    ui.mount_text_styled(
+        title_row,
+        display_name_or_id(identity),
+        title_style,
+        LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+    );
 
     let effective_plan = entitlements.map_or(identity.plan, |ent| ent.plan);
     let (plan_label, plan_tone) = plan_badge(effective_plan);
-    Badge::new(plan_label).tone(plan_tone).mount(ui, badge_row);
+    Badge::new(plan_label).tone(plan_tone).mount(ui, title_row);
 
-    ui.mount_text(
-        info_col,
-        shorten_wallet_address(identity.wallet_kind, identity.wallet_address.as_str()),
-        TextRole::SectionTitle,
-        ui.theme.palette.text_primary,
-        LayoutStyle::default(),
+    if !identity.display_name.trim().is_empty() {
+        let id_style = ui
+            .theme
+            .text_style(TextRole::Meta, ui.theme.palette.text_muted)
+            .with_wrap(TextWrap::NoWrap)
+            .with_overflow(TextOverflow::Ellipsis)
+            .with_max_lines(Some(1));
+        ui.mount_text_styled(
+            info_col,
+            identity.user_id.clone(),
+            id_style,
+            LayoutStyle::default().width_percent(1.0),
+        );
+    }
+
+    Separator::horizontal().mount(ui, profile_card);
+
+    let linked_col = ui.mount_box(
+        profile_card,
+        LayoutStyle::default()
+            .column()
+            .width_percent(1.0)
+            .gap(px(0.0), sp.xs),
+        VisualStyle::default(),
     );
     ui.mount_text(
-        info_col,
-        identity.wallet_address.clone(),
-        TextRole::Code,
-        ui.theme.palette.text_muted,
+        linked_col,
+        tr.text("shell.settings.linked_accounts"),
+        TextRole::Meta,
+        ui.theme.palette.text_secondary,
         LayoutStyle::default(),
     );
-
-    let copy_label = if state.copied_address {
-        tr.text("shell.settings.copied")
+    if identity.identities.is_empty() {
+        ui.mount_text(
+            linked_col,
+            tr.text("shell.settings.no_linked_accounts"),
+            TextRole::Meta,
+            ui.theme.palette.text_muted,
+            LayoutStyle::default(),
+        );
     } else {
-        tr.text("shell.settings.copy_address")
-    };
-    let copy_addr = identity.wallet_address.clone();
-    let copy_actions = actions.clone();
-    Button::new(copy_label)
-        .tone(ButtonTone::Default)
-        .size(ControlSize::Sm)
-        .leading_icon(if state.copied_address {
-            IconName::Check
-        } else {
-            IconName::Copy
-        })
-        .mount_with(ui, top_row, move || {
-            push_action(
-                &copy_actions,
-                SettingsAction::Account(AccountAction::CopyWalletAddress(copy_addr.clone())),
-            );
-        });
+        let badges_wrap = ui.mount_box(
+            linked_col,
+            LayoutStyle::default()
+                .row()
+                .wrap()
+                .width_percent(1.0)
+                .align_center()
+                .gap(sp.xs, sp.xs),
+            VisualStyle::default(),
+        );
+        for linked in &identity.identities {
+            let provider_label = oauth_provider_label(linked.provider, tr);
+            let label = match linked.display_handle.as_deref().map(str::trim) {
+                Some(handle) if !handle.is_empty() => {
+                    format_smolstr!("{provider_label}: {handle}")
+                }
+                _ => provider_label,
+            };
+            Badge::new(label)
+                .tone(BadgeTone::Neutral)
+                .tabular(false)
+                .mount(ui, badges_wrap);
+        }
+    }
 
     Separator::horizontal().mount(ui, profile_card);
 
@@ -674,114 +708,133 @@ fn mount_signed_in_panel(
         return;
     };
 
-    if !ent.catalog.is_empty() {
-        let mut features = ent.catalog.clone();
-        features.sort_by_key(|f| f.sort_order);
-        for (idx, feature) in features.iter().enumerate() {
-            if idx > 0 {
-                Separator::horizontal().mount(ui, ent_card);
-            }
-            let row = ui.mount_box(
-                ent_card,
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .align_center()
-                    .justify_between()
-                    .gap(sp.md, px(0.0)),
-                VisualStyle::default(),
-            );
-            let label_col = ui.mount_box(
-                row,
-                LayoutStyle::default()
-                    .column()
-                    .flex_grow(1.0)
-                    .gap(px(0.0), sp.xxs),
-                VisualStyle::default(),
-            );
-            let title = match tr.locale() {
-                Locale::En => feature.display_name_en.clone(),
-                Locale::ZhCn => {
-                    if feature.display_name_zh.is_empty() {
-                        feature.display_name_en.clone()
-                    } else {
-                        feature.display_name_zh.clone()
-                    }
-                }
-            };
-            ui.mount_text(
-                label_col,
-                title,
-                TextRole::ControlLabel,
-                ui.theme.palette.text_primary,
-                LayoutStyle::default(),
-            );
-            if !feature.description.is_empty() {
-                ui.mount_text(
-                    label_col,
-                    feature.description.clone(),
-                    TextRole::Meta,
-                    ui.theme.palette.text_muted,
-                    LayoutStyle::default(),
-                );
-            }
-            let (val_label, val_tone) = format_entitlement_value(
-                ent.values.get(&feature.key).copied(),
-                feature.unit.as_str(),
-                tr,
-            );
-            Badge::new(val_label).tone(val_tone).mount(ui, row);
+    for (idx, spec) in PLAN_FEATURE_SPECS.iter().enumerate() {
+        if idx > 0 {
+            Separator::horizontal().mount(ui, ent_card);
         }
-    } else if !ent.values.is_empty() {
-        for (idx, (key, value)) in ent.values.iter().enumerate() {
-            if idx > 0 {
-                Separator::horizontal().mount(ui, ent_card);
-            }
-            let row = ui.mount_box(
-                ent_card,
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .align_center()
-                    .justify_between(),
-                VisualStyle::default(),
-            );
-            ui.mount_text(
-                row,
-                key.clone(),
-                TextRole::ControlLabel,
-                ui.theme.palette.text_primary,
-                LayoutStyle::default(),
-            );
-            let (val_label, val_tone) = format_entitlement_value(Some(*value), "", tr);
-            Badge::new(val_label).tone(val_tone).mount(ui, row);
-        }
-    } else {
-        ui.mount_text(
+        let row = ui.mount_box(
             ent_card,
-            tr.text("window.account.plan_unavailable"),
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .align_center()
+                .justify_between()
+                .gap(sp.md, px(0.0)),
+            VisualStyle::default(),
+        );
+        let label_col = ui.mount_box(
+            row,
+            LayoutStyle::default()
+                .column()
+                .flex_grow(1.0)
+                .min_width(px(0.0))
+                .gap(px(0.0), sp.xxs),
+            VisualStyle::default(),
+        );
+        ui.mount_text(
+            label_col,
+            tr.text(spec.name_key),
+            TextRole::ControlLabel,
+            ui.theme.palette.text_primary,
+            LayoutStyle::default(),
+        );
+        ui.mount_text(
+            label_col,
+            tr.text(spec.desc_key),
             TextRole::Meta,
             ui.theme.palette.text_muted,
             LayoutStyle::default(),
         );
+        let (val_label, val_tone) = format_feature_value(&ent.features, spec.field, tr);
+        Badge::new(val_label).tone(val_tone).mount(ui, row);
     }
 }
 
-fn format_entitlement_value(
-    value: Option<EntitlementValue>,
-    unit: &str,
-    tr: &i18n::translate::Translate,
+#[derive(Clone, Copy)]
+enum FeatureField {
+    Bool(fn(&PlanFeatures) -> bool),
+    Limit(fn(&PlanFeatures) -> u32),
+}
+
+struct FeatureSpec {
+    name_key: &'static str,
+    desc_key: &'static str,
+    field: FeatureField,
+}
+
+const PLAN_FEATURE_SPECS: [FeatureSpec; 10] = [
+    FeatureSpec {
+        name_key: "shell.settings.features.news.name",
+        desc_key: "shell.settings.features.news.desc",
+        field: FeatureField::Bool(|f| f.news),
+    },
+    FeatureSpec {
+        name_key: "shell.settings.features.market_indices.name",
+        desc_key: "shell.settings.features.market_indices.desc",
+        field: FeatureField::Limit(|f| f.market_indices),
+    },
+    FeatureSpec {
+        name_key: "shell.settings.features.crypto_etf.name",
+        desc_key: "shell.settings.features.crypto_etf.desc",
+        field: FeatureField::Bool(|f| f.crypto_etf),
+    },
+    FeatureSpec {
+        name_key: "shell.settings.features.economic_calendar.name",
+        desc_key: "shell.settings.features.economic_calendar.desc",
+        field: FeatureField::Bool(|f| f.economic_calendar),
+    },
+    FeatureSpec {
+        name_key: "shell.settings.features.fear_and_greed.name",
+        desc_key: "shell.settings.features.fear_and_greed.desc",
+        field: FeatureField::Bool(|f| f.fear_and_greed),
+    },
+    FeatureSpec {
+        name_key: "shell.settings.features.pentagon_pizza_index.name",
+        desc_key: "shell.settings.features.pentagon_pizza_index.desc",
+        field: FeatureField::Bool(|f| f.pentagon_pizza_index),
+    },
+    FeatureSpec {
+        name_key: "shell.settings.features.shipping_chokepoints.name",
+        desc_key: "shell.settings.features.shipping_chokepoints.desc",
+        field: FeatureField::Bool(|f| f.shipping_chokepoints),
+    },
+    FeatureSpec {
+        name_key: "shell.settings.features.ethereum_wallet.name",
+        desc_key: "shell.settings.features.ethereum_wallet.desc",
+        field: FeatureField::Limit(|f| f.ethereum_wallet),
+    },
+    FeatureSpec {
+        name_key: "shell.settings.features.solana_wallet.name",
+        desc_key: "shell.settings.features.solana_wallet.desc",
+        field: FeatureField::Limit(|f| f.solana_wallet),
+    },
+    FeatureSpec {
+        name_key: "shell.settings.features.x_feed.name",
+        desc_key: "shell.settings.features.x_feed.desc",
+        field: FeatureField::Limit(|f| f.x_feed),
+    },
+];
+
+fn format_feature_value(
+    features: &PlanFeatures,
+    field: FeatureField,
+    tr: &Translate,
 ) -> (SmolStr, BadgeTone) {
-    match value {
-        Some(EntitlementValue::Enabled(true)) => (tr.text("common.yes"), BadgeTone::Success),
-        Some(EntitlementValue::Enabled(false)) | None => (tr.text("common.no"), BadgeTone::Neutral),
-        Some(EntitlementValue::Limit(limit)) => {
-            let label = if unit.is_empty() {
-                format_smolstr!("{limit}")
+    match field {
+        FeatureField::Bool(get) => {
+            if get(features) {
+                (tr.text("common.yes"), BadgeTone::Success)
             } else {
-                format_smolstr!("{limit} {unit}")
-            };
-            (label, BadgeTone::Accent)
+                (tr.text("common.no"), BadgeTone::Neutral)
+            }
+        }
+        FeatureField::Limit(get) => {
+            let limit = get(features);
+            if limit == 0 {
+                (SmolStr::new_static("0"), BadgeTone::Neutral)
+            } else {
+                (format_smolstr!("{limit}"), BadgeTone::Accent)
+            }
         }
     }
 }

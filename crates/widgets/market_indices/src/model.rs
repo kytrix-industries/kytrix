@@ -4,7 +4,10 @@ use ahash::{AHashMap, AHashSet};
 use data_core::{error::LocalizedError as _, stream::StreamCloseReason, time::UnixMillis};
 use i18n::{locale::Locale, t};
 use kytrix_model::{
-    domains::{FinancialIndexTick, FinancialIndicesCatalog, LocalizedLabel},
+    domains::{
+        LocalizedLabel, MarketIndexQuote as ModelMarketIndexQuote,
+        MarketIndicesCatalog as ModelMarketIndicesCatalog,
+    },
     error::KytrixError,
     session::SessionEntitlements,
 };
@@ -173,7 +176,7 @@ impl MarketIndicesError {
     pub fn from_service(error: KytrixError, limit: Option<u32>) -> Self {
         match error {
             KytrixError::EntitlementRequired => Self::EntitlementRequired,
-            KytrixError::TopicLimitExceeded => Self::IndexLimit { limit },
+            KytrixError::QuotaExceeded => Self::IndexLimit { limit },
             other => Self::Service(other),
         }
     }
@@ -306,11 +309,19 @@ pub struct MarketIndexDescriptor {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MarketIndicesCatalog {
+    pub revision: u64,
     pub categories: Arc<[MarketIndexCategory]>,
     pub indices: Arc<[MarketIndexDescriptor]>,
 }
 
 impl MarketIndicesCatalog {
+    pub fn category_of(&self, topic: &MarketIndexTopic) -> Option<&str> {
+        self.indices
+            .iter()
+            .find(|descriptor| &descriptor.index.topic == topic)
+            .map(|descriptor| descriptor.category.as_str())
+    }
+
     pub fn descriptors_for(
         &self,
         category: Option<&SmolStr>,
@@ -370,44 +381,75 @@ pub enum MarketIndexDirection {
     Up,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MarketIndexQuote {
-    pub latest: u32,
-    pub open: u32,
+    pub last_price: f64,
+    pub open_price: f64,
+    pub high_price: f64,
+    pub low_price: f64,
+    pub prev_close_price: f64,
+    pub change_pct: f64,
     pub is_trading: bool,
     pub timestamp: UnixMillis,
 }
 
 impl MarketIndexQuote {
-    pub const fn change(self) -> i64 {
-        self.latest as i64 - self.open as i64
+    pub fn change(self) -> f64 {
+        let baseline = if self.prev_close_price > 0.0 {
+            self.prev_close_price
+        } else if self.open_price > 0.0 {
+            self.open_price
+        } else {
+            return 0.0;
+        };
+        self.last_price - baseline
     }
 
     pub fn change_percent(self) -> Option<f64> {
-        (self.open != 0).then(|| self.change() as f64 * 100.0 / f64::from(self.open))
+        (self.change_pct.is_finite()
+            && (self.prev_close_price > 0.0 || self.open_price > 0.0 || self.change_pct != 0.0))
+            .then_some(self.change_pct)
     }
 
-    pub const fn direction(self) -> MarketIndexDirection {
-        if self.latest < self.open {
+    pub fn direction(self) -> MarketIndexDirection {
+        let delta = self.change();
+        if delta < 0.0 {
             MarketIndexDirection::Down
-        } else if self.latest > self.open {
+        } else if delta > 0.0 {
+            MarketIndexDirection::Up
+        } else if self.change_pct < 0.0 {
+            MarketIndexDirection::Down
+        } else if self.change_pct > 0.0 {
             MarketIndexDirection::Up
         } else {
             MarketIndexDirection::Flat
         }
     }
 
-    pub const fn from_tick(tick: &FinancialIndexTick) -> Self {
-        Self {
-            latest: tick.last_cents,
-            open: tick.open_cents,
-            is_trading: tick.is_trading,
-            timestamp: tick.timestamp,
+    pub fn from_wire(tick: &ModelMarketIndexQuote) -> Option<Self> {
+        if !(tick.last_price.is_finite()
+            && tick.open_price.is_finite()
+            && tick.high_price.is_finite()
+            && tick.low_price.is_finite()
+            && tick.prev_close_price.is_finite()
+            && tick.change_pct.is_finite())
+        {
+            return None;
         }
+        Some(Self {
+            last_price: tick.last_price,
+            open_price: tick.open_price,
+            high_price: tick.high_price,
+            low_price: tick.low_price,
+            prev_close_price: tick.prev_close_price,
+            change_pct: tick.change_pct,
+            is_trading: tick.is_trading,
+            timestamp: tick.timestamp_ms,
+        })
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MarketIndicesWarm {
     pub account_id: SmolStr,
     pub catalog: Option<MarketIndicesCatalog>,
@@ -417,7 +459,7 @@ pub struct MarketIndicesWarm {
 }
 
 pub fn prepare_catalog(
-    manifest: FinancialIndicesCatalog,
+    manifest: ModelMarketIndicesCatalog,
 ) -> Result<MarketIndicesCatalog, MarketIndicesDataError> {
     if manifest.categories.len() > MAX_MANIFEST_CATEGORIES {
         return Err(MarketIndicesDataError::ManifestCapacity {
@@ -448,7 +490,6 @@ pub fn prepare_catalog(
     let mut index_codes = AHashSet::with_capacity(manifest.indices.len());
     let mut indices = Vec::with_capacity(manifest.indices.len());
     for index in manifest.indices {
-        validate_code(index.request_code.as_str())?;
         let topic = MarketIndexTopic::from_code(index.code.as_str()).ok_or(
             MarketIndicesDataError::Invalid(MarketIndicesInvalidReason::InvalidCode),
         )?;
@@ -478,6 +519,7 @@ pub fn prepare_catalog(
     }
 
     Ok(MarketIndicesCatalog {
+        revision: manifest.revision,
         categories: categories.into(),
         indices: indices.into(),
     })
@@ -530,35 +572,174 @@ pub fn reconcile_selection(
     (reconciled, changed)
 }
 
-pub fn extract_session_limit(state: &SessionEntitlements) -> u32 {
-    state.limit_for("financial_indices").unwrap_or(0)
+pub const fn extract_session_limit(state: &SessionEntitlements) -> u32 {
+    state.features.market_indices
 }
 
-pub fn format_price(cents: u32) -> SmolStr {
-    let major = cents / 100;
-    let minor = cents % 100;
-    format_smolstr!("{major}.{minor:02}")
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QuoteAssetClass {
+    FxNonJpy,
+    FxJpy,
+    Yield,
+    Crypto,
+    Standard,
 }
 
-pub fn format_signed_cents(cents: i64) -> SmolStr {
-    let magnitude = cents.unsigned_abs();
-    let major = magnitude / 100;
-    let minor = magnitude % 100;
-    let sign = if cents < 0 {
-        "-"
-    } else if cents > 0 {
-        "+"
+fn classify_asset(code: &str, category: Option<&str>) -> QuoteAssetClass {
+    let upper_code = code.to_ascii_uppercase();
+    if let Some(cat) = category {
+        let lower_cat = cat.to_ascii_lowercase();
+        if lower_cat.contains("fx") || lower_cat.contains("forex") || lower_cat.contains("currenc")
+        {
+            return if upper_code.contains("JPY") {
+                QuoteAssetClass::FxJpy
+            } else {
+                QuoteAssetClass::FxNonJpy
+            };
+        }
+        if lower_cat.contains("yield")
+            || lower_cat.contains("bond")
+            || lower_cat.contains("rate")
+            || lower_cat.contains("treasury")
+            || lower_cat.contains("fixed_income")
+        {
+            return QuoteAssetClass::Yield;
+        }
+        if lower_cat.contains("crypto") {
+            return QuoteAssetClass::Crypto;
+        }
+    }
+
+    if is_fx_code(&upper_code) {
+        return if upper_code.contains("JPY") {
+            QuoteAssetClass::FxJpy
+        } else {
+            QuoteAssetClass::FxNonJpy
+        };
+    }
+    if is_yield_code(&upper_code) {
+        return QuoteAssetClass::Yield;
+    }
+    QuoteAssetClass::Standard
+}
+
+fn is_fx_code(upper: &str) -> bool {
+    let clean: String = upper.chars().filter(char::is_ascii_alphabetic).collect();
+    if clean.len() != 6 {
+        return false;
+    }
+    const CURRENCIES: [&str; 12] = [
+        "USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "CNH", "CNY", "HKD", "SGD",
+    ];
+    let (base, quote) = clean.split_at(3);
+    CURRENCIES.contains(&base) && CURRENCIES.contains(&quote)
+}
+
+fn is_yield_code(upper: &str) -> bool {
+    if matches!(upper, "TNX" | "TYX" | "FVX" | "IRX") {
+        return true;
+    }
+    let has_tenor_suffix = upper.ends_with("Y") || upper.ends_with("YR");
+    let has_digit = upper.bytes().any(|b| b.is_ascii_digit());
+    has_tenor_suffix
+        && has_digit
+        && (upper.starts_with("US")
+            || upper.starts_with("DE")
+            || upper.starts_with("UK")
+            || upper.starts_with("GB")
+            || upper.starts_with("JP")
+            || upper.starts_with("CN")
+            || upper.starts_with("FR"))
+}
+
+fn inferred_precision(value: f64, min_decimals: usize, max_decimals: usize) -> usize {
+    if !value.is_finite() {
+        return min_decimals;
+    }
+    let scale = 10_f64.powi(max_decimals as i32);
+    let rounded = (value.abs() * scale).round() as u64;
+    let mut decimals = max_decimals;
+    let mut rem = rounded;
+    while decimals > min_decimals && rem.is_multiple_of(10) {
+        rem /= 10;
+        decimals -= 1;
+    }
+    decimals
+}
+
+pub fn price_decimals(code: &str, category: Option<&str>, value: f64) -> usize {
+    match classify_asset(code, category) {
+        QuoteAssetClass::FxNonJpy => 4,
+        QuoteAssetClass::FxJpy => 3,
+        QuoteAssetClass::Yield => inferred_precision(value, 3, 4),
+        QuoteAssetClass::Crypto => {
+            let abs_val = value.abs();
+            if abs_val > 0.0 && abs_val < 1.0 {
+                4
+            } else if abs_val > 0.0 && abs_val < 10.0 {
+                3
+            } else {
+                2
+            }
+        }
+        QuoteAssetClass::Standard => {
+            if value.abs() < 20.0 {
+                inferred_precision(value, 2, 4)
+            } else {
+                2
+            }
+        }
+    }
+}
+
+pub fn format_price(code: &str, category: Option<&str>, value: f64) -> SmolStr {
+    if !value.is_finite() {
+        return SmolStr::new_static("--");
+    }
+    let decimals = price_decimals(code, category, value);
+    let normalized = if value.abs() < 0.5 * 10_f64.powi(-(decimals as i32)) {
+        0.0
     } else {
-        ""
+        value
     };
-    format_smolstr!("{sign}{major}.{minor:02}")
+    format_smolstr!("{normalized:.decimals$}")
+}
+
+pub fn format_signed_change(
+    code: &str,
+    category: Option<&str>,
+    quote: MarketIndexQuote,
+) -> SmolStr {
+    let delta = quote.change();
+    if !delta.is_finite() {
+        return SmolStr::new_static("--");
+    }
+    let decimals = price_decimals(code, category, quote.last_price)
+        .max(inferred_precision(delta, 2, 4))
+        .min(4);
+    let threshold = 0.5 * 10_f64.powi(-(decimals as i32));
+    if delta.abs() < threshold {
+        return format_smolstr!("{:.decimals$}", 0.0);
+    }
+    if delta > 0.0 {
+        format_smolstr!("+{delta:.decimals$}")
+    } else {
+        format_smolstr!("{delta:.decimals$}")
+    }
 }
 
 pub fn format_percent(percent: Option<f64>) -> SmolStr {
     match percent {
-        Some(value) if value > 0.0 => format_smolstr!("+{value:.2}%"),
-        Some(value) => format_smolstr!("{value:.2}%"),
-        None => SmolStr::new_static("--"),
+        Some(value) if value.is_finite() => {
+            if value.abs() < 0.005 {
+                SmolStr::new_static("0.00%")
+            } else if value > 0.0 {
+                format_smolstr!("+{value:.2}%")
+            } else {
+                format_smolstr!("{value:.2}%")
+            }
+        }
+        _ => SmolStr::new_static("--"),
     }
 }
 

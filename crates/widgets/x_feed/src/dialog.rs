@@ -52,7 +52,7 @@ pub struct DialogRenderContext<'a> {
     pub stream_ready: bool,
     pub selections: Option<&'a SelectionData>,
     pub effective_limit: Option<usize>,
-    pub hints: &'a AHashMap<SmolStr, SmolStr>,
+    pub hints: &'a AHashMap<u64, SmolStr>,
     pub media: &'a AHashMap<SmolStr, MediaEntry>,
     pub fetching: bool,
     pub searching: bool,
@@ -807,13 +807,13 @@ impl ManageAccountsDialog {
 
             let account_label = selection_username(selection, state.hints)
                 .map(|name| format_smolstr!("@{name}"))
-                .unwrap_or_else(|| selection.x_user_id.clone());
+                .unwrap_or_else(|| format_smolstr!("{}", selection.x_user_id));
             let delete_a11y = t!(
                 state.lang.translate(),
                 "widget.x_feed.delete_account",
                 account = account_label
             );
-            let user_id = selection.x_user_id.clone();
+            let user_id = selection.x_user_id;
             let queue = Rc::clone(state.actions);
             let wake = state.dispatcher.clone();
             IconButton::new(IconName::Trash, delete_a11y)
@@ -821,9 +821,7 @@ impl ManageAccountsDialog {
                 .size(ControlSize::Xs)
                 .disabled(delete_disabled)
                 .mount_with(ctx, row, move || {
-                    queue
-                        .borrow_mut()
-                        .push(UiAction::DeleteAccount(user_id.clone()));
+                    queue.borrow_mut().push(UiAction::DeleteAccount(user_id));
                     wake.wake();
                 });
         });
@@ -1121,7 +1119,7 @@ impl ManageAccountsDialog {
             );
 
             let already_monitored = state.selections.is_some_and(|data| {
-                data.contains_user_id(profile.x_user_id.as_str())
+                data.contains_user_id(profile.x_user_id)
                     || data.contains_username(profile.username.as_str(), state.hints)
             });
             if already_monitored {
@@ -1138,6 +1136,7 @@ impl ManageAccountsDialog {
                     "widget.x_feed.add_search_result",
                     username = profile.username
                 );
+                let x_user_id = profile.x_user_id;
                 let username = profile.username.clone();
                 let queue = Rc::clone(state.actions);
                 let wake = state.dispatcher.clone();
@@ -1146,9 +1145,10 @@ impl ManageAccountsDialog {
                     .size(ControlSize::Sm)
                     .disabled(!can_add)
                     .mount_with(ctx, row, move || {
-                        queue
-                            .borrow_mut()
-                            .push(UiAction::AddAccount(username.clone()));
+                        queue.borrow_mut().push(UiAction::AddAccount {
+                            x_user_id,
+                            username: username.clone(),
+                        });
                         wake.wake();
                     });
             }

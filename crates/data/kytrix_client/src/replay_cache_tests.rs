@@ -1,447 +1,373 @@
-use std::collections::BTreeMap;
-
 use ahash::AHashSet;
 use data_core::time::UnixMillis;
 use kytrix_model::domains::{
-    FinancialIndexTick, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
+    CalendarDate, CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot,
+    MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource,
+    PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
 };
 use proptest::prelude::*;
 use smol_str::SmolStr;
 
-use crate::ws::replay_cache::{FinancialIndexCache, ShippingAreaState, ShippingSyncError};
+use crate::ws::{
+    codec::DecodedPushEvent,
+    protocol::SubscriptionTopic,
+    replay_cache::{NEWS_REPLAY_LIMIT, ReplayCache, ShippingAreaState, ShippingSyncError},
+};
 
-fn sample_ship(mmsi: u32, name: &str) -> ShippingShip {
+fn ts(ms: i64) -> UnixMillis {
+    UnixMillis::new(ms).expect("valid ts")
+}
+
+fn ship(mmsi: u32, name: &str) -> ShippingShip {
     ShippingShip {
         mmsi,
-        imo: 1000 + mmsi,
-        call_sign: SmolStr::new("CALL"),
         name: SmolStr::new(name),
-        destination: SmolStr::new("DEST"),
         ship_type: 70,
-        flag_mid: 235,
-        draught: 120,
-        dim_to_bow: 100,
-        dim_to_stern: 50,
-        dim_to_port: 15,
-        dim_to_starboard: 15,
-        eta_month: 6,
-        eta_day: 12,
-        eta_hour: 10,
-        eta_minute: 30,
-        static_updated_at: UnixMillis::new(1_700_000_000_000).expect("ts"),
+        flag: Some(SmolStr::new_static("US")),
+        destination: Some(SmolStr::new_static("PORT")),
+        imo: Some(1_000_000 + mmsi),
+        callsign: Some(SmolStr::new_static("CALL")),
+        length_m: Some(200),
+        width_m: Some(30),
+        static_updated_at_ms: ts(1_700_000_000_000),
     }
 }
 
-fn sample_pos(mmsi: u32, lat: i32, lon: i32) -> ShippingPosition {
+fn pos(mmsi: u32, lat: i32, lon: i32) -> ShippingPosition {
     ShippingPosition {
         mmsi,
-        latitude_microdeg: lat,
-        longitude_microdeg: lon,
-        sog: 125,
-        cog: 1800,
-        heading: 180,
-        nav_status: 0,
-        last_update: UnixMillis::new(1_700_000_000_000).expect("ts"),
+        lat_microdeg: lat,
+        lon_microdeg: lon,
+        heading: Some(90),
+        updated_at_ms: ts(1_700_000_000_000),
+    }
+}
+
+fn news_item(id: &str, ms: i64) -> NewsItem {
+    NewsItem {
+        id: SmolStr::new(id),
+        kind: NewsKind::General,
+        source: NewsSource::Telegram,
+        channel: Some(SmolStr::new_static("chan")),
+        title: None,
+        content: SmolStr::new(format!("content-{id}")),
+        url: None,
+        published_at_ms: ts(ms),
     }
 }
 
 #[test]
-fn shipping_area_state_keyframe_delta_gap_and_synthesis() {
+fn shipping_area_state_sync_and_seq_strictness() {
     let mut state = ShippingAreaState::new(ShippingArea::Hormuz);
     assert_eq!(state.area(), ShippingArea::Hormuz);
     assert!(state.synthesize_keyframe().is_none());
 
-    let delta_before_keyframe = ShippingUpdate {
+    let delta_no_kf = ShippingUpdate {
         area: ShippingArea::Hormuz,
         epoch: 1,
-        sequence: 2,
-        base: 1,
+        seq: 2,
+        base_seq: 1,
         keyframe: false,
-        ships: Vec::new(),
-        positions: Vec::new(),
-        removed: Vec::new(),
-        timestamp: UnixMillis::new(1000).expect("ts"),
+        ships: vec![],
+        positions: vec![pos(100, 1_000, 2_000)],
+        removed: vec![],
+        timestamp_ms: ts(1000),
     };
     assert_eq!(
-        state.apply(&delta_before_keyframe),
+        state.apply(&delta_no_kf),
         Err(ShippingSyncError::SequenceGap)
     );
 
-    let keyframe = ShippingUpdate {
+    let kf = ShippingUpdate {
         area: ShippingArea::Hormuz,
         epoch: 1,
-        sequence: 10,
-        base: 0,
+        seq: 10,
+        base_seq: 0,
         keyframe: true,
-        ships: vec![
-            sample_ship(300, "Charlie"),
-            sample_ship(100, "Alpha"),
-            sample_ship(200, "Beta"),
-        ],
-        positions: vec![
-            sample_pos(300, 26_000_000, 56_000_000),
-            sample_pos(100, 26_100_000, 56_100_000),
-            sample_pos(200, 26_200_000, 56_200_000),
-        ],
+        ships: vec![ship(100, "A"), ship(200, "B")],
+        positions: vec![pos(100, 10, 20), pos(200, 30, 40)],
         removed: vec![200],
-        timestamp: UnixMillis::new(2000).expect("ts"),
+        timestamp_ms: ts(2000),
     };
-    state.apply(&keyframe).expect("keyframe applies");
+    state.apply(&kf).unwrap();
+    let synth = state.synthesize_keyframe().unwrap();
+    assert_eq!(synth.seq, 10);
+    assert_eq!(synth.ships.len(), 1);
+    assert_eq!(synth.positions.len(), 1);
 
-    let synth = state.synthesize_keyframe().expect("synthesized keyframe");
-    assert!(synth.keyframe);
-    assert_eq!(synth.epoch, 1);
-    assert_eq!(synth.sequence, 10);
-    assert_eq!(synth.base, 0);
-    assert_eq!(
-        synth.ships.iter().map(|s| s.mmsi).collect::<Vec<_>>(),
-        vec![100, 300]
-    );
-    assert_eq!(
-        synth.positions.iter().map(|p| p.mmsi).collect::<Vec<_>>(),
-        vec![100, 300]
-    );
-
-    let delta_ok = ShippingUpdate {
+    let same_seq_delta = ShippingUpdate {
         area: ShippingArea::Hormuz,
         epoch: 1,
-        sequence: 11,
-        base: 10,
+        seq: 10,
+        base_seq: 10,
         keyframe: false,
-        ships: vec![sample_ship(150, "Mid")],
-        positions: vec![sample_pos(150, 26_500_000, 56_500_000)],
-        removed: vec![300],
-        timestamp: UnixMillis::new(3000).expect("ts"),
+        ships: vec![],
+        positions: vec![pos(100, 11, 21)],
+        removed: vec![],
+        timestamp_ms: ts(2500),
     };
-    state.apply(&delta_ok).expect("delta applies");
-    let synth2 = state
-        .synthesize_keyframe()
-        .expect("synthesized after delta");
-    assert_eq!(synth2.sequence, 11);
     assert_eq!(
-        synth2.ships.iter().map(|s| s.mmsi).collect::<Vec<_>>(),
-        vec![100, 150]
+        state.apply(&same_seq_delta),
+        Err(ShippingSyncError::SequenceGap)
     );
+    assert!(state.synthesize_keyframe().is_none());
+
+    state.apply(&kf).unwrap();
+    let lower_seq_delta = ShippingUpdate {
+        area: ShippingArea::Hormuz,
+        epoch: 1,
+        seq: 9,
+        base_seq: 10,
+        keyframe: false,
+        ships: vec![],
+        positions: vec![],
+        removed: vec![],
+        timestamp_ms: ts(2600),
+    };
     assert_eq!(
-        synth2.positions.iter().map(|p| p.mmsi).collect::<Vec<_>>(),
-        vec![100, 150]
+        state.apply(&lower_seq_delta),
+        Err(ShippingSyncError::SequenceGap)
     );
+
+    state.apply(&kf).unwrap();
+    let valid_delta = ShippingUpdate {
+        area: ShippingArea::Hormuz,
+        epoch: 1,
+        seq: 11,
+        base_seq: 10,
+        keyframe: false,
+        ships: vec![ship(300, "C")],
+        positions: vec![pos(300, 50, 60)],
+        removed: vec![100],
+        timestamp_ms: ts(3000),
+    };
+    state.apply(&valid_delta).unwrap();
+    let after = state.synthesize_keyframe().unwrap();
+    assert_eq!(after.seq, 11);
+    assert_eq!(after.ships.len(), 1);
+    assert_eq!(after.ships[0].mmsi, 300);
+    assert_eq!(after.positions[0].mmsi, 300);
 
     let wrong_epoch = ShippingUpdate {
         area: ShippingArea::Hormuz,
         epoch: 2,
-        sequence: 12,
-        base: 11,
+        seq: 12,
+        base_seq: 11,
         keyframe: false,
-        ships: Vec::new(),
-        positions: Vec::new(),
-        removed: Vec::new(),
-        timestamp: UnixMillis::new(4000).expect("ts"),
+        ships: vec![],
+        positions: vec![],
+        removed: vec![],
+        timestamp_ms: ts(3100),
     };
     assert_eq!(
         state.apply(&wrong_epoch),
         Err(ShippingSyncError::SequenceGap)
     );
-    assert!(state.synthesize_keyframe().is_none());
-
-    state.apply(&keyframe).expect("reinit");
-    let wrong_base = ShippingUpdate {
-        area: ShippingArea::Hormuz,
-        epoch: 1,
-        sequence: 12,
-        base: 9,
-        keyframe: false,
-        ships: Vec::new(),
-        positions: Vec::new(),
-        removed: Vec::new(),
-        timestamp: UnixMillis::new(4000).expect("ts"),
-    };
-    assert_eq!(
-        state.apply(&wrong_base),
-        Err(ShippingSyncError::SequenceGap)
-    );
-    assert!(state.synthesize_keyframe().is_none());
-
-    state.apply(&keyframe).expect("reinit 2");
-    let backward_seq = ShippingUpdate {
-        area: ShippingArea::Hormuz,
-        epoch: 1,
-        sequence: 9,
-        base: 10,
-        keyframe: false,
-        ships: Vec::new(),
-        positions: Vec::new(),
-        removed: Vec::new(),
-        timestamp: UnixMillis::new(4000).expect("ts"),
-    };
-    assert_eq!(
-        state.apply(&backward_seq),
-        Err(ShippingSyncError::SequenceGap)
-    );
-    assert!(state.synthesize_keyframe().is_none());
-
-    state.apply(&keyframe).expect("reinit 3");
     state.reset();
     assert!(state.synthesize_keyframe().is_none());
 }
 
 #[test]
-fn financial_index_cache_operations() {
-    let mut cache = FinancialIndexCache::new();
-    let tick_spx = FinancialIndexTick {
-        code: SmolStr::new_static("SPX"),
-        last_cents: 500_000,
-        open_cents: 499_000,
-        high_cents: 501_000,
-        low_cents: 498_000,
-        close_cents: 499_500,
-        is_trading: true,
-        timestamp: UnixMillis::new(1000).expect("ts"),
-    };
-    let tick_ndx = FinancialIndexTick {
-        code: SmolStr::new_static("NDX"),
-        last_cents: 1_800_000,
-        open_cents: 1_790_000,
-        high_cents: 1_810_000,
-        low_cents: 1_785_000,
-        close_cents: 1_795_000,
-        is_trading: false,
-        timestamp: UnixMillis::new(2000).expect("ts"),
-    };
+fn replay_cache_caches_all_domains_caps_news_and_retains_active_topics() {
+    let mut cache = ReplayCache::new();
+    assert!(cache.replay_news().is_none());
+    assert!(cache.crypto_etf().is_none());
+    assert!(cache.market_indices_catalog().is_none());
+    assert!(cache.economic_calendar().is_none());
+    assert!(cache.fear_and_greed().is_none());
+    assert!(cache.pentagon_pizza_index().is_none());
+    assert!(cache.market_index_quote("SPX").is_none());
+    assert!(cache.shipping_keyframe(ShippingArea::Hormuz).is_none());
 
-    cache.record(tick_spx.clone());
-    cache.record(tick_ndx.clone());
-    assert_eq!(cache.get("SPX"), Some(tick_spx.clone()));
-    assert_eq!(cache.get("NDX"), Some(tick_ndx));
-    assert_eq!(cache.get("MISSING"), None);
+    let initial_items: Vec<NewsItem> = (0..25)
+        .map(|i| news_item(&format!("id-{i}"), 1_700_000_000_000 + i))
+        .collect();
+    cache
+        .apply_push(&DecodedPushEvent::News(NewsEvent::Snapshot(initial_items)))
+        .unwrap();
+    let Some(NewsEvent::Snapshot(replayed)) = cache.replay_news() else {
+        panic!("expected news replay");
+    };
+    assert_eq!(replayed.len(), NEWS_REPLAY_LIMIT);
+    assert_eq!(replayed[0].id.as_str(), "id-5");
+    assert_eq!(replayed[19].id.as_str(), "id-24");
+
+    cache
+        .apply_push(&DecodedPushEvent::News(NewsEvent::Item(news_item(
+            "id-10",
+            1_700_000_000_100,
+        ))))
+        .unwrap();
+    cache
+        .apply_push(&DecodedPushEvent::News(NewsEvent::Item(news_item(
+            "id-25",
+            1_700_000_000_101,
+        ))))
+        .unwrap();
+    let Some(NewsEvent::Snapshot(replayed2)) = cache.replay_news() else {
+        panic!("expected news replay");
+    };
+    assert_eq!(replayed2.len(), NEWS_REPLAY_LIMIT);
+    assert_eq!(replayed2.last().unwrap().id.as_str(), "id-25");
+
+    cache
+        .apply_push(&DecodedPushEvent::CryptoEtf(CryptoEtfSnapshot {
+            assets: vec![],
+            updated_at_ms: ts(1000),
+        }))
+        .unwrap();
+    cache
+        .apply_push(&DecodedPushEvent::MarketIndicesCatalog(
+            MarketIndicesCatalog {
+                revision: 4,
+                categories: vec![],
+                indices: vec![],
+            },
+        ))
+        .unwrap();
+    cache
+        .apply_push(&DecodedPushEvent::EconomicCalendar(
+            EconomicCalendarSnapshot {
+                events: vec![],
+                updated_at_ms: ts(1000),
+            },
+        ))
+        .unwrap();
+    cache
+        .apply_push(&DecodedPushEvent::FearAndGreed(FearAndGreedSnapshot {
+            current: 50,
+            yesterday: None,
+            last_week: None,
+            last_month: None,
+            last_year: None,
+            yearly_high: None,
+            yearly_low: None,
+            updated_at_ms: ts(1000),
+        }))
+        .unwrap();
+    cache
+        .apply_push(&DecodedPushEvent::PentagonPizzaIndex(
+            PentagonPizzaIndexSnapshot {
+                defcon_level: 4,
+                observed_at_ms: ts(900),
+                updated_at_ms: ts(1000),
+            },
+        ))
+        .unwrap();
+    cache
+        .apply_push(&DecodedPushEvent::MarketIndexQuote(MarketIndexQuote {
+            code: SmolStr::new_static("SPX"),
+            last_price: 5000.0,
+            open_price: 4990.0,
+            high_price: 5010.0,
+            low_price: 4980.0,
+            prev_close_price: 4995.0,
+            change_pct: 0.1,
+            is_trading: true,
+            timestamp_ms: ts(1000),
+        }))
+        .unwrap();
+    cache
+        .apply_push(&DecodedPushEvent::MarketIndexQuote(MarketIndexQuote {
+            code: SmolStr::new_static("NDX"),
+            last_price: 18000.0,
+            open_price: 17990.0,
+            high_price: 18010.0,
+            low_price: 17980.0,
+            prev_close_price: 17995.0,
+            change_pct: 0.03,
+            is_trading: true,
+            timestamp_ms: ts(1000),
+        }))
+        .unwrap();
+    cache
+        .apply_shipping(&ShippingUpdate {
+            area: ShippingArea::Hormuz,
+            epoch: 1,
+            seq: 1,
+            base_seq: 0,
+            keyframe: true,
+            ships: vec![ship(1, "V")],
+            positions: vec![pos(1, 100, 200)],
+            removed: vec![],
+            timestamp_ms: ts(1000),
+        })
+        .unwrap();
+
+    assert!(cache.crypto_etf().is_some());
+    assert_eq!(cache.market_indices_catalog().unwrap().revision, 4);
+    assert!(cache.economic_calendar().is_some());
+    assert_eq!(cache.fear_and_greed().unwrap().current, 50);
+    assert_eq!(cache.pentagon_pizza_index().unwrap().defcon_level, 4);
+    assert!(cache.market_index_quote("SPX").is_some());
+    assert!(cache.shipping_keyframe(ShippingArea::Hormuz).is_some());
+
+    let _ = CalendarDate {
+        year: 2026,
+        month: 12,
+        day: 19,
+    };
 
     let mut active = AHashSet::new();
-    active.insert(SmolStr::new_static("SPX"));
-    cache.retain_codes(&active);
-    assert_eq!(cache.get("SPX"), Some(tick_spx));
-    assert_eq!(cache.get("NDX"), None);
+    active.insert(SubscriptionTopic::CryptoEtf);
+    active.insert(SubscriptionTopic::MarketIndex(SmolStr::new_static("SPX")));
+    cache.retain_topics(&active);
+
+    assert!(cache.crypto_etf().is_some());
+    assert!(cache.market_index_quote("SPX").is_some());
+    assert!(cache.market_index_quote("NDX").is_none());
+    assert!(cache.replay_news().is_none());
+    assert!(cache.market_indices_catalog().is_none());
+    assert!(cache.economic_calendar().is_none());
+    assert!(cache.fear_and_greed().is_none());
+    assert!(cache.pentagon_pizza_index().is_none());
+    assert!(cache.shipping_keyframe(ShippingArea::Hormuz).is_none());
 
     cache.clear();
-    assert_eq!(cache.get("SPX"), None);
+    assert!(cache.crypto_etf().is_none());
+    assert!(cache.market_index_quote("SPX").is_none());
 }
 
 proptest! {
     #[test]
-    fn prop_shipping_state_monotonic_deltas_and_keyframe_equivalence(
-        epoch in 1u64..10u64,
-        init_seq in 1u64..50u64,
-        init_mmsis in prop::collection::vec(1u32..40u32, 0..10),
-        steps in prop::collection::vec(
-            (0u64..5u64, prop::collection::vec(1u32..40u32, 0..5), prop::collection::vec(1u32..40u32, 0..5)),
-            1..15
-        ),
+    fn proptest_shipping_delta_strict_increasing(
+        start_seq in 1u64..1000u64,
+        deltas in prop::collection::vec(0u64..5u64, 1..20)
     ) {
         let mut state = ShippingAreaState::new(ShippingArea::Hormuz);
-        let mut expected = BTreeMap::new();
-        let mut ships = Vec::new();
-        let mut positions = Vec::new();
-        for &mmsi in &init_mmsis {
-            let ship = sample_ship(mmsi, "S");
-            let pos = sample_pos(mmsi, 26_000_000, 56_000_000);
-            expected.insert(mmsi, (ship.clone(), pos));
-            ships.push(ship);
-            positions.push(pos);
-        }
-
-        let keyframe = ShippingUpdate {
+        state.apply(&ShippingUpdate {
             area: ShippingArea::Hormuz,
-            epoch,
-            sequence: init_seq,
-            base: 0,
+            epoch: 1,
+            seq: start_seq,
+            base_seq: 0,
             keyframe: true,
-            ships,
-            positions,
-            removed: Vec::new(),
-            timestamp: UnixMillis::new(1000).unwrap(),
-        };
-        prop_assert_eq!(state.apply(&keyframe), Ok(()));
+            ships: vec![],
+            positions: vec![pos(42, 1000, 2000)],
+            removed: vec![],
+            timestamp_ms: ts(1000),
+        }).unwrap();
 
-        let mut cur_seq = init_seq;
-        for (idx, (seq_step, adds, removes)) in steps.into_iter().enumerate() {
-            let next_seq = cur_seq + seq_step;
-            let mut d_ships = Vec::new();
-            let mut d_pos = Vec::new();
-            for mmsi in &removes {
-                expected.remove(mmsi);
-            }
-            for mmsi in &adds {
-                let ship = sample_ship(*mmsi, "D");
-                let pos = sample_pos(*mmsi, 26_000_000 + idx as i32, 56_000_000);
-                expected.insert(*mmsi, (ship.clone(), pos));
-                d_ships.push(ship);
-                d_pos.push(pos);
-            }
-            let delta = ShippingUpdate {
+        let mut cur = start_seq;
+        for step in deltas {
+            let next_seq = cur + step;
+            let res = state.apply(&ShippingUpdate {
                 area: ShippingArea::Hormuz,
-                epoch,
-                sequence: next_seq,
-                base: cur_seq,
+                epoch: 1,
+                seq: next_seq,
+                base_seq: cur,
                 keyframe: false,
-                ships: d_ships,
-                positions: d_pos,
-                removed: removes,
-                timestamp: UnixMillis::new(2000 + idx as i64).unwrap(),
-            };
-            prop_assert_eq!(state.apply(&delta), Ok(()));
-            cur_seq = next_seq;
-        }
-
-        let synth = state.synthesize_keyframe().unwrap();
-        prop_assert_eq!(synth.epoch, epoch);
-        prop_assert_eq!(synth.sequence, cur_seq);
-        let expected_mmsis: Vec<u32> = expected.keys().copied().collect();
-        let actual_ship_mmsis: Vec<u32> = synth.ships.iter().map(|s| s.mmsi).collect();
-        let actual_pos_mmsis: Vec<u32> = synth.positions.iter().map(|p| p.mmsi).collect();
-        prop_assert_eq!(&actual_ship_mmsis, &expected_mmsis);
-        prop_assert_eq!(&actual_pos_mmsis, &expected_mmsis);
-
-        let mut replayed = ShippingAreaState::new(ShippingArea::Hormuz);
-        prop_assert_eq!(replayed.apply(&synth), Ok(()));
-        prop_assert_eq!(replayed.synthesize_keyframe(), Some(synth));
-    }
-
-    #[test]
-    fn prop_shipping_state_rejects_any_non_monotonic_or_mismatched_delta(
-        epoch in 1u64..10u64,
-        seq in 10u64..100u64,
-        bad_epoch in 11u64..20u64,
-        bad_base_offset in 1u64..9u64,
-        back_step in 1u64..9u64,
-    ) {
-        let keyframe = ShippingUpdate {
-            area: ShippingArea::Hormuz,
-            epoch,
-            sequence: seq,
-            base: 0,
-            keyframe: true,
-            ships: vec![sample_ship(10, "A")],
-            positions: vec![sample_pos(10, 26_000_000, 56_000_000)],
-            removed: Vec::new(),
-            timestamp: UnixMillis::new(1000).unwrap(),
-        };
-
-        for bad_delta in [
-            ShippingUpdate {
-                epoch: bad_epoch,
-                base: seq,
-                sequence: seq + 1,
-                keyframe: false,
-                ..keyframe.clone()
-            },
-            ShippingUpdate {
-                epoch,
-                base: seq - bad_base_offset,
-                sequence: seq + 1,
-                keyframe: false,
-                ..keyframe.clone()
-            },
-            ShippingUpdate {
-                epoch,
-                base: seq,
-                sequence: seq - back_step,
-                keyframe: false,
-                ..keyframe.clone()
-            },
-        ] {
-            let mut s = ShippingAreaState::new(ShippingArea::Hormuz);
-            prop_assert_eq!(s.apply(&keyframe), Ok(()));
-            prop_assert_eq!(s.apply(&bad_delta), Err(ShippingSyncError::SequenceGap));
-            prop_assert!(s.synthesize_keyframe().is_none());
-        }
-    }
-
-    #[test]
-    fn prop_financial_index_cache_retain_evicts_only_inactive_codes(
-        records in prop::collection::vec(("[A-Z]{2,5}", 1u32..100_000u32), 1..20),
-        retain in prop::collection::vec("[A-Z]{2,5}", 0..10),
-    ) {
-        let mut cache = FinancialIndexCache::new();
-        let mut latest = BTreeMap::new();
-        for (idx, (code, price)) in records.into_iter().enumerate() {
-            let tick = FinancialIndexTick {
-                code: SmolStr::new(&code),
-                last_cents: price,
-                open_cents: price,
-                high_cents: price,
-                low_cents: price,
-                close_cents: price,
-                is_trading: idx % 2 == 0,
-                timestamp: UnixMillis::new(1000 + idx as i64).unwrap(),
-            };
-            latest.insert(code, tick.clone());
-            cache.record(tick);
-        }
-
-        let active: AHashSet<SmolStr> = retain.iter().map(SmolStr::new).collect();
-        cache.retain_codes(&active);
-
-        for (code, expected_tick) in latest {
-            let smol = SmolStr::new(&code);
-            if active.contains(&smol) {
-                prop_assert_eq!(cache.get(&code), Some(expected_tick));
+                ships: vec![],
+                positions: vec![pos(42, 1000 + next_seq as i32, 2000)],
+                removed: vec![],
+                timestamp_ms: ts(1000 + next_seq as i64),
+            });
+            if step == 0 {
+                prop_assert_eq!(res, Err(ShippingSyncError::SequenceGap));
+                break;
             } else {
-                prop_assert_eq!(cache.get(&code), None);
+                prop_assert!(res.is_ok());
+                cur = next_seq;
             }
         }
     }
-}
-
-#[test]
-fn replay_cache_extreme_sequence_and_empty_code_boundaries() {
-    let mut state = ShippingAreaState::new(ShippingArea::Hormuz);
-    let keyframe = ShippingUpdate {
-        area: ShippingArea::Hormuz,
-        epoch: 0,
-        sequence: u64::MAX - 1,
-        base: 0,
-        keyframe: true,
-        ships: vec![sample_ship(10, "A")],
-        positions: vec![sample_pos(10, 1_000_000, 103_000_000)],
-        removed: vec![10],
-        timestamp: UnixMillis::ZERO,
-    };
-    assert_eq!(state.apply(&keyframe), Ok(()));
-    let synth0 = state.synthesize_keyframe().unwrap();
-    assert!(synth0.ships.is_empty());
-    assert!(synth0.positions.is_empty());
-
-    let dup_seq_delta = ShippingUpdate {
-        area: ShippingArea::Hormuz,
-        epoch: 0,
-        sequence: u64::MAX - 1,
-        base: u64::MAX - 1,
-        keyframe: false,
-        ships: vec![sample_ship(20, "B")],
-        positions: Vec::new(),
-        removed: vec![20],
-        timestamp: UnixMillis::new(1).unwrap(),
-    };
-    assert_eq!(state.apply(&dup_seq_delta), Ok(()));
-    let synth1 = state.synthesize_keyframe().unwrap();
-    assert_eq!(synth1.ships.len(), 1);
-    assert!(synth1.positions.is_empty());
-
-    let max_delta = ShippingUpdate {
-        area: ShippingArea::Hormuz,
-        epoch: 0,
-        sequence: u64::MAX,
-        base: u64::MAX - 1,
-        keyframe: false,
-        ships: Vec::new(),
-        positions: vec![sample_pos(20, 2_000_000, 104_000_000)],
-        removed: Vec::new(),
-        timestamp: UnixMillis::new(i64::MAX).unwrap(),
-    };
-    assert_eq!(state.apply(&max_delta), Ok(()));
-    let synth2 = state.synthesize_keyframe().unwrap();
-    assert_eq!(synth2.sequence, u64::MAX);
-    assert_eq!(synth2.timestamp.as_i64(), i64::MAX);
-
-    let cache = FinancialIndexCache::new();
-    assert_eq!(cache.get(""), None);
 }

@@ -423,6 +423,7 @@ pub fn run(root: &Path) -> Result<(), AuditError> {
     check_ffi_shell_bounds(root, &mut violations)?;
     check_single_integration_entry(root, &mut violations)?;
     check_font_pipeline_invariants(root, &mut violations)?;
+    check_kytrix_protocol_alignment(root, &mut violations)?;
 
     violations.sort_by(|a, b| {
         a.check
@@ -434,7 +435,7 @@ pub fn run(root: &Path) -> Result<(), AuditError> {
     });
 
     if violations.is_empty() {
-        println!("[PASS] audit: 0 violation(s) across all 14 zero-allowlist checks");
+        println!("[PASS] audit: 0 violation(s) across all 15 zero-allowlist checks");
         return Ok(());
     }
 
@@ -3467,4 +3468,263 @@ fn lex_ident(cursor: &mut Cursor<'_>) -> String {
         }
     }
     cursor.src[start..cursor.pos].to_owned()
+}
+
+const PROST_FORBIDDEN_CRATES: &[&str] = &[
+    "crates/data/kytrix_client",
+    "crates/data/kytrix_model",
+    "crates/kytrix",
+];
+
+const BANNED_LEGACY_PROTOCOL_SYMBOLS: &[&str] = &[
+    "WalletKind",
+    "AccountWalletKind",
+    "CopyWalletAddress",
+    "TopicLimitExceeded",
+    "financial_index_topic_limit",
+    "entitlement_catalog",
+    "financial_indices",
+    "cryptocurrency_etf",
+    "financial_calendar",
+    "global_shipping_chokepoint",
+    "ethereum_wallet_monitoring",
+    "solana_wallet_monitoring",
+    "coin_market_cap_fear_and_greed_index",
+];
+
+const PUSH_UPGRADED_WIDGET_SRC_DIRS: &[&str] = &[
+    "crates/widgets/crypto_etf/src",
+    "crates/widgets/economic_calendar/src",
+    "crates/widgets/fear_and_greed/src",
+    "crates/widgets/pentagon_pizza_index/src",
+    "crates/widgets/market_indices/src",
+];
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(offset) = haystack[start..].find(needle) {
+        let pos = start + offset;
+        let end = pos + needle.len();
+        let left_ok =
+            pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+        let right_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+        while start < bytes.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
+fn check_kytrix_protocol_alignment(
+    root: &Path,
+    violations: &mut Vec<Violation>,
+) -> Result<(), AuditError> {
+    let mut manifests = Vec::new();
+    let root_manifest = root.join("Cargo.toml");
+    if root_manifest.is_file() {
+        manifests.push(root_manifest);
+    }
+    manifests.extend(collect_workspace_manifests(root)?);
+    for manifest in manifests {
+        let content = read_utf8(&manifest)?;
+        for (idx, raw_line) in content.lines().enumerate() {
+            let code = strip_toml_line_comment(raw_line).trim();
+            if !code.is_empty() && contains_word(code, "kytrix_proto") {
+                violations.push(Violation {
+                    check: "kytrix-protocol-alignment",
+                    path: manifest.clone(),
+                    line: idx + 1,
+                    col: 1,
+                    detail: "forbidden `kytrix_proto` reference in `Cargo.toml`".to_owned(),
+                });
+            }
+        }
+    }
+
+    for rel_dir in PROST_FORBIDDEN_CRATES {
+        let crate_dir = root.join(rel_dir);
+        if !crate_dir.is_dir() {
+            continue;
+        }
+        let manifest = crate_dir.join("Cargo.toml");
+        if manifest.is_file() {
+            let content = read_utf8(&manifest)?;
+            for (idx, raw_line) in content.lines().enumerate() {
+                let code = strip_toml_line_comment(raw_line).trim();
+                if !code.is_empty() && contains_word(code, "prost") {
+                    violations.push(Violation {
+                        check: "kytrix-protocol-alignment",
+                        path: manifest.clone(),
+                        line: idx + 1,
+                        col: 1,
+                        detail: format!("forbidden `prost` reference in `{rel_dir}/Cargo.toml`"),
+                    });
+                }
+            }
+        }
+        let mut rs_files = Vec::new();
+        collect_rs_files(&crate_dir, &skip_target_dir, &mut rs_files)?;
+        rs_files.sort();
+        for path in rs_files {
+            let content = read_utf8(&path)?;
+            let lexed = lex_rust(&content);
+            for tok in &lexed.tokens {
+                if matches!(&tok.kind, TokenKind::Ident(id) if id == "prost") {
+                    violations.push(Violation {
+                        check: "kytrix-protocol-alignment",
+                        path: path.clone(),
+                        line: tok.line,
+                        col: tok.col,
+                        detail: format!("forbidden `prost` reference in `{rel_dir}`"),
+                    });
+                }
+            }
+        }
+    }
+
+    let crates_dir = root.join("crates");
+    if crates_dir.is_dir() {
+        let mut rs_files = Vec::new();
+        collect_rs_files(
+            &crates_dir,
+            &|p| skip_target_dir(p) || is_excluded_submodule(root, p),
+            &mut rs_files,
+        )?;
+        rs_files.sort();
+        for path in rs_files {
+            if !is_under_crate_src(root, &path) {
+                continue;
+            }
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if file_name.ends_with("_tests.rs") || file_name == "tests.rs" {
+                continue;
+            }
+            let content = read_utf8(&path)?;
+            let lexed = lex_rust(&content);
+            let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+            for tok in &prod_tokens {
+                match &tok.kind {
+                    TokenKind::Ident(id)
+                        if BANNED_LEGACY_PROTOCOL_SYMBOLS.contains(&id.as_str()) =>
+                    {
+                        violations.push(Violation {
+                            check: "kytrix-protocol-alignment",
+                            path: path.clone(),
+                            line: tok.line,
+                            col: tok.col,
+                            detail: format!("forbidden legacy protocol symbol `{id}`"),
+                        });
+                    }
+                    TokenKind::StringLit(lit) => {
+                        for sym in BANNED_LEGACY_PROTOCOL_SYMBOLS {
+                            if contains_word(lit, sym) {
+                                violations.push(Violation {
+                                    check: "kytrix-protocol-alignment",
+                                    path: path.clone(),
+                                    line: tok.line,
+                                    col: tok.col,
+                                    detail: format!(
+                                        "forbidden legacy protocol symbol `{sym}` in string literal"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let client_src = root.join("crates/data/kytrix_client/src");
+    if client_src.is_dir() {
+        let mut rs_files = Vec::new();
+        collect_rs_files(&client_src, &skip_target_dir, &mut rs_files)?;
+        rs_files.sort();
+        for path in rs_files {
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if file_name.ends_with("_tests.rs") || file_name == "tests.rs" {
+                continue;
+            }
+            let content = read_utf8(&path)?;
+            let lexed = lex_rust(&content);
+            let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+            for idx in 0..prod_tokens.len() {
+                let tok = &prod_tokens[idx];
+                if let TokenKind::StringLit(lit) = &tok.kind {
+                    if lit.contains("/dashboard#") {
+                        violations.push(Violation {
+                            check: "kytrix-protocol-alignment",
+                            path: path.clone(),
+                            line: tok.line,
+                            col: tok.col,
+                            detail: "forbidden `/dashboard#` legacy handoff URL in `crates/data/kytrix_client/src`".to_owned(),
+                        });
+                    }
+                    if lit.contains("resource=") {
+                        violations.push(Violation {
+                            check: "kytrix-protocol-alignment",
+                            path: path.clone(),
+                            line: tok.line,
+                            col: tok.col,
+                            detail: "forbidden `resource=` legacy OAuth parameter in `crates/data/kytrix_client/src`".to_owned(),
+                        });
+                    }
+                }
+                if idx + 2 < prod_tokens.len()
+                    && matches!(prod_tokens[idx].kind, TokenKind::LParen)
+                    && matches!(&prod_tokens[idx + 1].kind, TokenKind::StringLit(lit) if lit == "resource")
+                    && matches!(prod_tokens[idx + 2].kind, TokenKind::Comma)
+                {
+                    violations.push(Violation {
+                        check: "kytrix-protocol-alignment",
+                        path: path.clone(),
+                        line: tok.line,
+                        col: tok.col,
+                        detail: "forbidden `\"resource\"` legacy OAuth query/form pair in `crates/data/kytrix_client/src`".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    for rel_dir in PUSH_UPGRADED_WIDGET_SRC_DIRS {
+        let dir = root.join(rel_dir);
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut rs_files = Vec::new();
+        collect_rs_files(&dir, &skip_target_dir, &mut rs_files)?;
+        rs_files.sort();
+        for path in rs_files {
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if file_name.ends_with("_tests.rs") || file_name == "tests.rs" {
+                continue;
+            }
+            let content = read_utf8(&path)?;
+            let lexed = lex_rust(&content);
+            let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+            for tok in &prod_tokens {
+                if matches!(&tok.kind, TokenKind::Ident(id) if id == "REFRESH_INTERVAL") {
+                    violations.push(Violation {
+                        check: "kytrix-protocol-alignment",
+                        path: path.clone(),
+                        line: tok.line,
+                        col: tok.col,
+                        detail: format!(
+                            "forbidden `REFRESH_INTERVAL` in push-upgraded widget `{rel_dir}`"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(())
 }

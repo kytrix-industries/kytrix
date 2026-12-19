@@ -2,12 +2,14 @@ use std::{
     collections::{BTreeMap, btree_map::Entry},
     fmt,
     sync::Arc,
-    time::{Duration, Instant},
 };
 
-use data_core::error::LocalizedError as _;
+use data_core::{error::LocalizedError as _, stream::StreamCloseReason};
 use i18n::t;
-use kytrix_model::{domains::CryptocurrencyEtf, error::KytrixError};
+use kytrix_model::{
+    domains::{CalendarDate, CryptoEtfSnapshot, EtfAsset as ModelEtfAsset},
+    error::KytrixError,
+};
 use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
@@ -18,20 +20,9 @@ use widget::{
     status::{FailureSpec, LocalizedText, NoticeSpec},
 };
 
-pub const REFRESH_INTERVAL: Duration = Duration::from_secs(8 * 60 * 60);
-pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_ETF_DAYS_PER_ASSET: usize = 16_384;
 
 const NOT_A_READING: SmolStr = SmolStr::new_static("--");
-
-const BTC_FUNDS: [&str; 12] = [
-    "IBIT", "FBTC", "BITB", "ARKB", "BTCO", "EZBC", "BRRR", "HODL", "BTCW", "MSBT", "GBTC", "BTC",
-];
-const ETH_FUNDS: [&str; 10] = [
-    "ETHA", "ETHB", "FETH", "ETHW", "TETH", "ETHV", "QETH", "EZET", "ETHE", "ETH",
-];
-const SOL_FUNDS: [&str; 6] = ["BSOL", "VSOL", "FSOL", "TSOL", "SOEZ", "GSOL"];
-const HYPE_FUNDS: [&str; 3] = ["BHYP", "THYP", "HYPG"];
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum EtfAsset {
@@ -48,6 +39,15 @@ pub enum EtfAsset {
 
 impl EtfAsset {
     pub const ALL: [Self; 4] = [Self::Btc, Self::Eth, Self::Sol, Self::Hype];
+
+    pub const fn from_model(asset: ModelEtfAsset) -> Self {
+        match asset {
+            ModelEtfAsset::Btc => Self::Btc,
+            ModelEtfAsset::Eth => Self::Eth,
+            ModelEtfAsset::Sol => Self::Sol,
+            ModelEtfAsset::Hype => Self::Hype,
+        }
+    }
 
     pub const fn index(self) -> usize {
         match self {
@@ -154,7 +154,7 @@ impl EtfFundSelection {
 #[derive(Clone, Debug, PartialEq)]
 pub struct EtfDay {
     pub date: Date,
-    pub fund_flows: Arc<[f64]>,
+    pub fund_flows: Arc<[Option<f64>]>,
     pub total_flow: f64,
     pub net_assets: f64,
 }
@@ -167,6 +167,14 @@ pub struct EtfDataset {
 }
 
 impl EtfDataset {
+    pub fn empty(asset: EtfAsset) -> Self {
+        Self {
+            asset,
+            funds: Arc::from([]),
+            days: Arc::from([]),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.days.is_empty()
     }
@@ -187,7 +195,7 @@ impl EtfDataset {
             EtfFundSelection::All => Some(day.total_flow),
             EtfFundSelection::Named(name) => self
                 .fund_index(name.as_str())
-                .and_then(|idx| day.fund_flows.get(idx).copied()),
+                .and_then(|idx| day.fund_flows.get(idx).copied().flatten()),
         }
     }
 }
@@ -206,6 +214,118 @@ impl EtfSnapshot {
     pub fn is_empty(&self) -> bool {
         self.datasets.iter().all(|ds| ds.is_empty())
     }
+
+    pub fn from_model(data: CryptoEtfSnapshot) -> Result<Self, EtfParseError> {
+        let mut datasets = [
+            Arc::new(EtfDataset::empty(EtfAsset::Btc)),
+            Arc::new(EtfDataset::empty(EtfAsset::Eth)),
+            Arc::new(EtfDataset::empty(EtfAsset::Sol)),
+            Arc::new(EtfDataset::empty(EtfAsset::Hype)),
+        ];
+
+        for table in data.assets {
+            let asset = EtfAsset::from_model(table.asset);
+            if table.rows.len() > MAX_ETF_DAYS_PER_ASSET {
+                return Err(EtfParseError::TooManyRows {
+                    asset,
+                    maximum: MAX_ETF_DAYS_PER_ASSET,
+                });
+            }
+            if table.rows.is_empty() {
+                datasets[asset.index()] = Arc::new(EtfDataset::empty(asset));
+                continue;
+            }
+
+            let ticker_count = table.tickers.len();
+            let mut present_mask = vec![false; ticker_count];
+            let mut parsed_days: BTreeMap<Date, (Vec<Option<f64>>, f64)> = BTreeMap::new();
+
+            for row in table.rows {
+                let date = parse_calendar_date(asset, row.date)?;
+                if row.values.len() != ticker_count {
+                    return Err(EtfParseError::ColumnMismatch { asset, date });
+                }
+                let mut computed_sum = 0.0f64;
+                for (idx, &val) in row.values.iter().enumerate() {
+                    if let Some(v) = val {
+                        if !v.is_finite() {
+                            return Err(EtfParseError::NonFiniteTotal { asset, date });
+                        }
+                        present_mask[idx] = true;
+                        computed_sum += v;
+                        if !computed_sum.is_finite() {
+                            return Err(EtfParseError::NonFiniteTotal { asset, date });
+                        }
+                    }
+                }
+                let total_flow = match row.total {
+                    Some(total) => {
+                        if !total.is_finite() {
+                            return Err(EtfParseError::NonFiniteTotal { asset, date });
+                        }
+                        total
+                    }
+                    None => computed_sum,
+                };
+                match parsed_days.entry(date) {
+                    Entry::Occupied(_) => return Err(EtfParseError::DuplicateDate { asset, date }),
+                    Entry::Vacant(entry) => {
+                        entry.insert((row.values, total_flow));
+                    }
+                }
+            }
+
+            let any_present = present_mask.iter().any(|&present| present);
+            let mut active_indices = Vec::with_capacity(ticker_count);
+            let mut funds = Vec::with_capacity(ticker_count);
+            for (idx, ticker) in table.tickers.into_iter().enumerate() {
+                if !any_present || present_mask[idx] {
+                    active_indices.push(idx);
+                    funds.push(ticker);
+                }
+            }
+
+            let mut cumulative = 0.0f64;
+            let mut days = Vec::with_capacity(parsed_days.len());
+            for (date, (values, total_flow)) in parsed_days {
+                cumulative += total_flow;
+                if !cumulative.is_finite() {
+                    return Err(EtfParseError::NonFiniteAssets { asset, date });
+                }
+                let fund_flows: Arc<[Option<f64>]> = active_indices
+                    .iter()
+                    .map(|&idx| values[idx])
+                    .collect::<Vec<_>>()
+                    .into();
+                days.push(EtfDay {
+                    date,
+                    fund_flows,
+                    total_flow,
+                    net_assets: cumulative,
+                });
+            }
+
+            datasets[asset.index()] = Arc::new(EtfDataset {
+                asset,
+                funds: funds.into(),
+                days: days.into(),
+            });
+        }
+
+        Ok(Self {
+            datasets,
+            timestamp: data.updated_at_ms.as_i64(),
+        })
+    }
+}
+
+fn parse_calendar_date(asset: EtfAsset, date: CalendarDate) -> Result<Date, EtfParseError> {
+    let invalid = || EtfParseError::InvalidDate {
+        asset,
+        value: format_smolstr!("{:04}-{:02}-{:02}", date.year, date.month, date.day),
+    };
+    let month = Month::try_from(date.month).map_err(|_| invalid())?;
+    Date::from_calendar_date(i32::from(date.year), month, date.day).map_err(|_| invalid())
 }
 
 #[derive(Clone, Debug)]
@@ -215,7 +335,6 @@ pub struct EtfWarm {
     pub asset: EtfAsset,
     pub fund: EtfFundSelection,
     pub window: EtfWindow,
-    pub next_refresh_at: Option<Instant>,
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -226,13 +345,8 @@ pub enum EtfParseError {
     DuplicateDate { asset: EtfAsset, date: Date },
     #[error("{asset:?} ETF response exceeds {maximum}-day limit")]
     TooManyRows { asset: EtfAsset, maximum: usize },
-    #[error("invalid {asset:?} ETF number `{value}` on `{date}` for `{fund}`")]
-    InvalidNumber {
-        asset: EtfAsset,
-        date: SmolStr,
-        fund: SmolStr,
-        value: SmolStr,
-    },
+    #[error("{asset:?} ETF row column count mismatch on `{date}`")]
+    ColumnMismatch { asset: EtfAsset, date: Date },
     #[error("{asset:?} ETF total flow became non-finite on `{date}`")]
     NonFiniteTotal { asset: EtfAsset, date: Date },
     #[error("{asset:?} ETF net assets became non-finite on `{date}`")]
@@ -245,7 +359,7 @@ impl EtfParseError {
             Self::InvalidDate { .. } => "invalid_date",
             Self::DuplicateDate { .. } => "duplicate_date",
             Self::TooManyRows { .. } => "too_many_rows",
-            Self::InvalidNumber { .. } => "invalid_number",
+            Self::ColumnMismatch { .. } => "column_mismatch",
             Self::NonFiniteTotal { .. } | Self::NonFiniteAssets { .. } => "non_finite",
         }
     }
@@ -264,11 +378,7 @@ impl EtfParseError {
             Self::TooManyRows { maximum, .. } => {
                 t!(tr, "error.crypto_etf.too_many_rows", maximum = maximum)
             }
-            Self::InvalidNumber { value, .. } => t!(
-                tr,
-                "error.crypto_etf.invalid_number",
-                value = value.as_str()
-            ),
+            Self::ColumnMismatch { .. } => lang.text("error.kytrix.invalid_argument"),
             Self::NonFiniteTotal { .. } | Self::NonFiniteAssets { .. } => {
                 lang.text("error.crypto_etf.non_finite")
             }
@@ -282,10 +392,10 @@ pub enum EtfError {
     EntitlementRequired,
     #[error("the crypto ETF service is unavailable")]
     Unavailable,
-    #[error("the crypto ETF request timed out after {0:?}")]
-    Timeout(Duration),
     #[error("the crypto ETF request failed: {0}")]
     Service(KytrixError),
+    #[error("the crypto ETF stream closed: {0:?}")]
+    StreamClosed(StreamCloseReason),
     #[error("the crypto ETF payload was invalid: {0}")]
     Parse(#[from] EtfParseError),
 }
@@ -299,13 +409,22 @@ impl From<KytrixError> for EtfError {
     }
 }
 
+impl From<StreamCloseReason> for EtfError {
+    fn from(reason: StreamCloseReason) -> Self {
+        match reason {
+            StreamCloseReason::EntitlementRequired => Self::EntitlementRequired,
+            other => Self::StreamClosed(other),
+        }
+    }
+}
+
 impl EtfError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::EntitlementRequired => "entitlement_required",
             Self::Unavailable => "unavailable",
-            Self::Timeout(_) => "timeout",
             Self::Parse(parse) => parse.code(),
+            Self::StreamClosed(reason) => reason.i18n_key(),
             Self::Service(service) => {
                 let key = service.i18n_key();
                 key.strip_prefix("error.kytrix.").unwrap_or(key)
@@ -326,11 +445,7 @@ impl EtfError {
                 localize_kytrix_error(&KytrixError::EntitlementRequired, lang)
             }
             Self::Unavailable => lang.text("error.crypto_etf.stream_unavailable"),
-            Self::Timeout(timeout) => t!(
-                lang.translate(),
-                "error.crypto_etf.timeout",
-                seconds = timeout.as_secs()
-            ),
+            Self::StreamClosed(reason) => lang.text(reason.i18n_key()),
             Self::Parse(parse) => parse.localized_message(lang),
             Self::Service(service) => localize_kytrix_error(service, lang),
         }
@@ -387,249 +502,6 @@ pub fn strip_paragraph_markup(raw: &str) -> SmolStr {
         .unwrap_or(trimmed);
     let without_close = without_open.strip_suffix("</p>").unwrap_or(without_open);
     SmolStr::new(without_close.trim())
-}
-
-pub fn parse_accounting_number(raw: &str) -> Option<f64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "-" {
-        return Some(0.0);
-    }
-    let (negative, inner) = if let Some(after_open) = trimmed.strip_prefix('(') {
-        let inside = after_open.strip_suffix(')')?.trim();
-        if inside.is_empty()
-            || inside == "-"
-            || inside.contains('(')
-            || inside.contains(')')
-            || inside.starts_with('-')
-            || inside.starts_with('+')
-        {
-            return None;
-        }
-        (true, inside)
-    } else {
-        if trimmed.contains('(') || trimmed.contains(')') {
-            return None;
-        }
-        (false, trimmed)
-    };
-    let cleaned = inner.replace(',', "");
-    if cleaned.is_empty() || cleaned == "-" || cleaned == "+" {
-        return None;
-    }
-    let parsed = cleaned.parse::<f64>().ok()?;
-    if !parsed.is_finite() {
-        return None;
-    }
-    let signed = if negative { -parsed } else { parsed };
-    Some(if signed == 0.0 { 0.0 } else { signed })
-}
-
-fn is_missing_cell(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    trimmed.is_empty() || trimmed == "-"
-}
-
-fn parse_iso_date(asset: EtfAsset, value: &str) -> Result<Date, EtfParseError> {
-    let invalid = || EtfParseError::InvalidDate {
-        asset,
-        value: SmolStr::new(value),
-    };
-    let bytes = value.as_bytes();
-    if bytes.len() != 10
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !bytes[..4]
-            .iter()
-            .chain(&bytes[5..7])
-            .chain(&bytes[8..])
-            .all(u8::is_ascii_digit)
-    {
-        return Err(invalid());
-    }
-    let parse_u16 =
-        |start: usize, end: usize| value[start..end].parse::<u16>().map_err(|_| invalid());
-    let year = i32::from(parse_u16(0, 4)?);
-    let month_u8 = u8::try_from(parse_u16(5, 7)?).map_err(|_| invalid())?;
-    let month = Month::try_from(month_u8).map_err(|_| invalid())?;
-    let day = u8::try_from(parse_u16(8, 10)?).map_err(|_| invalid())?;
-    Date::from_calendar_date(year, month, day).map_err(|_| invalid())
-}
-
-struct ParsedRow<const N: usize> {
-    flows: [f64; N],
-    total_flow: f64,
-}
-
-fn parse_asset_rows<'a, I, const N: usize>(
-    asset: EtfAsset,
-    canonical_funds: &[&'static str; N],
-    rows: I,
-) -> Result<EtfDataset, EtfParseError>
-where
-    I: IntoIterator<Item = (&'a str, [&'a str; N])>,
-{
-    let mut parsed_days: BTreeMap<Date, ParsedRow<N>> = BTreeMap::new();
-    let mut present_mask = [false; N];
-
-    for (date_text, values) in rows {
-        let date = parse_iso_date(asset, date_text)?;
-        let mut flows = [0.0f64; N];
-        let mut total_flow = 0.0f64;
-        for idx in 0..N {
-            let raw = values[idx];
-            if !is_missing_cell(raw) {
-                present_mask[idx] = true;
-            }
-            let flow =
-                parse_accounting_number(raw).ok_or_else(|| EtfParseError::InvalidNumber {
-                    asset,
-                    date: SmolStr::new(date_text),
-                    fund: SmolStr::new_static(canonical_funds[idx]),
-                    value: SmolStr::new(raw),
-                })?;
-            total_flow += flow;
-            if !total_flow.is_finite() {
-                return Err(EtfParseError::NonFiniteTotal { asset, date });
-            }
-            flows[idx] = flow;
-        }
-        let at_capacity = parsed_days.len() == MAX_ETF_DAYS_PER_ASSET;
-        match parsed_days.entry(date) {
-            Entry::Occupied(_) => return Err(EtfParseError::DuplicateDate { asset, date }),
-            Entry::Vacant(entry) => {
-                if at_capacity {
-                    return Err(EtfParseError::TooManyRows {
-                        asset,
-                        maximum: MAX_ETF_DAYS_PER_ASSET,
-                    });
-                }
-                entry.insert(ParsedRow { flows, total_flow });
-            }
-        }
-    }
-
-    if parsed_days.is_empty() {
-        return Ok(EtfDataset {
-            asset,
-            funds: Arc::from([]),
-            days: Arc::from([]),
-        });
-    }
-
-    let any_present = present_mask.iter().any(|&present| present);
-    let mut active_indices = Vec::with_capacity(N);
-    let mut funds = Vec::with_capacity(N);
-    for (idx, &ticker) in canonical_funds.iter().enumerate() {
-        if !any_present || present_mask[idx] {
-            active_indices.push(idx);
-            funds.push(SmolStr::new_static(ticker));
-        }
-    }
-
-    let mut cumulative = 0.0f64;
-    let mut days = Vec::with_capacity(parsed_days.len());
-    for (date, row) in parsed_days {
-        cumulative += row.total_flow;
-        if !cumulative.is_finite() {
-            return Err(EtfParseError::NonFiniteAssets { asset, date });
-        }
-        let fund_flows: Arc<[f64]> = active_indices
-            .iter()
-            .map(|&idx| row.flows[idx])
-            .collect::<Vec<_>>()
-            .into();
-        days.push(EtfDay {
-            date,
-            fund_flows,
-            total_flow: row.total_flow,
-            net_assets: cumulative,
-        });
-    }
-
-    Ok(EtfDataset {
-        asset,
-        funds: funds.into(),
-        days: days.into(),
-    })
-}
-
-pub fn parse_etf(data: CryptocurrencyEtf) -> Result<EtfSnapshot, EtfParseError> {
-    let btc = parse_asset_rows(
-        EtfAsset::Btc,
-        &BTC_FUNDS,
-        data.btc.iter().map(|(date, row)| {
-            (
-                date.as_str(),
-                [
-                    row.ibit.as_str(),
-                    row.fbtc.as_str(),
-                    row.bitb.as_str(),
-                    row.arkb.as_str(),
-                    row.btco.as_str(),
-                    row.ezbc.as_str(),
-                    row.brrr.as_str(),
-                    row.hodl.as_str(),
-                    row.btcw.as_str(),
-                    row.msbt.as_str(),
-                    row.gbtc.as_str(),
-                    row.btc.as_str(),
-                ],
-            )
-        }),
-    )?;
-    let eth = parse_asset_rows(
-        EtfAsset::Eth,
-        &ETH_FUNDS,
-        data.eth.iter().map(|(date, row)| {
-            (
-                date.as_str(),
-                [
-                    row.etha.as_str(),
-                    row.ethb.as_str(),
-                    row.feth.as_str(),
-                    row.ethw.as_str(),
-                    row.teth.as_str(),
-                    row.ethv.as_str(),
-                    row.qeth.as_str(),
-                    row.ezet.as_str(),
-                    row.ethe.as_str(),
-                    row.eth.as_str(),
-                ],
-            )
-        }),
-    )?;
-    let sol = parse_asset_rows(
-        EtfAsset::Sol,
-        &SOL_FUNDS,
-        data.sol.iter().map(|(date, row)| {
-            (
-                date.as_str(),
-                [
-                    row.bsol.as_str(),
-                    row.vsol.as_str(),
-                    row.fsol.as_str(),
-                    row.tsol.as_str(),
-                    row.soez.as_str(),
-                    row.gsol.as_str(),
-                ],
-            )
-        }),
-    )?;
-    let hype = parse_asset_rows(
-        EtfAsset::Hype,
-        &HYPE_FUNDS,
-        data.hype.iter().map(|(date, row)| {
-            (
-                date.as_str(),
-                [row.bhyp.as_str(), row.thyp.as_str(), row.hypg.as_str()],
-            )
-        }),
-    )?;
-
-    Ok(EtfSnapshot {
-        datasets: [Arc::new(btc), Arc::new(eth), Arc::new(sol), Arc::new(hype)],
-        timestamp: data.timestamp.as_i64(),
-    })
 }
 
 pub fn format_money(millions: f64) -> SmolStr {
@@ -708,21 +580,6 @@ pub fn format_header_date(date: Date) -> SmolStr {
 
 pub fn format_short_date(date: Date) -> SmolStr {
     format_smolstr!("{:02}-{:02}", u8::from(date.month()), date.day())
-}
-
-pub fn format_countdown(remaining_secs: u64) -> SmolStr {
-    if remaining_secs > 60 {
-        let total_mins = remaining_secs.div_ceil(60);
-        if total_mins >= 60 {
-            let hours = total_mins / 60;
-            let minutes = total_mins % 60;
-            format_smolstr!("{hours}h{minutes:02}m")
-        } else {
-            format_smolstr!("{total_mins}m")
-        }
-    } else {
-        format_smolstr!("{remaining_secs}s")
-    }
 }
 
 pub fn flow_caption(lang: &LanguageState, value: f64, name: &str) -> SmolStr {

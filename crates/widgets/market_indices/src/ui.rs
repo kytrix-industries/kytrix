@@ -30,8 +30,8 @@ use widget::{header::PaneHeaderSlots, services::LanguageState};
 use crate::{
     config::MarketIndicesDisplayMode,
     model::{
-        MarketIndexDirection, MarketIndexQuote, MarketIndexTopic, SelectedMarketIndex,
-        format_percent, format_price, format_signed_cents,
+        MarketIndexDirection, MarketIndexQuote, MarketIndexTopic, MarketIndicesCatalog,
+        SelectedMarketIndex, format_percent, format_price, format_signed_change,
     },
 };
 
@@ -139,6 +139,7 @@ pub enum BodyHandle {
 
 pub struct BodyRenderState<'a> {
     pub selection: &'a [SelectedMarketIndex],
+    pub catalog: Option<&'a MarketIndicesCatalog>,
     pub quotes: &'a AHashMap<MarketIndexTopic, MarketIndexQuote>,
     pub mode: MarketIndicesDisplayMode,
     pub scroll_y: &'a mut f32,
@@ -215,6 +216,7 @@ fn render_grid(
     *state.scroll_y = model.scroll_y.value();
 
     let selection = state.selection;
+    let catalog = state.catalog;
     let quotes = state.quotes;
     let pending_flashes = state.pending_flashes;
     let lang = state.lang;
@@ -297,13 +299,14 @@ fn render_grid(
         for col in 0..cols {
             let item_idx = line_idx * cols + col;
             if let Some(selected) = selection.get(item_idx) {
+                let category = catalog.and_then(|c| c.category_of(&selected.topic));
                 let quote = quotes.get(&selected.topic).copied();
                 let flash = if line_visible {
                     pending_flashes.get(&selected.topic).copied()
                 } else {
                     None
                 };
-                mount_grid_card(ctx, row, selected, quote, flash, lang);
+                mount_grid_card(ctx, row, selected, category, quote, flash, lang);
             } else {
                 ctx.mount_box(
                     row,
@@ -322,6 +325,7 @@ fn mount_grid_card(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
     selected: &SelectedMarketIndex,
+    category: Option<&str>,
     quote: Option<MarketIndexQuote>,
     flash: Option<MarketIndexDirection>,
     lang: &LanguageState,
@@ -358,7 +362,10 @@ fn mount_grid_card(
 
     let display_name = SmolStr::new(selected.name.get(lang.current()));
     let code = SmolStr::new(selected.topic.code());
-    let price_text = quote.map_or_else(|| SmolStr::new_static("--"), |q| format_price(q.latest));
+    let price_text = quote.map_or_else(
+        || SmolStr::new_static("--"),
+        |q| format_price(selected.topic.code(), category, q.last_price),
+    );
     ctx.set_a11y(
         card,
         accesskit::Role::Group,
@@ -488,7 +495,7 @@ fn mount_grid_card(
     };
     let change_text = quote.map_or_else(
         || SmolStr::new_static("--"),
-        |q| format_signed_cents(q.change()),
+        |q| format_signed_change(selected.topic.code(), category, q),
     );
     let pct_text = quote.map_or_else(
         || SmolStr::new_static("--"),
@@ -546,6 +553,7 @@ fn render_table(
     *state.scroll_y = model.scroll_y.value();
 
     let selection = state.selection;
+    let catalog = state.catalog;
     let quotes = state.quotes;
     let pending_flashes = state.pending_flashes;
     let lang = state.lang;
@@ -615,13 +623,14 @@ fn render_table(
             let Some(selected) = selection.get(row_idx) else {
                 return;
             };
+            let category = catalog.and_then(|c| c.category_of(&selected.topic));
             let quote = quotes.get(&selected.topic).copied();
             let flash = if row_idx >= visible_range.start && row_idx < flash_end {
                 pending_flashes.get(&selected.topic).copied()
             } else {
                 None
             };
-            render_table_cell(ctx, cell, selected, quote, col_idx, flash, lang);
+            render_table_cell(ctx, cell, selected, category, quote, col_idx, flash, lang);
         },
     );
 }
@@ -644,6 +653,7 @@ fn render_table_cell(
     ctx: &mut UiContext<'_>,
     cell: NodeId,
     selected: &SelectedMarketIndex,
+    category: Option<&str>,
     quote: Option<MarketIndexQuote>,
     col_idx: usize,
     flash: Option<MarketIndexDirection>,
@@ -693,7 +703,7 @@ fn render_table_cell(
         1 => {
             let (text, color) = match quote {
                 Some(q) => (
-                    format_price(q.latest),
+                    format_price(selected.topic.code(), category, q.last_price),
                     direction_color(q.direction(), palette.text_primary, palette),
                 ),
                 None => (SmolStr::new_static("--"), palette.text_muted),
@@ -716,7 +726,7 @@ fn render_table_cell(
         2 => {
             let (text, color) = match quote {
                 Some(q) => (
-                    format_signed_cents(q.change()),
+                    format_signed_change(selected.topic.code(), category, q),
                     direction_color(q.direction(), palette.text_secondary, palette),
                 ),
                 None => (SmolStr::new_static("--"), palette.text_muted),

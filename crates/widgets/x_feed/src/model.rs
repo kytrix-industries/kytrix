@@ -5,11 +5,11 @@ use data_core::{error::LocalizedError as _, stream::StreamCloseReason};
 use i18n::t;
 use kytrix_model::{
     domains::{
-        MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, XMedia, XPost, XPostReference, XPostsBatch,
-        XSelection, XSelectionStatus, XSelectionsPage, XTextSegment, XUserProfile,
+        MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, XMedia, XPost, XPostContent, XPostReference,
+        XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
     },
     error::{KytrixError, MutationUnknown},
-    session::{EntitlementValue, SessionEntitlements},
+    session::SessionEntitlements,
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
@@ -30,7 +30,6 @@ pub const MAX_TWEET_AUTHORS: usize = 3;
 pub const MAX_SEARCH_QUERY_BYTES: usize = 100;
 pub const MAX_MEDIA_URLS: usize =
     MAX_TWEETS * MAX_TWEET_AUTHORS * 5 + MAX_X_SELECTIONS + MAX_X_SEARCH_PROFILES;
-pub const X_ENTITLEMENT_KEY: &str = "x";
 
 #[derive(Clone, Debug)]
 pub enum MediaEntry {
@@ -64,9 +63,9 @@ impl From<XUserProfile> for TweetAuthor {
 }
 
 impl TweetAuthor {
-    pub fn fallback(x_user_id: &str) -> Self {
+    pub fn fallback(x_user_id: u64) -> Self {
         Self {
-            username: SmolStr::new(x_user_id),
+            username: format_smolstr!("{x_user_id}"),
             display_name: format_smolstr!("@{x_user_id}"),
             avatar_url: SmolStr::new_static(""),
             verified: false,
@@ -193,9 +192,9 @@ pub enum TweetReferenceItem {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TweetItem {
-    pub tweet_id: SmolStr,
+    pub tweet_id: u64,
     pub timestamp: i64,
-    pub x_user_id: SmolStr,
+    pub x_user_id: u64,
     pub text: TweetText,
     pub reference: Option<TweetReferenceItem>,
     pub media: Arc<[TweetMediaItem]>,
@@ -217,36 +216,46 @@ impl TweetItem {
     }
 }
 
-impl From<XPost> for TweetItem {
-    fn from(post: XPost) -> Self {
+impl From<XPostContent> for TweetItem {
+    fn from(content: XPostContent) -> Self {
         Self {
-            tweet_id: post.post_id,
-            timestamp: post.timestamp.as_i64(),
-            x_user_id: post.x_user_id,
-            text: TweetText::from_segments(post.text_segments),
-            media: post
+            tweet_id: content.post_id,
+            timestamp: content.timestamp_ms.as_i64(),
+            x_user_id: content.x_user_id,
+            text: TweetText::from_segments(content.text_segments),
+            media: content
                 .media
                 .into_iter()
                 .map(TweetMediaItem::from)
                 .collect::<Vec<_>>()
                 .into(),
-            reference: post.reference.map(|reference| match reference {
-                XPostReference::Repost(inner) => {
-                    TweetReferenceItem::Repost(Arc::new(TweetItem::from(*inner)))
-                }
-                XPostReference::Quote(inner) => {
-                    TweetReferenceItem::Quote(Arc::new(TweetItem::from(*inner)))
-                }
-            }),
+            reference: None,
         }
+    }
+}
+
+impl From<XPost> for TweetItem {
+    fn from(post: XPost) -> Self {
+        let mut item = Self::from(post.content);
+        item.reference = post.reference.map(|reference| match reference {
+            XPostReference::Repost(XRepostedPost { content, quote }) => {
+                let mut inner = Self::from(content);
+                inner.reference = quote.map(|q| TweetReferenceItem::Quote(Arc::new(Self::from(q))));
+                TweetReferenceItem::Repost(Arc::new(inner))
+            }
+            XPostReference::Quote(quoted) => {
+                TweetReferenceItem::Quote(Arc::new(Self::from(quoted)))
+            }
+        });
+        item
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct TweetFeed {
     items: VecDeque<Arc<TweetItem>>,
-    profiles: AHashMap<SmolStr, TweetAuthor>,
-    pending_profiles: VecDeque<SmolStr>,
+    profiles: AHashMap<u64, TweetAuthor>,
+    pending_profiles: VecDeque<u64>,
 }
 
 impl TweetFeed {
@@ -258,10 +267,7 @@ impl TweetFeed {
         }
     }
 
-    pub fn from_warm(
-        tweets: Vec<Arc<TweetItem>>,
-        profiles: AHashMap<SmolStr, TweetAuthor>,
-    ) -> Self {
+    pub fn from_warm(tweets: Vec<Arc<TweetItem>>, profiles: AHashMap<u64, TweetAuthor>) -> Self {
         let mut feed = Self::new();
         feed.profiles = profiles;
         for item in tweets.into_iter().take(MAX_TWEETS) {
@@ -306,8 +312,7 @@ impl TweetFeed {
         }
         let insertion = self.items.iter().position(|current| {
             current.timestamp < item.timestamp
-                || (current.timestamp == item.timestamp
-                    && numeric_id_gt(item.tweet_id.as_str(), current.tweet_id.as_str()))
+                || (current.timestamp == item.timestamp && item.tweet_id > current.tweet_id)
         });
         if self.items.len() == MAX_TWEETS && insertion.is_none() {
             return None;
@@ -330,23 +335,23 @@ impl TweetFeed {
     }
 
     pub fn upsert_profile(&mut self, profile: XUserProfile) -> bool {
-        let x_user_id = profile.x_user_id.clone();
+        let x_user_id = profile.x_user_id;
         let author = TweetAuthor::from(profile);
         let evicted = if self
             .items
             .iter()
-            .any(|tweet| contains_author(tweet, x_user_id.as_str()))
+            .any(|tweet| contains_author(tweet, x_user_id))
         {
             if let Some(index) = self
                 .pending_profiles
                 .iter()
-                .position(|pending| pending == &x_user_id)
+                .position(|&pending| pending == x_user_id)
             {
                 self.pending_profiles.remove(index);
             }
             false
         } else {
-            self.track_pending_profile(&x_user_id)
+            self.track_pending_profile(x_user_id)
         };
         if let Some(current) = self.profiles.get(&x_user_id)
             && (current == &author
@@ -359,15 +364,15 @@ impl TweetFeed {
         true
     }
 
-    fn track_pending_profile(&mut self, x_user_id: &SmolStr) -> bool {
+    fn track_pending_profile(&mut self, x_user_id: u64) -> bool {
         if let Some(index) = self
             .pending_profiles
             .iter()
-            .position(|pending| pending == x_user_id)
+            .position(|&pending| pending == x_user_id)
         {
             self.pending_profiles.remove(index);
         }
-        self.pending_profiles.push_back(x_user_id.clone());
+        self.pending_profiles.push_back(x_user_id);
         if self.pending_profiles.len() <= MAX_TWEET_AUTHORS {
             return false;
         }
@@ -384,14 +389,14 @@ impl TweetFeed {
         }
         let prev = self.profiles.len();
         self.profiles
-            .retain(|x_user_id, _| visible.contains(x_user_id.as_str()));
+            .retain(|x_user_id, _| visible.contains(x_user_id));
         self.pending_profiles.clear();
         self.profiles.len() != prev
     }
 
-    pub fn author(&self, x_user_id: &str) -> TweetAuthor {
+    pub fn author(&self, x_user_id: u64) -> TweetAuthor {
         self.profiles
-            .get(x_user_id)
+            .get(&x_user_id)
             .cloned()
             .unwrap_or_else(|| TweetAuthor::fallback(x_user_id))
     }
@@ -418,7 +423,7 @@ impl TweetFeed {
         self.items.iter().cloned().collect()
     }
 
-    pub fn profiles_clone(&self) -> AHashMap<SmolStr, TweetAuthor> {
+    pub fn profiles_clone(&self) -> AHashMap<u64, TweetAuthor> {
         self.profiles.clone()
     }
 
@@ -435,8 +440,8 @@ impl TweetFeed {
     }
 }
 
-fn collect_author_ids<'a>(tweet: &'a TweetItem, ids: &mut AHashSet<&'a str>) {
-    ids.insert(tweet.x_user_id.as_str());
+fn collect_author_ids(tweet: &TweetItem, ids: &mut AHashSet<u64>) {
+    ids.insert(tweet.x_user_id);
     if let Some(TweetReferenceItem::Repost(inner) | TweetReferenceItem::Quote(inner)) =
         tweet.reference.as_ref()
     {
@@ -444,7 +449,7 @@ fn collect_author_ids<'a>(tweet: &'a TweetItem, ids: &mut AHashSet<&'a str>) {
     }
 }
 
-fn contains_author(tweet: &TweetItem, x_user_id: &str) -> bool {
+fn contains_author(tweet: &TweetItem, x_user_id: u64) -> bool {
     if tweet.x_user_id == x_user_id {
         return true;
     }
@@ -458,7 +463,7 @@ fn contains_author(tweet: &TweetItem, x_user_id: &str) -> bool {
 
 fn collect_media_urls(
     tweet: &TweetItem,
-    profiles: &AHashMap<SmolStr, TweetAuthor>,
+    profiles: &AHashMap<u64, TweetAuthor>,
     urls: &mut Vec<SmolStr>,
     seen: &mut AHashSet<SmolStr>,
 ) {
@@ -488,10 +493,6 @@ pub fn push_plausible_url(url: &str, urls: &mut Vec<SmolStr>, seen: &mut AHashSe
     }
 }
 
-fn numeric_id_gt(left: &str, right: &str) -> bool {
-    left.len() > right.len() || (left.len() == right.len() && left > right)
-}
-
 fn is_animated_image_url(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     let path = lower.split(['?', '#']).next().unwrap_or_default();
@@ -504,7 +505,7 @@ fn is_animated_image_url(value: &str) -> bool {
         })
 }
 
-pub fn tweet_url(username: &str, tweet_id: &str) -> SmolStr {
+pub fn tweet_url(username: &str, tweet_id: u64) -> SmolStr {
     format_smolstr!("https://x.com/{username}/status/{tweet_id}")
 }
 
@@ -585,7 +586,7 @@ pub fn selection_status_label(status: XSelectionStatus, lang: &LanguageState) ->
 
 pub fn selection_username<'a>(
     selection: &'a XSelection,
-    hints: &'a AHashMap<SmolStr, SmolStr>,
+    hints: &'a AHashMap<u64, SmolStr>,
 ) -> Option<&'a str> {
     match selection.profile.as_ref() {
         Some(profile) => Some(profile.username.as_str()),
@@ -595,7 +596,7 @@ pub fn selection_username<'a>(
 
 pub fn selection_matches_filter(
     selection: &XSelection,
-    hints: &AHashMap<SmolStr, SmolStr>,
+    hints: &AHashMap<u64, SmolStr>,
     filter: &str,
 ) -> bool {
     let query = filter.trim();
@@ -603,7 +604,7 @@ pub fn selection_matches_filter(
         return true;
     }
     let needle = query.to_ascii_lowercase();
-    if selection.x_user_id.to_ascii_lowercase().contains(&needle) {
+    if format_smolstr!("{}", selection.x_user_id).contains(&needle) {
         return true;
     }
     if let Some(profile) = selection.profile.as_ref()
@@ -621,46 +622,34 @@ pub fn selection_matches_filter(
 }
 
 pub fn retain_unnamed_hints(
-    hints: &AHashMap<SmolStr, SmolStr>,
+    hints: &AHashMap<u64, SmolStr>,
     selections: &[XSelection],
-) -> AHashMap<SmolStr, SmolStr> {
+) -> AHashMap<u64, SmolStr> {
     let mut retained = AHashMap::with_capacity(hints.len());
-    for (x_user_id, username) in hints {
+    for (&x_user_id, username) in hints {
         let unnamed = selections
             .iter()
-            .any(|selection| selection.profile.is_none() && selection.x_user_id == *x_user_id);
+            .any(|selection| selection.profile.is_none() && selection.x_user_id == x_user_id);
         if unnamed {
-            retained.insert(x_user_id.clone(), username.clone());
+            retained.insert(x_user_id, username.clone());
         }
     }
     retained
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EntitlementQuota {
-    Limited(u32),
-    Unlimited,
-}
-
-pub fn extract_entitlement_quota(entitlements: &SessionEntitlements) -> Option<EntitlementQuota> {
-    match entitlements.values.get(X_ENTITLEMENT_KEY)? {
-        EntitlementValue::Limit(limit) => Some(EntitlementQuota::Limited(*limit)),
-        EntitlementValue::Enabled(false) => Some(EntitlementQuota::Limited(0)),
-        EntitlementValue::Enabled(true) => Some(EntitlementQuota::Unlimited),
-    }
+pub const fn extract_entitlement_quota(entitlements: &SessionEntitlements) -> u32 {
+    entitlements.features.x_feed
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelectionData {
     selections: Arc<[XSelection]>,
-    limit: usize,
 }
 
 impl SelectionData {
-    pub fn from_page(page: XSelectionsPage) -> Self {
+    pub fn from_vec(selections: Vec<XSelection>) -> Self {
         Self {
-            selections: page.selections.into(),
-            limit: page.limit,
+            selections: selections.into(),
         }
     }
 
@@ -676,49 +665,17 @@ impl SelectionData {
         self.selections.is_empty()
     }
 
-    pub const fn limit(&self) -> usize {
-        self.limit
-    }
-
-    pub fn contains_username(&self, username: &str, hints: &AHashMap<SmolStr, SmolStr>) -> bool {
+    pub fn contains_username(&self, username: &str, hints: &AHashMap<u64, SmolStr>) -> bool {
         self.selections.iter().any(|selection| {
             selection_username(selection, hints)
                 .is_some_and(|name| name.eq_ignore_ascii_case(username))
         })
     }
 
-    pub fn contains_user_id(&self, x_user_id: &str) -> bool {
+    pub fn contains_user_id(&self, x_user_id: u64) -> bool {
         self.selections
             .iter()
             .any(|selection| selection.x_user_id == x_user_id)
-    }
-
-    pub fn with_added(&self, selection: XSelection) -> Self {
-        let mut next = Vec::with_capacity(self.selections.len() + 1);
-        next.extend(
-            self.selections
-                .iter()
-                .filter(|current| current.x_user_id != selection.x_user_id)
-                .cloned(),
-        );
-        next.push(selection);
-        Self {
-            selections: next.into(),
-            limit: self.limit,
-        }
-    }
-
-    pub fn with_deleted(&self, x_user_id: &str) -> Self {
-        let next: Vec<XSelection> = self
-            .selections
-            .iter()
-            .filter(|current| current.x_user_id != x_user_id)
-            .cloned()
-            .collect();
-        Self {
-            selections: next.into(),
-            limit: self.limit,
-        }
     }
 }
 
@@ -733,10 +690,9 @@ pub enum DialogPage {
 pub struct XFeedWarm {
     pub account_id: SmolStr,
     pub selections: Option<SelectionData>,
-    pub session_quota: Option<EntitlementQuota>,
-    pub session_quota_override: Option<EntitlementQuota>,
+    pub session_quota: Option<u32>,
     pub tweets: Vec<Arc<TweetItem>>,
-    pub profiles: AHashMap<SmolStr, TweetAuthor>,
+    pub profiles: AHashMap<u64, TweetAuthor>,
     pub scroll_y: f32,
 }
 

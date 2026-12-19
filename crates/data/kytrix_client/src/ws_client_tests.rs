@@ -14,16 +14,13 @@ use data_core::{
     stream::{StreamCloseReason, StreamEvent, StreamState},
     ws_metrics::{WsConnectionState, WsMetricKind},
 };
-use http::StatusCode;
 use kytrix_model::{
-    domains::{ShippingArea, WalletChain, XStreamEvent},
+    domains::{NewsEvent, ShippingArea, WalletChain, XFeedEvent},
     error::{KytrixError, MutationOutcome},
     ports::{KytrixAuthService, KytrixDataSource},
-    session::PlanCode,
+    session::{AuthSessionState, LinkedIdentity, OAuthProvider, PlanCode},
 };
-use kytrix_proto as proto;
 use proptest::prelude::*;
-use prost::Message as _;
 use smol_str::SmolStr;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -46,7 +43,11 @@ use url::Url;
 use crate::{
     auth::{dpop::random_b64url_32, service::AuthClient},
     endpoints::ROUTE_KEY_KYTRIX,
-    fake_server_tests::{FakeHttpReply, FakeKytrixServer, WsAction, default_ws_action},
+    fake_server_tests::{FakeKytrixServer, WsAction, default_ws_action},
+    wire::{
+        codec::{decode_client_frame_with, encode_server_frame_into},
+        schema::{self as wire, WS_SUBPROTOCOL_V1},
+    },
     ws::{
         client::KytrixClient,
         protocol::{DEFAULT_PING_INTERVAL, DEFAULT_PONG_TIMEOUT, KytrixClientConfig},
@@ -133,41 +134,70 @@ async fn wait_for_close_reason<T>(
     }
 }
 
+fn sample_session_state(
+    user_id: &str,
+    display_name: &str,
+    plan: wire::PlanCode,
+) -> wire::SessionState {
+    wire::SessionState {
+        revision: 2,
+        identity: wire::AccountIdentity {
+            user_id: user_id.to_owned(),
+            display_name: display_name.to_owned(),
+            plan,
+            identities: vec![wire::LinkedIdentity {
+                provider: wire::OAuthProvider::Google,
+                display_handle: Some("alice@gmail.com".to_owned()),
+            }],
+        },
+        features: wire::PlanFeatures {
+            news: true,
+            crypto_etf: true,
+            economic_calendar: true,
+            fear_and_greed: true,
+            pentagon_pizza_index: true,
+            shipping_chokepoints: true,
+            market_indices: 10,
+            ethereum_wallet: 5,
+            solana_wallet: 5,
+            x_feed: 10,
+        },
+        next_change_at_ms: Some(1_800_000_000_000),
+    }
+}
+
+fn sample_x_profile(id: u64, username: &str) -> wire::XUserProfile {
+    wire::XUserProfile {
+        x_user_id: id,
+        username: username.to_owned(),
+        display_name: "Alice".to_owned(),
+        avatar_url: "https://pbs.twimg.com/a.jpg".to_owned(),
+        verified: true,
+        revision: 1,
+        description: "bio".to_owned(),
+        followers_count: 10,
+        following_count: 5,
+        protected: false,
+    }
+}
+
 #[test]
 fn ping_interval_and_reconnect_backoff_helpers() {
     let cfg = KytrixClientConfig::default();
     assert_eq!(cfg.ping_interval, DEFAULT_PING_INTERVAL);
     assert_eq!(cfg.pong_timeout, DEFAULT_PONG_TIMEOUT);
-    assert_eq!(DEFAULT_PING_INTERVAL, Duration::from_secs(15));
-    assert_eq!(DEFAULT_PONG_TIMEOUT, Duration::from_secs(10));
-
-    assert_eq!(compute_reconnect_delay(&cfg, 1), Duration::from_millis(250));
-    assert_eq!(compute_reconnect_delay(&cfg, 2), Duration::from_millis(500));
-    assert_eq!(
-        compute_reconnect_delay(&cfg, 3),
-        Duration::from_millis(1000)
-    );
-    assert_eq!(compute_reconnect_delay(&cfg, 10), Duration::from_secs(8));
+    assert_eq!(compute_reconnect_delay(&cfg, 1), cfg.reconnect_base);
+    assert_eq!(compute_reconnect_delay(&cfg, 2), cfg.reconnect_base * 2);
+    assert_eq!(compute_reconnect_delay(&cfg, 100), cfg.reconnect_max);
 }
 
 proptest! {
     #[test]
-    fn prop_reconnect_delay_monotonic_and_bounded(
-        base_ms in 1u64..1_000u64,
-        max_ms in 1_000u64..60_000u64,
-        attempt in 1u32..32u32,
-    ) {
-        let cfg = KytrixClientConfig {
-            reconnect_base: Duration::from_millis(base_ms),
-            reconnect_max: Duration::from_millis(max_ms),
-            ..KytrixClientConfig::default()
-        };
-        let d1 = compute_reconnect_delay(&cfg, attempt);
-        let d2 = compute_reconnect_delay(&cfg, attempt + 1);
-        prop_assert!(d1 >= Duration::from_millis(base_ms));
-        prop_assert!(d1 <= Duration::from_millis(max_ms));
-        prop_assert!(d2 >= d1);
-        prop_assert!(d2 <= Duration::from_millis(max_ms));
+    fn proptest_reconnect_backoff_is_bounded(attempt in 0u32..500u32) {
+        let cfg = KytrixClientConfig::default();
+        let delay = compute_reconnect_delay(&cfg, attempt);
+        prop_assert!(delay >= cfg.reconnect_base);
+        prop_assert!(delay <= cfg.reconnect_max);
     }
 }
 
@@ -175,13 +205,11 @@ proptest! {
 fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
     test_rt().block_on(async {
         let server = FakeKytrixServer::start(test_handle()).await;
-        server.state().lock().ws_send_session_state_on_connect = Some(proto::SessionState {
-            entitlement_revision: 1,
-            entitlement_plan_code: proto::types::v1::EntitlementPlanCode::Pro as i32,
-            entitlement_values: Default::default(),
-            entitlement_features: Vec::new(),
-            next_change_at: None,
-        });
+        server.state().lock().ws_send_session_state_on_connect = Some(sample_session_state(
+            "11111111-2222-3333-4444-555555555555",
+            "Alice Live",
+            wire::PlanCode::Pro,
+        ));
 
         let transport = plaintext_transport();
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
@@ -191,70 +219,83 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
             secrets,
             test_handle(),
         ));
-        sign_in(&auth).await;
-
-        let default_client = KytrixClient::new(
-            Arc::clone(&auth),
-            Arc::clone(&transport),
-            server.endpoints(),
-            test_handle(),
-        );
-        default_client.shutdown();
-
-        let cfg = KytrixClientConfig {
-            idle_grace: Duration::from_millis(120),
-            operation_timeout: Duration::from_secs(2),
-            ping_interval: Duration::from_secs(60),
-            pong_timeout: Duration::from_secs(2),
-            reconnect_base: Duration::from_millis(30),
-            reconnect_max: Duration::from_millis(120),
-            auth_retry_delay: Duration::from_millis(40),
-            auth_grace_period: Duration::from_millis(200),
-            max_pending_rpcs: 8,
-            stream_capacity: 16,
-        };
         let client = KytrixClient::with_config(
             Arc::clone(&auth),
             Arc::clone(&transport),
             server.endpoints(),
             test_handle(),
-            cfg,
+            KytrixClientConfig {
+                idle_grace: Duration::from_millis(80),
+                ..KytrixClientConfig::default()
+            },
         );
         assert_eq!(client.account_portal_url(), server.http_base_url().as_str());
+        assert_eq!(client.x_selections().await, Err(KytrixError::NotSignedIn));
+
+        sign_in(&auth).await;
         let mut ent_rx = client.subscribe_entitlements();
-        let ws_metrics_rx = client.subscribe_ws_metrics();
-
-        let etf = client.fetch_cryptocurrency_etf().await.expect("etf");
-        assert!(etf.btc.contains_key("2026-01-01"));
-        assert_eq!(server.ws_connection_count(), 1);
-        assert_eq!(
-            ws_metrics_rx.borrow().as_ref().map(|m| m.state),
-            Some(WsConnectionState::Connected)
-        );
-
-        ent_rx.changed().await.unwrap();
-        assert_eq!(ent_rx.borrow().as_ref().unwrap().plan, PlanCode::Pro);
-
-        let indices = client.fetch_financial_indices().await.expect("indices");
-        assert_eq!(indices.indices.len(), 1);
-        let cal = client.fetch_financial_calendar().await.expect("calendar");
-        assert_eq!(cal.events.len(), 1);
-        let fng = client.fetch_fear_and_greed().await.expect("fng");
-        assert_eq!(fng.current, 65);
-        let pizza = client.fetch_pentagon_pizza().await.expect("pizza");
-        assert_eq!(pizza.defcon_level, 3);
 
         let eth_sels = client
             .wallet_selections(WalletChain::Ethereum)
             .await
-            .expect("eth sels");
-        assert_eq!(eth_sels.selections.len(), 1);
-        let sol_sels = client
-            .wallet_selections(WalletChain::Solana)
-            .await
-            .expect("sol sels");
-        assert_eq!(sol_sels.selections.len(), 1);
+            .expect("eth selections");
+        assert_eq!(eth_sels.len(), 1);
+        assert_eq!(
+            server
+                .state()
+                .lock()
+                .ws_subprotocols
+                .last()
+                .cloned()
+                .flatten()
+                .as_deref(),
+            Some(WS_SUBPROTOCOL_V1)
+        );
 
+        tokio::time::timeout(Duration::from_secs(2), ent_rx.changed())
+            .await
+            .expect("entitlements update")
+            .unwrap();
+        let ent = ent_rx.borrow().clone().expect("entitlements populated");
+        assert_eq!(ent.plan, PlanCode::Pro);
+        assert!(ent.features.crypto_etf);
+        if let AuthSessionState::SignedIn(id) = auth.session_state() {
+            assert_eq!(id.display_name.as_str(), "Alice Live");
+            assert_eq!(
+                id.identities,
+                vec![LinkedIdentity {
+                    provider: OAuthProvider::Google,
+                    display_handle: Some(SmolStr::new_static("alice@gmail.com")),
+                }]
+            );
+        } else {
+            panic!("expected signed in state");
+        }
+
+        let sol_addr = SolanaAddress::from_bytes([7u8; 32]).to_base58();
+        assert_eq!(
+            client
+                .wallet_selections(WalletChain::Solana)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(matches!(
+            client
+                .add_wallet_selection(
+                    WalletChain::Ethereum,
+                    SmolStr::new_static("0x0123456789ABCDEF0123456789abcdef01234567"),
+                )
+                .await,
+            MutationOutcome::Confirmed(_)
+        ));
+        assert!(matches!(
+            client
+                .remove_wallet_selection(WalletChain::Solana, sol_addr.clone())
+                .await,
+            MutationOutcome::Confirmed(_)
+        ));
         assert!(matches!(
             client
                 .add_wallet_selection(WalletChain::Ethereum, SmolStr::new_static("bad"))
@@ -267,37 +308,7 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
                 .await,
             MutationOutcome::Rejected(KytrixError::InvalidArgument { .. })
         ));
-        let eth_addr = SmolStr::new_static("0x0123456789ABCDEF0123456789abcdef01234567");
-        assert!(matches!(
-            client
-                .add_wallet_selection(WalletChain::Ethereum, eth_addr.clone())
-                .await,
-            MutationOutcome::Confirmed(_)
-        ));
-        assert_eq!(
-            client
-                .remove_wallet_selection(WalletChain::Ethereum, eth_addr)
-                .await,
-            MutationOutcome::Confirmed(())
-        );
-        let sol_addr = SolanaAddress::from_bytes([7u8; 32]).to_base58();
-        assert!(matches!(
-            client
-                .add_wallet_selection(WalletChain::Solana, sol_addr.clone())
-                .await,
-            MutationOutcome::Confirmed(_)
-        ));
-        assert_eq!(
-            client
-                .remove_wallet_selection(WalletChain::Solana, sol_addr.clone())
-                .await,
-            MutationOutcome::Confirmed(())
-        );
 
-        assert!(matches!(
-            client.search_x_users(SmolStr::new_static("  ")).await,
-            Err(KytrixError::InvalidArgument { .. })
-        ));
         assert_eq!(
             client
                 .search_x_users(SmolStr::new_static("alice"))
@@ -306,285 +317,549 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
                 .len(),
             1
         );
-        assert_eq!(client.x_selections().await.unwrap().selections.len(), 1);
         assert!(matches!(
-            client
-                .add_x_selection(SmolStr::new_static("bad-name"))
-                .await,
-            MutationOutcome::Rejected(KytrixError::InvalidArgument { .. })
+            client.search_x_users(SmolStr::new_static("   ")).await,
+            Err(KytrixError::InvalidArgument { .. })
         ));
+        assert_eq!(client.x_selections().await.unwrap().len(), 1);
         assert!(matches!(
-            client.add_x_selection(SmolStr::new_static("alice")).await,
+            client.add_x_selection(1001).await,
             MutationOutcome::Confirmed(_)
         ));
         assert!(matches!(
-            client.remove_x_selection(SmolStr::new_static("abc")).await,
+            client.remove_x_selection(1001).await,
+            MutationOutcome::Confirmed(_)
+        ));
+        assert!(matches!(
+            client.add_x_selection(0).await,
+            MutationOutcome::Rejected(KytrixError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            client.remove_x_selection(0).await,
             MutationOutcome::Rejected(KytrixError::InvalidArgument { .. })
         ));
         assert_eq!(
-            client.remove_x_selection(SmolStr::new_static("1001")).await,
-            MutationOutcome::Confirmed(())
-        );
-        assert_eq!(client.fetch_x_posts().await.unwrap().posts.len(), 1);
-
-        assert_eq!(server.ws_connection_count(), 1);
-
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(ws_metrics_rx.borrow().is_none());
-        let _ = client
-            .fetch_pentagon_pizza()
-            .await
-            .expect("reconnect after idle");
-        assert_eq!(server.ws_connection_count(), 2);
-
-        assert!(matches!(
-            client.subscribe_financial_indices(Vec::new()).await,
-            Err(KytrixError::InvalidArgument { .. })
-        ));
-        assert!(matches!(
             client
-                .subscribe_financial_indices(vec![SmolStr::new_static("bad code")])
-                .await,
+                .fetch_x_posts(Some(1001), Some(10))
+                .await
+                .unwrap()
+                .posts
+                .len(),
+            1
+        );
+        assert!(matches!(
+            client.fetch_x_posts(Some(0), None).await,
+            Err(KytrixError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            client.fetch_x_posts(None, Some(0)).await,
+            Err(KytrixError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            client.subscribe_market_indices(Vec::new()).await,
             Err(KytrixError::InvalidArgument { .. })
         ));
 
-        let mut news_stream = client.subscribe_news().await.expect("sub news");
-        let mut fi_stream = client
-            .subscribe_financial_indices(vec![
-                SmolStr::new_static("SPX"),
-                SmolStr::new_static("SPX"),
-            ])
+        let mut etf_stream = client.subscribe_crypto_etf().await.expect("sub etf");
+        let mut cat_stream = client
+            .subscribe_market_indices_catalog()
             .await
-            .expect("sub fi");
+            .expect("sub catalog");
+        let mut cal_stream = client.subscribe_economic_calendar().await.expect("sub cal");
+        let mut fg_stream = client.subscribe_fear_and_greed().await.expect("sub fg");
+        let mut pizza_stream = client
+            .subscribe_pentagon_pizza_index()
+            .await
+            .expect("sub pizza");
+        let mut news_stream = client.subscribe_news().await.expect("sub news");
+        let mut idx_stream = client
+            .subscribe_market_indices(vec![SmolStr::new_static("SPX"), SmolStr::new_static("SPX")])
+            .await
+            .expect("sub idx");
         let mut ship_stream = client
             .subscribe_shipping_chokepoint(ShippingArea::Hormuz)
             .await
             .expect("sub ship");
-        let mut eth_stream = client
+        let mut eth_tx_stream = client
             .subscribe_wallet_transfers(WalletChain::Ethereum)
             .await
-            .expect("sub eth");
-        let mut sol_stream = client
+            .expect("sub eth tx");
+        let mut sol_tx_stream = client
             .subscribe_wallet_transfers(WalletChain::Solana)
             .await
-            .expect("sub sol");
+            .expect("sub sol tx");
         let mut x_stream = client.subscribe_x().await.expect("sub x");
 
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Event(proto::Event {
-                event: Some(proto::event::Event::News(proto::types::v1::News {
-                    kind: proto::types::v1::NewsKind::Crypto as i32,
-                    title: Some("T".to_owned()),
-                    content: "Breaking".to_owned(),
-                    timestamp: 1000,
-                })),
-            })),
-        });
+        server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::CryptoEtf(
+            wire::CryptoEtfSnapshot {
+                assets: vec![],
+                updated_at_ms: 1_700_000_000_000,
+            },
+        )));
+        server.push_server_frame(wire::ServerFrame::Push(
+            wire::PushEvent::MarketIndicesCatalog(wire::MarketIndicesCatalog {
+                revision: 5,
+                categories: vec![],
+                indices: vec![],
+            }),
+        ));
+        server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::EconomicCalendar(
+            wire::EconomicCalendarSnapshot {
+                events: vec![],
+                updated_at_ms: 1_700_000_000_000,
+            },
+        )));
+        server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::FearAndGreed(
+            wire::FearAndGreedSnapshot {
+                current: 62,
+                yesterday: None,
+                last_week: None,
+                last_month: None,
+                last_year: None,
+                yearly_high: None,
+                yearly_low: None,
+                updated_at_ms: 1_700_000_000_000,
+            },
+        )));
+        server.push_server_frame(wire::ServerFrame::Push(
+            wire::PushEvent::PentagonPizzaIndex(wire::PentagonPizzaIndexSnapshot {
+                defcon_level: 3,
+                observed_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_001_000,
+            }),
+        ));
+        server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::News(
+            wire::NewsEvent::Item(wire::NewsItem {
+                id: "n-1".to_owned(),
+                kind: wire::NewsKind::Crypto,
+                source: wire::NewsSource::Telegram,
+                channel: None,
+                title: None,
+                content: "news-1".to_owned(),
+                url: None,
+                published_at_ms: 1_700_000_000_000,
+            }),
+        )));
+        server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::MarketIndexQuote(
+            wire::MarketIndexQuote {
+                code: "SPX".to_owned(),
+                last_price: 5100.25,
+                open_price: 5090.0,
+                high_price: 5110.0,
+                low_price: 5080.0,
+                prev_close_price: 5085.0,
+                change_pct: 0.3,
+                is_trading: true,
+                timestamp_ms: 1_700_000_000_000,
+            },
+        )));
+        server.push_server_frame(wire::ServerFrame::Push(
+            wire::PushEvent::ShippingChokepoints(wire::ShippingUpdate {
+                area: wire::ShippingArea::Hormuz,
+                epoch: 1,
+                seq: 1,
+                base_seq: 0,
+                keyframe: true,
+                ships: vec![],
+                positions: vec![wire::ShippingPosition {
+                    mmsi: 123,
+                    lat_microdeg: 26_000_000,
+                    lon_microdeg: 56_000_000,
+                    heading: Some(90),
+                    updated_at_ms: 1_700_000_000_000,
+                }],
+                removed: vec![],
+                timestamp_ms: 1_700_000_000_000,
+            }),
+        ));
+        server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::WalletTransfer(
+            wire::WalletTransfer {
+                chain: wire::WalletChain::Ethereum,
+                event_id: "e1".to_owned(),
+                tx_hash: "0xhash".to_owned(),
+                from_address: None,
+                to_address: None,
+                amount: "1.5".to_owned(),
+                token_symbol: "ETH".to_owned(),
+                timestamp_ms: 1_700_000_000_000,
+            },
+        )));
+        server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::WalletTransfer(
+            wire::WalletTransfer {
+                chain: wire::WalletChain::Solana,
+                event_id: "s1".to_owned(),
+                tx_hash: "sig1".to_owned(),
+                from_address: None,
+                to_address: None,
+                amount: "2".to_owned(),
+                token_symbol: "SOL".to_owned(),
+                timestamp_ms: 1_700_000_000_000,
+            },
+        )));
+        server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::XFeed(
+            wire::XFeedEvent::Profile(sample_x_profile(1001, "alice")),
+        )));
+
         assert_eq!(
-            next_item(&mut news_stream).await.content.as_str(),
-            "Breaking"
+            next_item(&mut etf_stream).await.updated_at_ms.as_i64(),
+            1_700_000_000_000
         );
+        assert_eq!(next_item(&mut cat_stream).await.revision, 5);
+        assert_eq!(
+            next_item(&mut cal_stream).await.updated_at_ms.as_i64(),
+            1_700_000_000_000
+        );
+        assert_eq!(next_item(&mut fg_stream).await.current, 62);
+        assert_eq!(next_item(&mut pizza_stream).await.defcon_level, 3);
+        assert!(matches!(
+            next_item(&mut news_stream).await,
+            NewsEvent::Item(_)
+        ));
+        assert_eq!(next_item(&mut idx_stream).await.code.as_str(), "SPX");
+        assert_eq!(next_item(&mut ship_stream).await.seq, 1);
+        assert_eq!(
+            next_item(&mut eth_tx_stream).await.token_symbol.as_str(),
+            "ETH"
+        );
+        assert_eq!(
+            next_item(&mut sol_tx_stream).await.token_symbol.as_str(),
+            "SOL"
+        );
+        assert!(matches!(
+            next_item(&mut x_stream).await,
+            XFeedEvent::Profile(_)
+        ));
 
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Event(proto::Event {
-                event: Some(proto::event::Event::FinancialIndex(
-                    proto::types::v1::FinancialIndex {
-                        code: "SPX".to_owned(),
-                        last_price: 550_000,
-                        open_price: 540_000,
-                        high_price: 555_000,
-                        low_price: 539_000,
-                        close_price: 545_000,
-                        is_trading: true,
-                        timestamp: 2000,
-                    },
-                )),
-            })),
-        });
-        assert_eq!(next_item(&mut fi_stream).await.last_cents, 550_000);
-
-        let mut fi_late = client
-            .subscribe_financial_indices(vec![SmolStr::new_static("SPX")])
+        let mut etf_replay = client.subscribe_crypto_etf().await.expect("etf replay");
+        let mut cat_replay = client
+            .subscribe_market_indices_catalog()
             .await
-            .expect("late sub fi");
-        assert_eq!(next_item(&mut fi_late).await.last_cents, 550_000);
-        drop(fi_late);
-
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Event(proto::Event {
-                event: Some(proto::event::Event::GlobalShippingChokepointEvent(
-                    proto::types::v1::GlobalShippingChokepointEvent {
-                        area: 1,
-                        epoch: 1,
-                        sequence: 1,
-                        base: 0,
-                        keyframe: true,
-                        ships: vec![proto::types::v1::GlobalShippingChokepointShip {
-                            mmsi: 200,
-                            name: "B".to_owned(),
-                            ..Default::default()
-                        }],
-                        positions: vec![proto::types::v1::GlobalShippingChokepointPosition {
-                            mmsi: 200,
-                            latitude: 26_000_000,
-                            longitude: 56_000_000,
-                            ..Default::default()
-                        }],
-                        removed: Vec::new(),
-                        timestamp: 3000,
-                    },
-                )),
-            })),
-        });
-        assert_eq!(next_item(&mut ship_stream).await.sequence, 1);
-
-        let mut ship_late = client
+            .expect("cat replay");
+        let mut cal_replay = client
+            .subscribe_economic_calendar()
+            .await
+            .expect("cal replay");
+        let mut fg_replay = client.subscribe_fear_and_greed().await.expect("fg replay");
+        let mut pizza_replay = client
+            .subscribe_pentagon_pizza_index()
+            .await
+            .expect("pizza replay");
+        let mut news_replay = client.subscribe_news().await.expect("news replay");
+        let mut idx_replay = client
+            .subscribe_market_indices(vec![SmolStr::new_static("SPX")])
+            .await
+            .expect("idx replay");
+        let mut ship_replay = client
             .subscribe_shipping_chokepoint(ShippingArea::Hormuz)
             .await
-            .expect("late sub ship");
-        let synth = next_item(&mut ship_late).await;
-        assert!(synth.keyframe);
-        assert_eq!(synth.ships[0].mmsi, 200);
-
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Event(proto::Event {
-                event: Some(proto::event::Event::GlobalShippingChokepointEvent(
-                    proto::types::v1::GlobalShippingChokepointEvent {
-                        area: 1,
-                        epoch: 1,
-                        sequence: 5,
-                        base: 4,
-                        keyframe: false,
-                        ships: Vec::new(),
-                        positions: Vec::new(),
-                        removed: Vec::new(),
-                        timestamp: 4000,
-                    },
-                )),
-            })),
-        });
+            .expect("ship replay");
         assert_eq!(
-            wait_for_close_reason(&mut ship_stream).await,
-            StreamCloseReason::ResyncFailed
+            next_item(&mut etf_replay).await.updated_at_ms.as_i64(),
+            1_700_000_000_000
         );
+        assert_eq!(next_item(&mut cat_replay).await.revision, 5);
         assert_eq!(
-            wait_for_close_reason(&mut ship_late).await,
-            StreamCloseReason::ResyncFailed
+            next_item(&mut cal_replay).await.updated_at_ms.as_i64(),
+            1_700_000_000_000
         );
+        assert_eq!(next_item(&mut fg_replay).await.current, 62);
+        assert_eq!(next_item(&mut pizza_replay).await.defcon_level, 3);
+        let NewsEvent::Snapshot(replayed_news) = next_item(&mut news_replay).await else {
+            panic!("expected replayed news snapshot");
+        };
+        assert_eq!(replayed_news.len(), 1);
+        assert_eq!(next_item(&mut idx_replay).await.code.as_str(), "SPX");
+        assert!(next_item(&mut ship_replay).await.keyframe);
 
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Event(proto::Event {
-                event: Some(proto::event::Event::EthereumWalletEvent(
-                    proto::types::v1::EthereumWalletEvent {
-                        event_id: "e1".to_owned(),
-                        from_address: "0x0123456789abcdef0123456789abcdef01234567".to_owned(),
-                        to_address: "0xabcdef0123456789abcdef0123456789abcdef01".to_owned(),
-                        amount: "1.5".to_owned(),
-                        token_symbol: "ETH".to_owned(),
-                        timestamp: 1_700_000_000,
-                    },
-                )),
-            })),
-        });
-        assert_eq!(next_item(&mut eth_stream).await.event_id.as_str(), "e1");
-
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Event(proto::Event {
-                event: Some(proto::event::Event::SolanaWalletEvent(
-                    proto::types::v1::SolanaWalletEvent {
-                        event_id: "s1".to_owned(),
-                        from_address: sol_addr.to_string(),
-                        to_address: sol_addr.to_string(),
-                        amount: "100".to_owned(),
-                        token_symbol: "SOL".to_owned(),
-                        timestamp: 1_700_000_000,
-                    },
-                )),
-            })),
-        });
-        assert_eq!(next_item(&mut sol_stream).await.event_id.as_str(), "s1");
-
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Event(proto::Event {
-                event: Some(proto::event::Event::XPost(proto::types::v1::XPost {
-                    post_id: "55".to_owned(),
-                    timestamp: 1_700_000_000,
-                    text_segments: Vec::new(),
-                    reference: None,
-                    x_user_id: "1001".to_owned(),
-                    media: Vec::new(),
-                })),
-            })),
-        });
-        assert!(matches!(
-            next_item(&mut x_stream).await,
-            XStreamEvent::Post(_)
+        drop((
+            etf_stream,
+            etf_replay,
+            cat_stream,
+            cat_replay,
+            cal_stream,
+            cal_replay,
+            fg_stream,
+            fg_replay,
+            pizza_stream,
+            pizza_replay,
+            news_stream,
+            news_replay,
+            idx_stream,
+            idx_replay,
+            ship_stream,
+            ship_replay,
+            eth_tx_stream,
+            sol_tx_stream,
+            x_stream,
         ));
-
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Event(proto::Event {
-                event: Some(proto::event::Event::XUserProfile(
-                    proto::types::v1::XUserProfile {
-                        x_user_id: "1001".to_owned(),
-                        username: "alice".to_owned(),
-                        ..Default::default()
-                    },
-                )),
-            })),
-        });
-        assert!(matches!(
-            next_item(&mut x_stream).await,
-            XStreamEvent::Profile(_)
-        ));
-
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Response(proto::Response {
-                id: 99_999,
-                response: Some(proto::response::Response::ReauthenticateResponse(
-                    proto::ReauthenticateResponse {},
-                )),
-            })),
-        });
-
-        drop(news_stream);
-        drop(fi_stream);
-        drop(eth_stream);
-        drop(sol_stream);
-        drop(x_stream);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        let _ = client
+            .x_selections()
+            .await
+            .expect("reconnect after idle grace");
+        assert!(server.ws_connection_count() >= 2);
         client.shutdown();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(ws_metrics_rx.borrow().is_none());
+    });
+}
+
+#[test]
+fn ws_client_partial_subscriptions_ack_and_disconnect_reasons() {
+    test_rt().block_on(async {
+        let server = FakeKytrixServer::start(test_handle()).await;
+        server.state().lock().ws_handler = Some(Arc::new(|req| match req.request {
+            wire::ClientRequest::SetSubscriptions { topics } => {
+                let mut accepted = Vec::new();
+                let mut rejected = Vec::new();
+                for t in topics {
+                    match &t {
+                        wire::Topic::XFeed => rejected.push(wire::RejectedTopic {
+                            topic: t,
+                            error: wire::ErrorCode::FeatureNotEntitled,
+                        }),
+                        wire::Topic::MarketIndex(code) if code == "NDX" => {
+                            rejected.push(wire::RejectedTopic {
+                                topic: t,
+                                error: wire::ErrorCode::QuotaExceeded,
+                            });
+                        }
+                        _ => accepted.push(t),
+                    }
+                }
+                WsAction::Reply(Ok(wire::ResponsePayload::SubscriptionsAck {
+                    accepted,
+                    rejected,
+                }))
+            }
+            _ => default_ws_action(req),
+        }));
+
+        let transport = plaintext_transport();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let auth = Arc::new(AuthClient::new(
+            server.endpoints(),
+            Arc::clone(&transport),
+            secrets,
+            test_handle(),
+        ));
+        sign_in(&auth).await;
+
+        let client = KytrixClient::with_config(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig {
+                reconnect_base: Duration::from_millis(20),
+                reconnect_max: Duration::from_millis(40),
+                ..KytrixClientConfig::default()
+            },
+        );
+
+        let mut news = client.subscribe_news().await.expect("news accepted");
         assert_eq!(
-            client.fetch_pentagon_pizza().await,
-            Err(KytrixError::Closed)
+            client.subscribe_x().await.err(),
+            Some(KytrixError::EntitlementRequired)
         );
         assert_eq!(
-            client.remove_x_selection(SmolStr::new_static("1001")).await,
-            MutationOutcome::Rejected(KytrixError::Closed)
+            client
+                .subscribe_market_indices(vec![SmolStr::new_static("NDX")])
+                .await
+                .err(),
+            Some(KytrixError::QuotaExceeded)
         );
+        server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::News(
+            wire::NewsEvent::Item(wire::NewsItem {
+                id: "n-live".to_owned(),
+                kind: wire::NewsKind::General,
+                source: wire::NewsSource::Telegram,
+                channel: None,
+                title: None,
+                content: "still-live".to_owned(),
+                url: None,
+                published_at_ms: 1_700_000_000_000,
+            }),
+        )));
+        let NewsEvent::Item(item) = next_item(&mut news).await else {
+            panic!("expected live news item");
+        };
+        assert_eq!(item.id.as_str(), "n-live");
+
+        for recoverable in [
+            wire::DisconnectReason::TokenExpired,
+            wire::DisconnectReason::SlowClient,
+            wire::DisconnectReason::ServerShutdown,
+            wire::DisconnectReason::ProtocolError,
+        ] {
+            let conns_before = server.ws_connection_count();
+            server.push_server_frame(wire::ServerFrame::Disconnected(recoverable));
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while server.ws_connection_count() <= conns_before {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(matches!(
+                auth.session_state(),
+                AuthSessionState::SignedIn(_)
+            ));
+        }
+
+        for fatal in [
+            wire::DisconnectReason::DeviceReplaced,
+            wire::DisconnectReason::RefreshTokenReuse,
+            wire::DisconnectReason::UserRevoked,
+            wire::DisconnectReason::UserDisabled,
+        ] {
+            let conns_before = server.ws_connection_count();
+            server.push_server_frame(wire::ServerFrame::Disconnected(fatal));
+            assert_eq!(
+                wait_for_close_reason(&mut news).await,
+                StreamCloseReason::Authentication
+            );
+            assert_eq!(auth.session_state(), AuthSessionState::Invalidated);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(server.ws_connection_count(), conns_before);
+
+            sign_in(&auth).await;
+            news = client.subscribe_news().await.expect("resub news");
+        }
+
+        let mut etf_sync = client.subscribe_crypto_etf().await.expect("etf sync");
+        let mut cat_sync = client
+            .subscribe_market_indices_catalog()
+            .await
+            .expect("cat sync");
+        let mut cal_sync = client
+            .subscribe_economic_calendar()
+            .await
+            .expect("cal sync");
+        let mut fg_sync = client.subscribe_fear_and_greed().await.expect("fg sync");
+        let mut pizza_sync = client
+            .subscribe_pentagon_pizza_index()
+            .await
+            .expect("pizza sync");
+        let mut idx_sync = client
+            .subscribe_market_indices(vec![SmolStr::new_static("SPX")])
+            .await
+            .expect("idx sync");
+        let mut ship_sync = client
+            .subscribe_shipping_chokepoint(ShippingArea::Hormuz)
+            .await
+            .expect("ship sync");
+        let mut eth_sync = client
+            .subscribe_wallet_transfers(WalletChain::Ethereum)
+            .await
+            .expect("eth sync");
+        let mut sol_sync = client
+            .subscribe_wallet_transfers(WalletChain::Solana)
+            .await
+            .expect("sol sync");
+
+        server.state().lock().ws_handler = None;
+        let conns_before = server.ws_connection_count();
+        server.close_ws_connections();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while server.ws_connection_count() <= conns_before {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        server.state().lock().ws_handler = Some(Arc::new(|req| match req.request {
+            wire::ClientRequest::SetSubscriptions { topics } => {
+                let mut accepted = Vec::new();
+                let mut rejected = Vec::new();
+                for t in topics {
+                    match &t {
+                        wire::Topic::News => accepted.push(t),
+                        wire::Topic::EthereumWallet => rejected.push(wire::RejectedTopic {
+                            topic: t,
+                            error: wire::ErrorCode::Unauthorized,
+                        }),
+                        wire::Topic::SolanaWallet => rejected.push(wire::RejectedTopic {
+                            topic: t,
+                            error: wire::ErrorCode::Internal,
+                        }),
+                        _ => rejected.push(wire::RejectedTopic {
+                            topic: t,
+                            error: wire::ErrorCode::FeatureNotEntitled,
+                        }),
+                    }
+                }
+                WsAction::Reply(Ok(wire::ResponsePayload::SubscriptionsAck {
+                    accepted,
+                    rejected,
+                }))
+            }
+            _ => default_ws_action(req),
+        }));
+        server.close_ws_connections();
+        assert_eq!(
+            wait_for_close_reason(&mut etf_sync).await,
+            StreamCloseReason::EntitlementRequired
+        );
+        assert_eq!(
+            wait_for_close_reason(&mut cat_sync).await,
+            StreamCloseReason::EntitlementRequired
+        );
+        assert_eq!(
+            wait_for_close_reason(&mut cal_sync).await,
+            StreamCloseReason::EntitlementRequired
+        );
+        assert_eq!(
+            wait_for_close_reason(&mut fg_sync).await,
+            StreamCloseReason::EntitlementRequired
+        );
+        assert_eq!(
+            wait_for_close_reason(&mut pizza_sync).await,
+            StreamCloseReason::EntitlementRequired
+        );
+        assert_eq!(
+            wait_for_close_reason(&mut idx_sync).await,
+            StreamCloseReason::EntitlementRequired
+        );
+        assert_eq!(
+            wait_for_close_reason(&mut ship_sync).await,
+            StreamCloseReason::EntitlementRequired
+        );
+        assert_eq!(
+            wait_for_close_reason(&mut eth_sync).await,
+            StreamCloseReason::Authentication
+        );
+        assert_eq!(
+            wait_for_close_reason(&mut sol_sync).await,
+            StreamCloseReason::Protocol
+        );
+
+        server.state().lock().ws_handler = Some(Arc::new(|req| match req.request {
+            wire::ClientRequest::SetSubscriptions { .. } => {
+                WsAction::Reply(Ok(wire::ResponsePayload::SubscriptionsAck {
+                    accepted: Vec::new(),
+                    rejected: Vec::new(),
+                }))
+            }
+            _ => default_ws_action(req),
+        }));
         assert!(matches!(
-            client.subscribe_news().await,
-            Err(KytrixError::Closed)
+            client.subscribe_x().await.err(),
+            Some(KytrixError::Protocol { .. })
         ));
-        assert!(matches!(
-            client
-                .subscribe_financial_indices(vec![SmolStr::new_static("SPX")])
-                .await,
-            Err(KytrixError::Closed)
-        ));
-        assert!(matches!(
-            client
-                .subscribe_shipping_chokepoint(ShippingArea::Hormuz)
-                .await,
-            Err(KytrixError::Closed)
-        ));
-        assert!(matches!(
-            client
-                .subscribe_wallet_transfers(WalletChain::Ethereum)
-                .await,
-            Err(KytrixError::Closed)
-        ));
+
+        let mut x_sync = {
+            server.state().lock().ws_handler = None;
+            client.subscribe_x().await.expect("x sync")
+        };
+        server.state().lock().ws_handler = Some(Arc::new(|req| match req.request {
+            wire::ClientRequest::SetSubscriptions { .. } => {
+                WsAction::Reply(Err(wire::ErrorCode::FeatureNotEntitled))
+            }
+            _ => default_ws_action(req),
+        }));
+        server.close_ws_connections();
+        assert_eq!(
+            wait_for_close_reason(&mut x_sync).await,
+            StreamCloseReason::EntitlementRequired
+        );
+
+        client.shutdown();
     });
 }
 
@@ -593,7 +868,7 @@ fn ws_client_heartbeat_reconnect_auth_challenge_and_invalidations() {
     test_rt().block_on(async {
         let server = FakeKytrixServer::start(test_handle()).await;
         let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
-        let clock = {
+        let clock: crate::auth::service::ClockFn = {
             let c = Arc::clone(&clock_val);
             Arc::new(move || c.load(Ordering::SeqCst))
         };
@@ -606,870 +881,228 @@ fn ws_client_heartbeat_reconnect_auth_challenge_and_invalidations() {
                 secrets,
                 test_handle(),
             )
-            .with_clock(clock.clone()),
+            .with_clock(Arc::clone(&clock)),
         );
         sign_in(&auth).await;
-
-        let cfg = KytrixClientConfig {
-            idle_grace: Duration::from_secs(30),
-            operation_timeout: Duration::from_millis(120),
-            ping_interval: Duration::from_millis(40),
-            pong_timeout: Duration::from_millis(80),
-            reconnect_base: Duration::from_millis(30),
-            reconnect_max: Duration::from_millis(90),
-            auth_retry_delay: Duration::from_millis(40),
-            auth_grace_period: Duration::from_millis(120),
-            max_pending_rpcs: 1,
-            stream_capacity: 8,
-        };
-        let client = KytrixClient::with_config_and_clock(
-            Arc::clone(&auth),
-            Arc::clone(&transport),
-            server.endpoints(),
-            test_handle(),
-            cfg,
-            clock.clone(),
-        );
-        let ws_metrics_rx = client.subscribe_ws_metrics();
-
-        let mut news = client.subscribe_news().await.expect("sub news");
-        server.push_ping(Bytes::from_static(b"srvping"));
-        tokio::time::sleep(Duration::from_millis(90)).await;
-
-        server.set_ws_auto_echo_pong(false);
-        server.state().lock().ws_reject_connect_count = 1;
-        let mut saw_reconnecting = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while tokio::time::Instant::now() < deadline {
-            if let Ok(Some(StreamEvent::Status(StreamState::Reconnecting { .. }))) =
-                tokio::time::timeout(Duration::from_millis(500), news.recv()).await
-            {
-                saw_reconnecting = true;
-                break;
-            }
-        }
-        assert!(saw_reconnecting);
-        assert_eq!(
-            ws_metrics_rx.borrow().as_ref().map(|m| m.state),
-            Some(WsConnectionState::Reconnecting)
-        );
-
-        server.set_ws_auto_echo_pong(true);
-        let mut saw_live = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while tokio::time::Instant::now() < deadline {
-            if let Ok(Some(StreamEvent::Status(StreamState::Live))) =
-                tokio::time::timeout(Duration::from_millis(500), news.recv()).await
-            {
-                saw_live = true;
-                break;
-            }
-        }
-        assert!(saw_live);
-
-        server.push_text("unexpected-text-frame");
-        let mut saw_reconnect_after_text = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while tokio::time::Instant::now() < deadline {
-            if let Ok(Some(StreamEvent::Status(StreamState::Live))) =
-                tokio::time::timeout(Duration::from_millis(500), news.recv()).await
-            {
-                saw_reconnect_after_text = true;
-                break;
-            }
-        }
-        assert!(saw_reconnect_after_text);
-
-        server.push_raw_binary(Bytes::from_static(&[0xff, 0xff, 0xff]));
-        let mut saw_reconnect_after_bad_proto = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while tokio::time::Instant::now() < deadline {
-            if let Ok(Some(StreamEvent::Status(StreamState::Live))) =
-                tokio::time::timeout(Duration::from_millis(500), news.recv()).await
-            {
-                saw_reconnect_after_bad_proto = true;
-                break;
-            }
-        }
-        assert!(saw_reconnect_after_bad_proto);
 
         let reauth_attempts = Arc::new(AtomicUsize::new(0));
-        {
+        server.state().lock().ws_handler = Some({
             let attempts = Arc::clone(&reauth_attempts);
-            server.state().lock().ws_handler = Some(Arc::new(move |req| {
-                if matches!(
-                    req.request,
-                    Some(proto::request::Request::ReauthenticateRequest(_))
-                ) {
+            Arc::new(move |req| match &req.request {
+                wire::ClientRequest::Reauthenticate { .. } => {
                     let n = attempts.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {
-                        return WsAction::Reply(proto::response::Response::Error(
-                            proto::ErrorResponse {
-                                code: proto::ErrorCode::AuthenticationUnavailable as i32,
-                            },
-                        ));
+                        WsAction::Reply(Err(wire::ErrorCode::Internal))
+                    } else {
+                        WsAction::Reply(Ok(wire::ResponsePayload::Ack))
                     }
                 }
-                default_ws_action(req)
-            }));
-        }
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::AuthChallenge(
-                proto::AuthChallenge {
-                    nonce: "nonce-retry-ok".to_owned(),
-                    expires_at: clock_val.load(Ordering::SeqCst) + 2,
-                },
-            )),
+                _ => default_ws_action(req),
+            })
         });
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while reauth_attempts.load(Ordering::SeqCst) < 2 && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(reauth_attempts.load(Ordering::SeqCst) >= 2);
-        server.state().lock().ws_handler = None;
-
-        server.state().lock().ws_handler = Some(Arc::new(|req| {
-            if matches!(
-                req.request,
-                Some(proto::request::Request::GetPentagonPizzaIndexRequest(_))
-            ) {
-                WsAction::Ignore
-            } else {
-                default_ws_action(req)
-            }
-        }));
-        let c1 = client.clone();
-        let c2 = client.clone();
-        let t1 = test_handle().spawn(async move { c1.fetch_pentagon_pizza().await });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(
-            c2.fetch_pentagon_pizza().await,
-            Err(KytrixError::RateLimited)
-        );
-        assert!(matches!(
-            c2.subscribe_x().await,
-            Err(KytrixError::RateLimited)
-        ));
-        assert_eq!(t1.await.unwrap(), Err(KytrixError::Timeout));
-        server.state().lock().ws_handler = None;
-
-        server.state().lock().ws_handler = Some(Arc::new(|req| {
-            if matches!(
-                req.request,
-                Some(proto::request::Request::SetSubscriptionsRequest(_))
-            ) {
-                WsAction::Reply(proto::response::Response::SetSubscriptionsResponse(
-                    proto::SetSubscriptionsResponse { topics: Vec::new() },
-                ))
-            } else {
-                default_ws_action(req)
-            }
-        }));
-        assert!(matches!(
-            client.subscribe_x().await,
-            Err(KytrixError::Protocol { .. })
-        ));
-        server.state().lock().ws_handler = Some(Arc::new(|req| {
-            if matches!(
-                req.request,
-                Some(proto::request::Request::SetSubscriptionsRequest(_))
-            ) {
-                WsAction::Reply(proto::response::Response::Error(proto::ErrorResponse {
-                    code: proto::ErrorCode::EntitlementRequired as i32,
-                }))
-            } else {
-                default_ws_action(req)
-            }
-        }));
-        assert_eq!(
-            client.subscribe_x().await.err(),
-            Some(KytrixError::EntitlementRequired)
-        );
-        server.state().lock().ws_handler = None;
-
-        transport
-            .router()
-            .update_table(ProxyTable::default().with_override(
-                ROUTE_KEY_KYTRIX,
-                ProxyRule::Http(ProxyEndpoint {
-                    host: SmolStr::new_static("127.0.0.1"),
-                    port: 9999,
-                    auth: None,
-                }),
-            ));
-        assert_eq!(
-            wait_for_close_reason(&mut news).await,
-            StreamCloseReason::RouteChanged
-        );
-        transport.router().update_table(ProxyTable::default());
-
-        let mut news2 = client.subscribe_news().await.expect("resub news2");
-        server.state().lock().default_user_id =
-            SmolStr::new_static("22222222-2222-3333-4444-555555555555");
-        sign_in(&auth).await;
-        assert_eq!(
-            wait_for_close_reason(&mut news2).await,
-            StreamCloseReason::Authentication
-        );
-
-        let mut news3 = client.subscribe_news().await.expect("resub news3");
-        server.state().lock().ws_handler = Some(Arc::new(|req| {
-            if matches!(
-                req.request,
-                Some(proto::request::Request::ReauthenticateRequest(_))
-            ) {
-                WsAction::Ignore
-            } else {
-                default_ws_action(req)
-            }
-        }));
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::AuthChallenge(
-                proto::AuthChallenge {
-                    nonce: "nonce-will-expire".to_owned(),
-                    expires_at: clock_val.load(Ordering::SeqCst) + 1,
-                },
-            )),
-        });
-        assert_eq!(
-            wait_for_close_reason(&mut news3).await,
-            StreamCloseReason::Authentication
-        );
-        server.state().lock().ws_handler = None;
-
-        let mut news4 = client.subscribe_news().await.expect("resub news4");
-        clock_val.fetch_add(1000, Ordering::SeqCst);
-        server
-            .state()
-            .lock()
-            .token_responses
-            .push_back(FakeHttpReply::status_body(
-                StatusCode::TOO_MANY_REQUESTS,
-                Bytes::new(),
-            ));
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::AuthChallenge(
-                proto::AuthChallenge {
-                    nonce: "nonce-token-retry".to_owned(),
-                    expires_at: clock_val.load(Ordering::SeqCst) + 2,
-                },
-            )),
-        });
-        tokio::time::sleep(Duration::from_millis(120)).await;
-
-        auth.sign_out().await.unwrap();
-        assert_eq!(
-            wait_for_close_reason(&mut news4).await,
-            StreamCloseReason::Authentication
-        );
-        assert_eq!(
-            client.fetch_pentagon_pizza().await,
-            Err(KytrixError::NotSignedIn)
-        );
-        assert!(matches!(
-            client.subscribe_news().await,
-            Err(KytrixError::NotSignedIn)
-        ));
-
-        sign_in(&auth).await;
-        let mut news5 = client.subscribe_news().await.expect("sub news5");
-        server.state().lock().ws_handler = Some(Arc::new(|req| {
-            if matches!(
-                req.request,
-                Some(proto::request::Request::SetSubscriptionsRequest(_))
-            ) {
-                WsAction::Reply(proto::response::Response::Error(proto::ErrorResponse {
-                    code: proto::ErrorCode::EntitlementRequired as i32,
-                }))
-            } else {
-                default_ws_action(req)
-            }
-        }));
-        server.close_ws_connections();
-        assert_eq!(
-            wait_for_close_reason(&mut news5).await,
-            StreamCloseReason::EntitlementRequired
-        );
-        server.state().lock().ws_handler = None;
-
-        let mut news6 = client.subscribe_news().await.expect("sub news6");
-        let _ = tokio::time::timeout(Duration::from_millis(200), news6.recv()).await;
-        let conns_before = server.ws_connection_count();
-        server.state().lock().ws_handler = Some(Arc::new(|req| {
-            if matches!(
-                req.request,
-                Some(proto::request::Request::SetSubscriptionsRequest(_))
-            ) {
-                WsAction::Reply(proto::response::Response::Error(proto::ErrorResponse {
-                    code: proto::ErrorCode::Protocol as i32,
-                }))
-            } else {
-                default_ws_action(req)
-            }
-        }));
-        server.close_ws_connections();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while server.ws_connection_count() < conns_before + 2
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(server.ws_connection_count() >= conns_before + 2);
-        server.state().lock().ws_handler = None;
-
-        server.state().lock().ws_handler = Some(Arc::new(|req| {
-            if matches!(
-                req.request,
-                Some(proto::request::Request::SetSubscriptionsRequest(_))
-            ) {
-                WsAction::Ignore
-            } else {
-                default_ws_action(req)
-            }
-        }));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        server.state().lock().ws_handler = None;
-
-        client.shutdown();
-        assert_eq!(
-            wait_for_close_reason(&mut news6).await,
-            StreamCloseReason::ServiceClosed
-        );
-        assert!(ws_metrics_rx.borrow().is_none());
-    });
-}
-
-struct FailingSystemProxy;
-
-impl SystemProxyProvider for FailingSystemProxy {
-    fn resolve(&self, _target: &Url) -> Result<ResolvedProxy, TransportError> {
-        Err(TransportError::SystemProxy {
-            reason: SmolStr::new_static("boom"),
-        })
-    }
-
-    fn fingerprint(&self) -> u64 {
-        1
-    }
-}
-
-#[test]
-fn ws_client_edge_cases_all_streams_reauth_and_proxy_errors() {
-    test_rt().block_on(async {
-        let server = FakeKytrixServer::start(test_handle()).await;
-        let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
-        let clock = {
-            let c = Arc::clone(&clock_val);
-            Arc::new(move || c.load(Ordering::SeqCst))
-        };
-        let transport = Arc::new(TransportHub::with_system_proxy(
-            TransportPolicy {
-                allow_plaintext: true,
-                extra_root_certificates: Vec::new(),
-                user_agent: SmolStr::new_static("KytrixEdgeTest/0.1"),
-            },
-            ProxyTable::default(),
-            Arc::new(FailingSystemProxy),
-        ));
-        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-        let auth = Arc::new(
-            AuthClient::new(
-                server.endpoints(),
-                Arc::clone(&transport),
-                secrets,
-                test_handle(),
-            )
-            .with_clock(clock.clone()),
-        );
-        sign_in(&auth).await;
-
-        let cfg = KytrixClientConfig {
-            idle_grace: Duration::from_secs(30),
-            operation_timeout: Duration::from_millis(120),
-            ping_interval: Duration::from_secs(30),
-            pong_timeout: Duration::from_secs(2),
-            reconnect_base: Duration::from_millis(40),
-            reconnect_max: Duration::from_millis(80),
-            auth_retry_delay: Duration::from_millis(20),
-            auth_grace_period: Duration::from_millis(30),
-            max_pending_rpcs: 8,
-            stream_capacity: 8,
-        };
-
-        let drop_client = KytrixClient::with_config_and_clock(
-            Arc::clone(&auth),
-            Arc::clone(&transport),
-            server.endpoints(),
-            test_handle(),
-            cfg.clone(),
-            clock.clone(),
-        );
-        let _ = drop_client.fetch_pentagon_pizza().await.unwrap();
-        drop(drop_client);
-        tokio::time::sleep(Duration::from_millis(40)).await;
 
         let client = KytrixClient::with_config_and_clock(
-            Arc::clone(&auth),
-            Arc::clone(&transport),
-            server.endpoints(),
-            test_handle(),
-            cfg,
-            clock.clone(),
-        );
-
-        transport.router().update_table(
-            ProxyTable::default()
-                .with_override(RouteKey::new_static("service:other"), ProxyRule::Direct),
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
-        let _ = client.fetch_pentagon_pizza().await.unwrap();
-        server.close_ws_connections();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let mut s_news = client.subscribe_news().await.unwrap();
-        let mut s_fi = client
-            .subscribe_financial_indices(vec![SmolStr::new_static("SPX")])
-            .await
-            .unwrap();
-        let mut s_ship = client
-            .subscribe_shipping_chokepoint(ShippingArea::Hormuz)
-            .await
-            .unwrap();
-        let mut s_eth = client
-            .subscribe_wallet_transfers(WalletChain::Ethereum)
-            .await
-            .unwrap();
-        let mut s_sol = client
-            .subscribe_wallet_transfers(WalletChain::Solana)
-            .await
-            .unwrap();
-        let mut s_x = client.subscribe_x().await.unwrap();
-
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Event(proto::Event {
-                event: Some(proto::event::Event::FinancialIndex(
-                    proto::types::v1::FinancialIndex {
-                        code: "NDX".to_owned(),
-                        last_price: 100,
-                        open_price: 100,
-                        high_price: 100,
-                        low_price: 100,
-                        close_price: 100,
-                        is_trading: true,
-                        timestamp: 1000,
-                    },
-                )),
-            })),
-        });
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Event(proto::Event {
-                event: Some(proto::event::Event::GlobalShippingChokepointEvent(
-                    proto::types::v1::GlobalShippingChokepointEvent {
-                        area: 1,
-                        epoch: 1,
-                        sequence: 1,
-                        base: 0,
-                        keyframe: true,
-                        ships: Vec::new(),
-                        positions: Vec::new(),
-                        removed: Vec::new(),
-                        timestamp: 1000,
-                    },
-                )),
-            })),
-        });
-        let _ = next_item(&mut s_ship).await;
-        server.push_pong(Bytes::from_static(b"unsolicited"));
-        tokio::time::sleep(Duration::from_millis(30)).await;
-
-        drop(s_ship);
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let mut s_ship = client
-            .subscribe_shipping_chokepoint(ShippingArea::Hormuz)
-            .await
-            .unwrap();
-        let _ = tokio::time::timeout(Duration::from_millis(100), s_news.recv()).await;
-        let _ = tokio::time::timeout(Duration::from_millis(100), s_ship.recv()).await;
-
-        transport
-            .router()
-            .update_table(ProxyTable::default().with_override(
-                RouteKey::new_static("service:other"),
-                ProxyRule::Http(ProxyEndpoint {
-                    host: SmolStr::new_static("127.0.0.1"),
-                    port: 1234,
-                    auth: None,
-                }),
-            ));
-        tokio::time::sleep(Duration::from_millis(30)).await;
-
-        server.close_ws_connections();
-        let mut saw_recon_ship = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
-            if let Ok(Some(StreamEvent::Status(StreamState::Reconnecting { .. }))) =
-                tokio::time::timeout(Duration::from_millis(400), s_ship.recv()).await
-            {
-                saw_recon_ship = true;
-                break;
-            }
-        }
-        assert!(saw_recon_ship);
-        let mut saw_live_all = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
-            if let Ok(Some(StreamEvent::Status(StreamState::Live))) =
-                tokio::time::timeout(Duration::from_millis(400), s_ship.recv()).await
-            {
-                saw_live_all = true;
-                break;
-            }
-        }
-        assert!(saw_live_all);
-
-        transport
-            .router()
-            .update_table(ProxyTable::default().with_override(ROUTE_KEY_KYTRIX, ProxyRule::System));
-        assert_eq!(
-            wait_for_close_reason(&mut s_news).await,
-            StreamCloseReason::RouteChanged
-        );
-        assert_eq!(
-            wait_for_close_reason(&mut s_fi).await,
-            StreamCloseReason::RouteChanged
-        );
-        assert_eq!(
-            wait_for_close_reason(&mut s_ship).await,
-            StreamCloseReason::RouteChanged
-        );
-        assert_eq!(
-            wait_for_close_reason(&mut s_eth).await,
-            StreamCloseReason::RouteChanged
-        );
-        assert_eq!(
-            wait_for_close_reason(&mut s_sol).await,
-            StreamCloseReason::RouteChanged
-        );
-        assert_eq!(
-            wait_for_close_reason(&mut s_x).await,
-            StreamCloseReason::RouteChanged
-        );
-        transport.router().update_table(ProxyTable::default());
-
-        let s1 = client.subscribe_news().await.unwrap();
-        server.state().lock().ws_handler = Some(Arc::new(|req| {
-            if matches!(
-                req.request,
-                Some(
-                    proto::request::Request::GetPentagonPizzaIndexRequest(_)
-                        | proto::request::Request::SetSubscriptionsRequest(_)
-                )
-            ) {
-                WsAction::Ignore
-            } else {
-                default_ws_action(req)
-            }
-        }));
-        let c_rpc = client.clone();
-        let c_sub = client.clone();
-        let f_rpc = test_handle().spawn(async move { c_rpc.fetch_pentagon_pizza().await });
-        let f_sub = test_handle().spawn(async move { c_sub.subscribe_x().await });
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        server.close_ws_connections();
-        assert!(f_rpc.await.unwrap().is_err());
-        assert!(f_sub.await.unwrap().is_err());
-
-        server.state().lock().ws_handler = None;
-        let s_sub_to = client.subscribe_news().await.unwrap();
-        server.state().lock().ws_handler = Some(Arc::new(|req| {
-            if matches!(
-                req.request,
-                Some(proto::request::Request::SetSubscriptionsRequest(_))
-            ) {
-                WsAction::Ignore
-            } else {
-                default_ws_action(req)
-            }
-        }));
-        assert!(matches!(
-            client.subscribe_x().await,
-            Err(KytrixError::Timeout)
-        ));
-        drop(s_sub_to);
-        drop(s1);
-        server.state().lock().ws_handler = None;
-        tokio::time::sleep(Duration::from_millis(30)).await;
-
-        let s_cancel_disc = client.subscribe_news().await.unwrap();
-        server.state().lock().ws_reject_connect_count = 10;
-        server.close_ws_connections();
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        drop(s_cancel_disc);
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        server.state().lock().ws_reject_connect_count = 0;
-
-        let mut s_reauth_perm = client.subscribe_news().await.unwrap();
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Event(proto::Event {
-                event: Some(proto::event::Event::GlobalShippingChokepointEvent(
-                    proto::types::v1::GlobalShippingChokepointEvent {
-                        area: 1,
-                        epoch: 1,
-                        sequence: 1,
-                        base: 0,
-                        keyframe: true,
-                        ships: Vec::new(),
-                        positions: Vec::new(),
-                        removed: Vec::new(),
-                        timestamp: 1000,
-                    },
-                )),
-            })),
-        });
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Event(proto::Event {
-                event: Some(proto::event::Event::GlobalShippingChokepointEvent(
-                    proto::types::v1::GlobalShippingChokepointEvent {
-                        area: 1,
-                        epoch: 2,
-                        sequence: 9,
-                        base: 8,
-                        keyframe: false,
-                        ships: Vec::new(),
-                        positions: Vec::new(),
-                        removed: Vec::new(),
-                        timestamp: 2000,
-                    },
-                )),
-            })),
-        });
-        tokio::time::sleep(Duration::from_millis(30)).await;
-
-        clock_val.fetch_add(1000, Ordering::SeqCst);
-        server
-            .state()
-            .lock()
-            .token_responses
-            .push_back(FakeHttpReply::status_body(
-                StatusCode::UNAUTHORIZED,
-                Bytes::new(),
-            ));
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::AuthChallenge(
-                proto::AuthChallenge {
-                    nonce: "nonce-401-fail".to_owned(),
-                    expires_at: clock_val.load(Ordering::SeqCst) + 5,
-                },
-            )),
-        });
-        assert_eq!(
-            wait_for_close_reason(&mut s_reauth_perm).await,
-            StreamCloseReason::Authentication
-        );
-
-        let s_reauth_superseded = client.subscribe_news().await.unwrap();
-        let req_id_slot = Arc::new(AtomicUsize::new(0));
-        let req_id_slot_2 = Arc::new(AtomicUsize::new(0));
-        {
-            let slot = Arc::clone(&req_id_slot);
-            let slot2 = Arc::clone(&req_id_slot_2);
-            server.state().lock().ws_handler = Some(Arc::new(move |req| {
-                if matches!(
-                    req.request,
-                    Some(proto::request::Request::ReauthenticateRequest(_))
-                ) {
-                    if slot
-                        .compare_exchange(0, req.id as usize, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                    {
-                        return WsAction::Ignore;
-                    }
-                    if slot2
-                        .compare_exchange(0, req.id as usize, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                    {
-                        return WsAction::Ignore;
-                    }
-                }
-                default_ws_action(req)
-            }));
-        }
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::AuthChallenge(
-                proto::AuthChallenge {
-                    nonce: "nonce-old".to_owned(),
-                    expires_at: clock_val.load(Ordering::SeqCst) + 5,
-                },
-            )),
-        });
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while req_id_slot.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let old_id = req_id_slot.load(Ordering::SeqCst) as u32;
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::AuthChallenge(
-                proto::AuthChallenge {
-                    nonce: "nonce-old-err".to_owned(),
-                    expires_at: clock_val.load(Ordering::SeqCst) + 5,
-                },
-            )),
-        });
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while req_id_slot_2.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let old_id_2 = req_id_slot_2.load(Ordering::SeqCst) as u32;
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::AuthChallenge(
-                proto::AuthChallenge {
-                    nonce: "nonce-new".to_owned(),
-                    expires_at: clock_val.load(Ordering::SeqCst) + 5,
-                },
-            )),
-        });
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Response(proto::Response {
-                id: old_id,
-                response: Some(proto::response::Response::ReauthenticateResponse(
-                    proto::ReauthenticateResponse {},
-                )),
-            })),
-        });
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Response(proto::Response {
-                id: old_id_2,
-                response: Some(proto::response::Response::Error(proto::ErrorResponse {
-                    code: proto::ErrorCode::AuthenticationUnavailable as i32,
-                })),
-            })),
-        });
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        server.state().lock().ws_handler = None;
-        drop(s_reauth_superseded);
-        tokio::time::sleep(Duration::from_millis(30)).await;
-
-        let weak_drop_client = KytrixClient::with_config_and_clock(
             Arc::clone(&auth),
             Arc::clone(&transport),
             server.endpoints(),
             test_handle(),
             KytrixClientConfig {
-                idle_grace: Duration::from_secs(30),
-                operation_timeout: Duration::from_secs(2),
+                ping_interval: Duration::from_secs(60),
+                pong_timeout: Duration::from_secs(5),
+                auth_retry_delay: Duration::from_millis(25),
+                auth_grace_period: Duration::from_millis(40),
+                reconnect_base: Duration::from_millis(25),
+                reconnect_max: Duration::from_millis(50),
+                operation_timeout: Duration::from_millis(120),
+                max_pending_rpcs: 2,
                 ..KytrixClientConfig::default()
             },
-            clock.clone(),
+            Arc::clone(&clock),
         );
-        let weak_sub = weak_drop_client.subscribe_news().await.unwrap();
-        clock_val.fetch_add(1000, Ordering::SeqCst);
-        server
-            .state()
-            .lock()
-            .token_responses
-            .push_back(FakeHttpReply {
-                status: StatusCode::TOO_MANY_REQUESTS,
-                headers: Vec::new(),
-                body: Bytes::new(),
-                delay: Duration::from_millis(80),
-            });
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::AuthChallenge(
-                proto::AuthChallenge {
-                    nonce: "nonce-after-drop".to_owned(),
-                    expires_at: clock_val.load(Ordering::SeqCst) + 5,
-                },
-            )),
-        });
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        drop(weak_drop_client);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        drop(weak_sub);
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let s_reauth_stale = client.subscribe_news().await.unwrap();
-        clock_val.fetch_add(1000, Ordering::SeqCst);
-        server
-            .state()
-            .lock()
-            .token_responses
-            .push_back(FakeHttpReply {
-                status: StatusCode::TOO_MANY_REQUESTS,
-                headers: Vec::new(),
-                body: Bytes::new(),
-                delay: Duration::from_millis(80),
-            });
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::AuthChallenge(
-                proto::AuthChallenge {
-                    nonce: "nonce-stale-1".to_owned(),
-                    expires_at: clock_val.load(Ordering::SeqCst) + 5,
-                },
-            )),
-        });
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        server.close_ws_connections();
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        drop(s_reauth_stale);
+        let mut ship = client
+            .subscribe_shipping_chokepoint(ShippingArea::Hormuz)
+            .await
+            .expect("sub ship");
 
-        let mut s_reauth_deadline = client.subscribe_news().await.unwrap();
-        server.state().lock().ws_handler = Some(Arc::new(|req| {
-            if matches!(
-                req.request,
-                Some(proto::request::Request::ReauthenticateRequest(_))
-            ) {
-                WsAction::Reply(proto::response::Response::Error(proto::ErrorResponse {
-                    code: proto::ErrorCode::AuthenticationUnavailable as i32,
-                }))
-            } else {
-                default_ws_action(req)
+        clock_val.store(1_700_000_540, Ordering::SeqCst);
+        let token_reqs_before = server.state().lock().token_requests.len();
+        server.push_server_frame(wire::ServerFrame::AuthChallenge {
+            nonce: "challenge-nonce-1".to_owned(),
+            expires_at_ms: 1_700_000_560_000,
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while reauth_attempts.load(Ordering::SeqCst) < 2 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(server.state().lock().token_requests.len() > token_reqs_before);
+
+        server.push_server_frame(wire::ServerFrame::Push(
+            wire::PushEvent::ShippingChokepoints(wire::ShippingUpdate {
+                area: wire::ShippingArea::Hormuz,
+                epoch: 1,
+                seq: 1,
+                base_seq: 0,
+                keyframe: true,
+                ships: vec![],
+                positions: vec![],
+                removed: vec![],
+                timestamp_ms: 1_700_000_000_000,
+            }),
+        ));
+        assert_eq!(next_item(&mut ship).await.seq, 1);
+
+        server.push_server_frame(wire::ServerFrame::Push(
+            wire::PushEvent::ShippingChokepoints(wire::ShippingUpdate {
+                area: wire::ShippingArea::Hormuz,
+                epoch: 1,
+                seq: 1,
+                base_seq: 0,
+                keyframe: false,
+                ships: vec![],
+                positions: vec![],
+                removed: vec![],
+                timestamp_ms: 1_700_000_001_000,
+            }),
+        ));
+        assert_eq!(
+            wait_for_close_reason(&mut ship).await,
+            StreamCloseReason::ResyncFailed
+        );
+
+        let mut news = client.subscribe_news().await.expect("sub news before text");
+        let conns_before_text = server.ws_connection_count();
+        server.push_text("invalid text frame".to_owned());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while server.ws_connection_count() <= conns_before_text {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let conns_before_bad_bin = server.ws_connection_count();
+        server.push_raw_binary(Bytes::from_static(b"invalid bitcode bytes"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while server.ws_connection_count() <= conns_before_bad_bin {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = client
+            .x_selections()
+            .await
+            .expect("reconnected after bad frame");
+
+        server.state().lock().ws_handler = Some(Arc::new(|req| match req.request {
+            wire::ClientRequest::Reauthenticate { .. } => {
+                WsAction::Reply(Err(wire::ErrorCode::Unauthorized))
             }
+            _ => default_ws_action(req),
         }));
-        let now_s = clock_val.load(Ordering::SeqCst);
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::AuthChallenge(
-                proto::AuthChallenge {
-                    nonce: "nonce-deadline-err".to_owned(),
-                    expires_at: now_s + 1,
-                },
-            )),
+        server.push_server_frame(wire::ServerFrame::AuthChallenge {
+            nonce: "expire-nonce".to_owned(),
+            expires_at_ms: 1_700_000_540_010,
         });
         assert_eq!(
-            wait_for_close_reason(&mut s_reauth_deadline).await,
+            wait_for_close_reason(&mut news).await,
             StreamCloseReason::Authentication
         );
+
         server.state().lock().ws_handler = None;
-
-        let mut s_recon_auth = client.subscribe_news().await.unwrap();
-        clock_val.fetch_add(1000, Ordering::SeqCst);
-        server
-            .state()
-            .lock()
-            .token_responses
-            .push_back(FakeHttpReply::status_body(
-                StatusCode::BAD_REQUEST,
-                Bytes::from_static(br#"{"error":"invalid_grant"}"#),
-            ));
-        server.close_ws_connections();
+        let mut news2 = client.subscribe_news().await.expect("resub news2");
+        auth.sign_out().await.unwrap();
         assert_eq!(
-            wait_for_close_reason(&mut s_recon_auth).await,
+            wait_for_close_reason(&mut news2).await,
             StreamCloseReason::Authentication
         );
 
-        let ws_metrics_rx = client.subscribe_ws_metrics();
-        assert_eq!(
-            client.fetch_pentagon_pizza().await,
-            Err(KytrixError::Authentication)
-        );
         sign_in(&auth).await;
-        let pizza = client.fetch_pentagon_pizza().await.unwrap();
-        assert_eq!(pizza.defcon_level, 3);
-        assert_eq!(
-            ws_metrics_rx.borrow().as_ref().map(|m| m.state),
-            Some(WsConnectionState::Connected)
+        server.state().lock().ws_handler = Some(Arc::new(|_| WsAction::Ignore));
+        let (r1, r2, r3) = tokio::join!(
+            client.x_selections(),
+            client.x_selections(),
+            client.x_selections(),
         );
+        let results = [r1, r2, r3];
+        assert!(
+            results
+                .iter()
+                .any(|r| matches!(r, Err(KytrixError::RateLimited)))
+        );
+        assert!(
+            results
+                .iter()
+                .any(|r| matches!(r, Err(KytrixError::Timeout)))
+        );
+
+        server.state().lock().ws_handler = None;
+        let mut news3 = client.subscribe_news().await.expect("news3");
+        for bad_frame in [
+            wire::ServerFrame::Push(wire::PushEvent::News(wire::NewsEvent::Item(
+                wire::NewsItem {
+                    id: "bad-url".to_owned(),
+                    kind: wire::NewsKind::General,
+                    source: wire::NewsSource::Telegram,
+                    channel: None,
+                    title: None,
+                    content: "bad".to_owned(),
+                    url: Some("javascript:alert(1)".to_owned()),
+                    published_at_ms: 1_700_000_000_000,
+                },
+            ))),
+            wire::ServerFrame::SessionState(sample_session_state(
+                "BAD-UUID",
+                "Alice",
+                wire::PlanCode::Pro,
+            )),
+            wire::ServerFrame::AuthChallenge {
+                nonce: "bad".to_owned(),
+                expires_at_ms: 1_000,
+            },
+        ] {
+            let conns_before = server.ws_connection_count();
+            server.push_server_frame(bad_frame);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while server.ws_connection_count() <= conns_before {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        server.state().lock().default_user_id =
+            SmolStr::new_static("99999999-2222-3333-4444-555555555555");
+        sign_in(&auth).await;
+        assert_eq!(
+            wait_for_close_reason(&mut news3).await,
+            StreamCloseReason::Authentication
+        );
+
+        server.state().lock().default_user_id =
+            SmolStr::new_static("11111111-2222-3333-4444-555555555555");
+        sign_in(&auth).await;
+        let mut news4 = client.subscribe_news().await.expect("news4");
+        server.state().lock().ws_reject_connect_count = 1;
+        server.close_ws_connections();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::News(
+                wire::NewsEvent::Item(wire::NewsItem {
+                    id: "after-reject".to_owned(),
+                    kind: wire::NewsKind::General,
+                    source: wire::NewsSource::Telegram,
+                    channel: None,
+                    title: None,
+                    content: "ok".to_owned(),
+                    url: None,
+                    published_at_ms: 1_700_000_000_000,
+                }),
+            )));
+            if let Ok(Some(StreamEvent::Item(_))) =
+                tokio::time::timeout(Duration::from_millis(40), news4.recv()).await
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+        }
+
         client.shutdown();
     });
 }
@@ -1580,7 +1213,7 @@ fn ws_client_injected_socket_write_read_and_ping_errors() {
             }),
         );
         assert!(matches!(
-            write_client.fetch_pentagon_pizza().await,
+            write_client.x_selections().await,
             Err(KytrixError::Network { .. })
         ));
         write_client.shutdown();
@@ -1601,7 +1234,7 @@ fn ws_client_injected_socket_write_read_and_ping_errors() {
             }),
         );
         assert!(matches!(
-            read_client.fetch_pentagon_pizza().await,
+            read_client.x_selections().await,
             Err(KytrixError::Network { .. })
         ));
         read_client.shutdown();
@@ -1627,7 +1260,7 @@ fn ws_client_injected_socket_write_read_and_ping_errors() {
             }),
         );
         assert!(matches!(
-            ping_client.fetch_pentagon_pizza().await,
+            ping_client.x_selections().await,
             Err(KytrixError::Network { .. })
         ));
         ping_client.shutdown();
@@ -1658,16 +1291,15 @@ impl WsSocket for ProbeTestWsSocket {
     ) -> BoxFuture<'a, Result<(), TransportError>> {
         let incoming_tx = self.incoming_tx.clone();
         Box::pin(async move {
-            if let Ok(req) = proto::Request::decode(data.as_ref()) {
+            let mut buf = bitcode::Buffer::new();
+            if let Ok(req) = decode_client_frame_with(data.as_ref(), &mut buf) {
                 let id = req.id;
-                if let WsAction::Reply(payload) = default_ws_action(req) {
-                    let msg = proto::ServerMessage {
-                        message: Some(proto::server_message::Message::Response(proto::Response {
-                            id,
-                            response: Some(payload),
-                        })),
-                    };
-                    let _ = incoming_tx.send(WsMessage::Binary(Bytes::from(msg.encode_to_vec())));
+                if let WsAction::Reply(result) = default_ws_action(req) {
+                    let bytes = encode_server_frame_into(
+                        &wire::ServerFrame::Response { id, result },
+                        &mut buf,
+                    );
+                    let _ = incoming_tx.send(WsMessage::Binary(bytes));
                 }
             }
             Ok(())
@@ -1743,7 +1375,7 @@ fn ws_client_t0_rtt_and_mismatched_pong_rejection() {
             test_handle(),
             KytrixClientConfig {
                 ping_interval: Duration::from_secs(60),
-                pong_timeout: Duration::from_secs(5),
+                pong_timeout: Duration::from_secs(2),
                 ..KytrixClientConfig::default()
             },
             Arc::new(|| 1_700_000_000i64),
@@ -1751,8 +1383,8 @@ fn ws_client_t0_rtt_and_mismatched_pong_rejection() {
         );
         let mut ws_metrics_rx = client.subscribe_ws_metrics();
 
-        let pizza = client.fetch_pentagon_pizza().await.expect("pizza");
-        assert_eq!(pizza.defcon_level, 3);
+        let selections = client.x_selections().await.expect("x selections");
+        assert_eq!(selections.len(), 1);
 
         let (tx, mut ping_rx) = tokio::time::timeout(Duration::from_secs(1), conn_rx.recv())
             .await
@@ -1779,6 +1411,7 @@ fn ws_client_t0_rtt_and_mismatched_pong_rejection() {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(ws_metrics_rx.borrow().as_ref().and_then(|m| m.rtt_ms), None);
 
+        tokio::time::sleep(Duration::from_millis(20)).await;
         let _ = tx.send(WsMessage::Pong(token));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         while ws_metrics_rx
@@ -1844,17 +1477,22 @@ fn ws_client_strict_rfc6455_liveness_reconnects_with_active_binary_stream() {
             .expect("ping1 timeout")
             .expect("ping1");
 
-        let news_msg = proto::ServerMessage {
-            message: Some(proto::server_message::Message::Event(proto::Event {
-                event: Some(proto::event::Event::News(proto::types::v1::News {
-                    kind: proto::types::v1::NewsKind::Crypto as i32,
+        let mut buf = bitcode::Buffer::new();
+        let news_bytes = encode_server_frame_into(
+            &wire::ServerFrame::Push(wire::PushEvent::News(wire::NewsEvent::Item(
+                wire::NewsItem {
+                    id: "keep-id".to_owned(),
+                    kind: wire::NewsKind::Crypto,
+                    source: wire::NewsSource::Telegram,
+                    channel: None,
                     title: None,
                     content: "keep-streaming".to_owned(),
-                    timestamp: 1000,
-                })),
-            })),
-        };
-        let news_bytes = Bytes::from(news_msg.encode_to_vec());
+                    url: None,
+                    published_at_ms: 1_700_000_000_000,
+                },
+            ))),
+            &mut buf,
+        );
 
         let mut reconnected = None;
         for _ in 0..12 {
@@ -1873,10 +1511,10 @@ fn ws_client_strict_rfc6455_liveness_reconnects_with_active_binary_stream() {
                 .expect("reconnect timeout")
                 .expect("conn2"),
         };
-        assert_eq!(
-            next_item(&mut news).await.content.as_str(),
-            "keep-streaming"
-        );
+        let NewsEvent::Item(item) = next_item(&mut news).await else {
+            panic!("expected news item");
+        };
+        assert_eq!(item.content.as_str(), "keep-streaming");
 
         let ping2 = tokio::time::timeout(Duration::from_secs(1), ping_rx2.recv())
             .await
@@ -2048,7 +1686,7 @@ fn ws_client_proxy_isolation_system_route_zero_extra_os_lookups() {
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
         let _ = client
-            .fetch_pentagon_pizza()
+            .x_selections()
             .await
             .expect("unrelated route switch to Direct keeps connection alive");
         assert_eq!(system_provider.resolve_calls(), resolve_calls_after_connect);
@@ -2066,32 +1704,34 @@ fn ws_client_proxy_isolation_system_route_zero_extra_os_lookups() {
             ));
         tokio::time::sleep(Duration::from_millis(30)).await;
         let _ = client
-            .fetch_pentagon_pizza()
+            .x_selections()
             .await
             .expect("unrelated route switch to Http keeps connection alive");
         assert_eq!(system_provider.resolve_calls(), resolve_calls_after_connect);
         assert_eq!(server.ws_connection_count(), 1);
 
-        server.push_server_message(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Event(proto::Event {
-                event: Some(proto::event::Event::News(proto::types::v1::News {
-                    kind: proto::types::v1::NewsKind::Crypto as i32,
-                    title: None,
-                    content: "isolated-live".to_owned(),
-                    timestamp: 1001,
-                })),
-            })),
-        });
-        assert_eq!(
-            next_item(&mut news_stream).await.content.as_str(),
-            "isolated-live"
-        );
+        server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::News(
+            wire::NewsEvent::Item(wire::NewsItem {
+                id: "iso-1".to_owned(),
+                kind: wire::NewsKind::Crypto,
+                source: wire::NewsSource::Telegram,
+                channel: None,
+                title: None,
+                content: "isolated-live".to_owned(),
+                url: None,
+                published_at_ms: 1_700_000_001_000,
+            }),
+        )));
+        let NewsEvent::Item(item) = next_item(&mut news_stream).await else {
+            panic!("expected news item");
+        };
+        assert_eq!(item.content.as_str(), "isolated-live");
 
         system_provider.set_fingerprint(2);
         assert!(transport.router().refresh_system_proxy());
         tokio::time::sleep(Duration::from_millis(30)).await;
         let _ = client
-            .fetch_pentagon_pizza()
+            .x_selections()
             .await
             .expect("System MetadataUpdated with identical proxy keeps connection alive");
         let resolve_calls_after_os_refresh = system_provider.resolve_calls();
@@ -2106,7 +1746,7 @@ fn ws_client_proxy_isolation_system_route_zero_extra_os_lookups() {
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
         let _ = client
-            .fetch_pentagon_pizza()
+            .x_selections()
             .await
             .expect("MetadataUpdated from System->Direct keeps connection alive");
         assert_eq!(
@@ -2119,7 +1759,7 @@ fn ws_client_proxy_isolation_system_route_zero_extra_os_lookups() {
         assert!(transport.router().refresh_system_proxy());
         tokio::time::sleep(Duration::from_millis(30)).await;
         let _ = client
-            .fetch_pentagon_pizza()
+            .x_selections()
             .await
             .expect("Direct override ignores OS proxy refresh");
         assert_eq!(
@@ -2213,16 +1853,15 @@ impl WsSocket for AutoReplyTrackingWsSocket {
     ) -> BoxFuture<'a, Result<(), TransportError>> {
         let incoming_tx = self.incoming_tx.clone();
         Box::pin(async move {
-            if let Ok(req) = proto::Request::decode(data.as_ref()) {
+            let mut buf = bitcode::Buffer::new();
+            if let Ok(req) = decode_client_frame_with(data.as_ref(), &mut buf) {
                 let id = req.id;
-                if let WsAction::Reply(payload) = default_ws_action(req) {
-                    let msg = proto::ServerMessage {
-                        message: Some(proto::server_message::Message::Response(proto::Response {
-                            id,
-                            response: Some(payload),
-                        })),
-                    };
-                    let _ = incoming_tx.send(WsMessage::Binary(Bytes::from(msg.encode_to_vec())));
+                if let WsAction::Reply(result) = default_ws_action(req) {
+                    let bytes = encode_server_frame_into(
+                        &wire::ServerFrame::Response { id, result },
+                        &mut buf,
+                    );
+                    let _ = incoming_tx.send(WsMessage::Binary(bytes));
                 }
             }
             Ok(())
@@ -2249,6 +1888,20 @@ impl WsSocket for AutoReplyTrackingWsSocket {
         Box::pin(async move {
             closed.store(true, Ordering::SeqCst);
         })
+    }
+}
+
+struct FailingSystemProxy;
+
+impl SystemProxyProvider for FailingSystemProxy {
+    fn resolve(&self, _target: &Url) -> Result<ResolvedProxy, TransportError> {
+        Err(TransportError::SystemProxy {
+            reason: SmolStr::new_static("simulated system proxy lookup failure"),
+        })
+    }
+
+    fn fingerprint(&self) -> u64 {
+        1
     }
 }
 
@@ -2524,7 +2177,7 @@ fn ws_client_inflight_dial_abort_and_post_dial_route_race() {
             }),
         );
         assert!(matches!(
-            failing_client.fetch_pentagon_pizza().await,
+            failing_client.x_selections().await,
             Err(KytrixError::Network { .. })
         ));
         failing_client.shutdown();

@@ -1,7 +1,7 @@
 use ahash::AHashSet;
 use data_core::{address::SolanaAddress, error::LocalizedError as _, stream::StreamCloseReason};
 use kytrix_model::{
-    domains::{WalletSelection, WalletSelectionsPage, WalletTransfer, compare_wallet_selections},
+    domains::{WalletSelection, WalletTransfer, compare_wallet_selections},
     error::{KytrixError, MutationUnknown},
     session::SessionEntitlements,
 };
@@ -48,8 +48,8 @@ pub fn validate_solana_address(raw: &str) -> Result<SmolStr, SolanaAddressValida
     Ok(canonical)
 }
 
-pub fn solscan_tx_url(event_id: &str) -> SmolStr {
-    format_smolstr!("{SOLSCAN_TX_BASE_URL}{event_id}")
+pub fn solscan_tx_url(tx_hash: &str) -> SmolStr {
+    format_smolstr!("{SOLSCAN_TX_BASE_URL}{tx_hash}")
 }
 
 pub fn solscan_account_url(address: &str) -> SmolStr {
@@ -85,9 +85,9 @@ pub enum TransferDirection {
 }
 
 impl TransferDirection {
-    pub fn resolve(from: &str, to: &str, monitored: &AHashSet<SmolStr>) -> Self {
-        let from_monitored = monitored.contains(from);
-        let to_monitored = monitored.contains(to);
+    pub fn resolve(from: Option<&str>, to: Option<&str>, monitored: &AHashSet<SmolStr>) -> Self {
+        let from_monitored = from.is_some_and(|addr| monitored.contains(addr));
+        let to_monitored = to.is_some_and(|addr| monitored.contains(addr));
         match (from_monitored, to_monitored) {
             (true, true) => Self::SelfTransfer,
             (false, true) => Self::Incoming,
@@ -135,8 +135,8 @@ impl TransferFeed {
             return false;
         }
         let insertion = self.items.iter().position(|current| {
-            current.timestamp < transfer.timestamp
-                || (current.timestamp == transfer.timestamp
+            current.timestamp_ms < transfer.timestamp_ms
+                || (current.timestamp_ms == transfer.timestamp_ms
                     && current.event_id.as_str() < transfer.event_id.as_str())
         });
         if self.items.len() >= MAX_TRANSFERS && insertion.is_none() {
@@ -176,37 +176,18 @@ pub struct SessionQuota {
 }
 
 pub fn extract_solana_wallet_limit(state: &SessionEntitlements) -> usize {
-    state.limit_for("solana_wallet_monitoring").unwrap_or(0) as usize
-}
-
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub enum SolanaWalletDataError {
-    #[error("the confirmed Solana wallet address does not fit the monitored address list")]
-    InconsistentSelections,
-}
-
-impl SolanaWalletDataError {
-    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
-        match self {
-            Self::InconsistentSelections => {
-                lang.text("widget.solana_wallet.inconsistent_selections")
-            }
-        }
-    }
+    state.features.solana_wallet as usize
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelectionData {
     pub selections: Vec<WalletSelection>,
-    pub limit: usize,
 }
 
 impl SelectionData {
-    pub fn from_page(page: WalletSelectionsPage) -> Self {
-        Self {
-            selections: page.selections,
-            limit: page.limit,
-        }
+    pub fn from_vec(mut selections: Vec<WalletSelection>) -> Self {
+        selections.sort_by(compare_wallet_selections);
+        Self { selections }
     }
 
     pub fn contains(&self, address: &str) -> bool {
@@ -221,41 +202,6 @@ impl SelectionData {
             set.insert(selection.address.clone());
         }
         set
-    }
-
-    pub fn with_added(
-        &self,
-        requested: &str,
-        selection: WalletSelection,
-        effective_limit: usize,
-    ) -> Result<Self, SolanaWalletDataError> {
-        if selection.address.as_str() != requested
-            || self.selections.len() >= effective_limit
-            || self.contains(selection.address.as_str())
-        {
-            return Err(SolanaWalletDataError::InconsistentSelections);
-        }
-        let mut selections = Vec::with_capacity(self.selections.len() + 1);
-        selections.extend(self.selections.iter().cloned());
-        selections.push(selection);
-        selections.sort_by(compare_wallet_selections);
-        Ok(Self {
-            selections,
-            limit: self.limit,
-        })
-    }
-
-    pub fn with_deleted(&self, address: &str) -> Self {
-        let selections = self
-            .selections
-            .iter()
-            .filter(|current| current.address.as_str() != address)
-            .cloned()
-            .collect();
-        Self {
-            selections,
-            limit: self.limit,
-        }
     }
 }
 
@@ -324,7 +270,6 @@ pub enum SelectionFeedback {
     QuotaFull,
     Rejected(KytrixError),
     Unknown(MutationUnknown),
-    Inconsistent(SolanaWalletDataError),
     Service(SolanaWalletError),
 }
 
@@ -333,9 +278,7 @@ impl SelectionFeedback {
         match self {
             Self::Added => AlertTone::Success,
             Self::Duplicate | Self::QuotaFull | Self::Unknown(_) => AlertTone::Warning,
-            Self::Validation(_) | Self::Rejected(_) | Self::Inconsistent(_) | Self::Service(_) => {
-                AlertTone::Danger
-            }
+            Self::Validation(_) | Self::Rejected(_) | Self::Service(_) => AlertTone::Danger,
         }
     }
 
@@ -350,7 +293,6 @@ impl SelectionFeedback {
             Self::Duplicate | Self::QuotaFull => lang.text("widget.solana_wallet.conflict"),
             Self::Rejected(err) => lang.text(err.i18n_key()),
             Self::Unknown(unknown) => lang.text(unknown.i18n_key()),
-            Self::Inconsistent(err) => err.localized_message(lang),
             Self::Service(err) => err.localized_message(lang),
         }
     }

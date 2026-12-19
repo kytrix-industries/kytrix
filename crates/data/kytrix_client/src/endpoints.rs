@@ -15,7 +15,7 @@ pub const ROUTE_KEY_X_MEDIA: RouteKey = RouteKey::new_static(ROUTE_X_MEDIA);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KytrixEndpoints {
     pub account_origin: Url,
-    pub api_resource: Url,
+    pub api_origin: Url,
     pub ws_url: Url,
 }
 
@@ -26,21 +26,32 @@ impl KytrixEndpoints {
 
     pub fn for_environment(production: bool) -> Self {
         if production {
-            Self {
-                account_origin: Url::parse("https://account.kytrix.xyz")
-                    .expect("valid production account origin"),
-                api_resource: Url::parse("https://api.kytrix.xyz/")
-                    .expect("valid production api resource"),
-                ws_url: Url::parse("wss://api.kytrix.xyz").expect("valid production ws url"),
-            }
-        } else {
-            Self {
-                account_origin: Url::parse("http://account.localhost")
-                    .expect("valid development account origin"),
-                api_resource: Url::parse("http://api.localhost/")
-                    .expect("valid development api resource"),
-                ws_url: Url::parse("ws://api.localhost").expect("valid development ws url"),
-            }
+            return Self::production_defaults();
+        }
+        let account = std::env::var("KYTRIX_ACCOUNT_ORIGIN").ok();
+        let api = std::env::var("KYTRIX_API_ORIGIN").ok();
+        let ws = std::env::var("KYTRIX_WS_URL").ok();
+        Self::development_with_overrides(account.as_deref(), api.as_deref(), ws.as_deref())
+    }
+
+    pub fn production_defaults() -> Self {
+        Self {
+            account_origin: Url::parse("https://account.kytrix.xyz")
+                .expect("valid production account origin"),
+            api_origin: Url::parse("https://api.kytrix.xyz").expect("valid production api origin"),
+            ws_url: Url::parse("wss://api.kytrix.xyz/ws").expect("valid production ws url"),
+        }
+    }
+
+    pub fn development_with_overrides(
+        account_origin: Option<&str>,
+        api_origin: Option<&str>,
+        ws_url: Option<&str>,
+    ) -> Self {
+        Self {
+            account_origin: parse_override_url(account_origin, "http://localhost:8080"),
+            api_origin: parse_override_url(api_origin, "http://localhost:8080"),
+            ws_url: parse_override_url(ws_url, "ws://localhost:8080/ws"),
         }
     }
 
@@ -49,19 +60,19 @@ impl KytrixEndpoints {
     }
 
     pub fn oauth_token_url(&self) -> Url {
-        self.account_origin
+        self.api_origin
             .join("/oauth/token")
             .expect("valid oauth token url")
     }
 
     pub fn oauth_revoke_url(&self) -> Url {
-        self.account_origin
+        self.api_origin
             .join("/oauth/revoke")
             .expect("valid oauth revoke url")
     }
 
     pub fn dashboard_handoff_url(&self) -> Url {
-        self.api_resource
+        self.api_origin
             .join(DASHBOARD_HANDOFF_PATH)
             .expect("valid dashboard handoff url")
     }
@@ -69,8 +80,8 @@ impl KytrixEndpoints {
     pub fn dashboard_url_with_code(&self, code: &str) -> SmolStr {
         let mut url = self
             .account_origin
-            .join("/dashboard")
-            .expect("valid dashboard url");
+            .join("/account")
+            .expect("valid account url");
         url.set_fragment(Some(code));
         SmolStr::new(url.as_str())
     }
@@ -91,7 +102,6 @@ impl KytrixEndpoints {
             .append_pair("state", state)
             .append_pair("code_challenge", code_challenge)
             .append_pair("code_challenge_method", "S256")
-            .append_pair("resource", self.api_resource.as_str())
             .append_pair("scope", SCOPE)
             .append_pair("dpop_jkt", dpop_jkt);
         SmolStr::new(url.as_str())
@@ -111,4 +121,12 @@ impl KytrixEndpoints {
         }
         SmolStr::new(htu.as_str())
     }
+}
+
+fn parse_override_url(override_value: Option<&str>, fallback: &str) -> Url {
+    override_value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| Url::parse(value).ok())
+        .unwrap_or_else(|| Url::parse(fallback).expect("valid fallback url"))
 }

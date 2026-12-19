@@ -1,43 +1,20 @@
-use std::{cell::RefCell, rc::Rc};
-
 use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
     chart::{ChartContent, ChartLayer, DiscInstance},
     color::Color,
-    controls::{
-        button::{ButtonTone, IconButton},
-        feedback::{Badge, BadgeTone},
-    },
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::{ContentBox, Separator},
-    },
+    controls::feedback::{Badge, BadgeTone},
+    kit::{context::UiContext, surface::Separator},
     math::{LogicalEdges, LogicalPoint, px},
-    runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextWrap},
-    theme::{ControlSize, IconSize, TextRole, Theme, blend_over},
+    theme::{TextRole, Theme, blend_over},
     tree::NodeId,
 };
 use widget::services::LanguageState;
 
 use crate::model::{DefconLevel, PentagonPizzaReading, format_timestamp, format_utc_offset};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UiAction {
-    Refresh,
-}
-
-pub type UiActionQueue = Rc<RefCell<Vec<UiAction>>>;
-
-#[derive(Clone, Copy, Debug)]
-pub struct ToolbarHandles {
-    pub countdown_pill: Option<NodeId>,
-    pub countdown_text: Option<NodeId>,
-}
 
 pub fn severity_color(level: DefconLevel, theme: &Theme) -> Color {
     match level {
@@ -61,97 +38,6 @@ pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
 fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, _start: NodeId) {
     let root = ctx.root();
     ctx.window.mark_layout_dirty(root);
-}
-
-pub fn render_toolbar(
-    ctx: &mut UiContext<'_>,
-    toolbar_slot: NodeId,
-    countdown_label: Option<&SmolStr>,
-    refresh_disabled: bool,
-    actions: &UiActionQueue,
-    dispatcher: &Dispatcher,
-    lang: &LanguageState,
-) -> ToolbarHandles {
-    clear_children_and_layout_cache(ctx, toolbar_slot);
-
-    let mut countdown_pill = None;
-    let mut countdown_text = None;
-
-    if let Some(label) = countdown_label {
-        let pill = ContentBox::new()
-            .layout(
-                LayoutStyle::default()
-                    .row()
-                    .height(ControlSize::Xs.height())
-                    .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-                    .align_center()
-                    .gap(px(4.0), px(0.0))
-                    .flex_shrink(0.0),
-            )
-            .mount(ctx, toolbar_slot);
-        ctx.set_a11y(
-            pill,
-            accesskit::Role::Status,
-            SmolStr::new_static("Next refresh"),
-            Some(label.clone()),
-        );
-        Icon::new(IconName::Clock)
-            .icon_size(IconSize::Xs)
-            .color(ctx.theme.palette.text_muted)
-            .mount(ctx, pill);
-        let mut style = ctx
-            .theme
-            .text_style(TextRole::NumericCompact, ctx.theme.palette.text_secondary);
-        style.wrap = TextWrap::NoWrap;
-        let text_node = ctx.mount_text_styled(
-            pill,
-            label.clone(),
-            style,
-            LayoutStyle::default().flex_shrink(0.0),
-        );
-        countdown_pill = Some(pill);
-        countdown_text = Some(text_node);
-    }
-
-    let action_queue = Rc::clone(actions);
-    let wake = dispatcher.clone();
-    IconButton::new(
-        IconName::Refresh,
-        lang.text("widget.pentagon_pizza_index.refresh_now"),
-    )
-    .tone(ButtonTone::Default)
-    .size(ControlSize::Xs)
-    .disabled(refresh_disabled)
-    .mount_with(ctx, toolbar_slot, move || {
-        action_queue.borrow_mut().push(UiAction::Refresh);
-        wake.wake();
-    });
-
-    clear_subtree_layout_cache(ctx, toolbar_slot);
-    ToolbarHandles {
-        countdown_pill,
-        countdown_text,
-    }
-}
-
-pub fn update_countdown_in_place(
-    ctx: &mut UiContext<'_>,
-    handles: ToolbarHandles,
-    label: &SmolStr,
-) -> bool {
-    let Some(text_node) = handles.countdown_text else {
-        return false;
-    };
-    let changed =
-        ctx.window.text(text_node).is_some() && ctx.window.set_text(text_node, label.clone());
-    if changed {
-        invalidate_ancestors_layout(ctx, text_node);
-        if let Some(pill) = handles.countdown_pill {
-            ctx.window.set_a11y_value(pill, Some(label.clone()));
-        }
-        ctx.window.mark_scene_dirty();
-    }
-    changed
 }
 
 pub fn render_body(

@@ -59,12 +59,7 @@ pub const STALE_AFTER: Duration = Duration::from_secs(300);
 
 pub const ATTRIBUTION_URL: &str = "https://www.openstreetmap.org/copyright";
 
-pub const SOG_UNAVAILABLE: u32 = 1_023;
-pub const COG_UNAVAILABLE: u32 = 3_600;
-pub const HEADING_UNAVAILABLE: u32 = 511;
-const NAV_STATUS_UNDEFINED: u8 = 15;
-
-pub const HOVER_FIELD_KEYS: [&str; 16] = [
+pub const HOVER_FIELD_KEYS: [&str; 11] = [
     "widget.shipping_chokepoints.hover.ship_name",
     "widget.shipping_chokepoints.hover.mmsi",
     "widget.shipping_chokepoints.hover.imo",
@@ -72,33 +67,10 @@ pub const HOVER_FIELD_KEYS: [&str; 16] = [
     "widget.shipping_chokepoints.hover.ship_type",
     "widget.shipping_chokepoints.hover.flag",
     "widget.shipping_chokepoints.hover.destination",
-    "widget.shipping_chokepoints.hover.eta",
-    "widget.shipping_chokepoints.hover.draught",
     "widget.shipping_chokepoints.hover.dimensions",
-    "widget.shipping_chokepoints.hover.speed",
-    "widget.shipping_chokepoints.hover.course",
     "widget.shipping_chokepoints.hover.heading",
-    "widget.shipping_chokepoints.hover.nav_status",
     "widget.shipping_chokepoints.hover.updated",
     "widget.shipping_chokepoints.hover.static_updated_at",
-];
-
-pub const NAV_STATUS_KEYS: [&str; 15] = [
-    "widget.shipping_chokepoints.nav_status.0",
-    "widget.shipping_chokepoints.nav_status.1",
-    "widget.shipping_chokepoints.nav_status.2",
-    "widget.shipping_chokepoints.nav_status.3",
-    "widget.shipping_chokepoints.nav_status.4",
-    "widget.shipping_chokepoints.nav_status.5",
-    "widget.shipping_chokepoints.nav_status.6",
-    "widget.shipping_chokepoints.nav_status.7",
-    "widget.shipping_chokepoints.nav_status.8",
-    "widget.shipping_chokepoints.nav_status.9",
-    "widget.shipping_chokepoints.nav_status.10",
-    "widget.shipping_chokepoints.nav_status.11",
-    "widget.shipping_chokepoints.nav_status.12",
-    "widget.shipping_chokepoints.nav_status.13",
-    "widget.shipping_chokepoints.nav_status.14",
 ];
 
 pub fn land_tier(metres_per_pixel: f32) -> usize {
@@ -844,47 +816,21 @@ pub fn flag_for_mid(mid: u32) -> Option<&'static str> {
         .map(|index| ITU_MID_FLAGS[index].1)
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct NavStatus(u8);
-
-impl NavStatus {
-    pub const fn index(self) -> u8 {
-        self.0
-    }
-}
-
-pub fn nav_status_of(nav_status: u32) -> Option<NavStatus> {
-    u8::try_from(nav_status)
-        .ok()
-        .filter(|status| *status < NAV_STATUS_UNDEFINED)
-        .map(NavStatus)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Vessel {
     pub mmsi: u32,
     pub ship_type: ShipType,
     pub position: [f32; 2],
-    pub sog: u32,
-    pub cog: u32,
-    pub heading: u32,
+    pub heading: Option<u16>,
 }
 
 impl Vessel {
     pub fn facing(self) -> f32 {
-        if self.cog != COG_UNAVAILABLE {
-            self.cog as f32 / 10.0
-        } else if self.heading != HEADING_UNAVAILABLE {
-            self.heading as f32
-        } else {
-            0.0
-        }
+        self.heading.map_or(0.0, f32::from)
     }
 
     pub const fn is_directional(self) -> bool {
-        !matches!(self.ship_type, ShipType::Unknown)
-            && self.sog != 0
-            && (self.cog != COG_UNAVAILABLE || self.heading != HEADING_UNAVAILABLE)
+        !matches!(self.ship_type, ShipType::Unknown) && self.heading.is_some()
     }
 }
 
@@ -915,15 +861,10 @@ pub struct VesselDetails {
     pub imo: Option<SmolStr>,
     pub call_sign: Option<SmolStr>,
     pub ship_type: Option<ShipType>,
-    pub flag: Option<&'static str>,
+    pub flag: Option<SmolStr>,
     pub destination: Option<SmolStr>,
-    pub eta: Option<SmolStr>,
-    pub draught: Option<SmolStr>,
     pub dimensions: Option<SmolStr>,
-    pub speed: Option<SmolStr>,
-    pub course: Option<SmolStr>,
     pub heading: Option<SmolStr>,
-    pub nav_status: Option<NavStatus>,
     pub updated: Option<SmolStr>,
     pub static_updated_at: Option<SmolStr>,
 }
@@ -944,51 +885,34 @@ impl VesselDetails {
                 }
             }),
             mmsi: format_smolstr!("{mmsi}"),
-            imo: ship.and_then(|ship| (ship.imo != 0).then(|| format_smolstr!("{}", ship.imo))),
+            imo: ship.and_then(|ship| {
+                ship.imo
+                    .filter(|&imo| imo != 0)
+                    .map(|imo| format_smolstr!("{imo}"))
+            }),
             call_sign: ship
-                .and_then(|ship| (!ship.call_sign.is_empty()).then(|| ship.call_sign.clone())),
+                .and_then(|ship| ship.callsign.as_ref().filter(|s| !s.is_empty()).cloned()),
             ship_type: ship.map(|ship| ShipType::from_code(ship.ship_type)),
-            flag: ship.and_then(|ship| flag_for_mid(ship.flag_mid)),
+            flag: ship
+                .and_then(|ship| ship.flag.as_ref().filter(|f| !f.is_empty()).cloned())
+                .or_else(|| flag_for_mid(mmsi / 1_000_000).map(SmolStr::new_static)),
             destination: ship
-                .and_then(|ship| (!ship.destination.is_empty()).then(|| ship.destination.clone())),
-            eta: ship.and_then(|ship| {
-                let carries_eta = ship.eta_month != 0
-                    || ship.eta_day != 0
-                    || ship.eta_hour != 0
-                    || ship.eta_minute != 0;
-                carries_eta.then(|| {
-                    format_smolstr!(
-                        "{:02}-{:02} {:02}:{:02}",
-                        ship.eta_month,
-                        ship.eta_day,
-                        ship.eta_hour,
-                        ship.eta_minute
-                    )
-                })
-            }),
-            draught: ship.and_then(|ship| {
-                (ship.draught != 0)
-                    .then(|| format_smolstr!("{}.{} m", ship.draught / 10, ship.draught % 10))
-            }),
+                .and_then(|ship| ship.destination.as_ref().filter(|d| !d.is_empty()).cloned()),
             dimensions: ship.and_then(|ship| {
-                let length = ship.dim_to_bow.saturating_add(ship.dim_to_stern);
-                let breadth = ship.dim_to_port.saturating_add(ship.dim_to_starboard);
+                let length = ship.length_m.unwrap_or(0);
+                let breadth = ship.width_m.unwrap_or(0);
                 (length != 0 || breadth != 0).then(|| format_smolstr!("{length} × {breadth} m"))
             }),
-            speed: (position.sog != SOG_UNAVAILABLE)
-                .then(|| format_smolstr!("{}.{} kn", position.sog / 10, position.sog % 10)),
-            course: (position.cog != COG_UNAVAILABLE)
-                .then(|| format_smolstr!("{}.{}°", position.cog / 10, position.cog % 10)),
-            heading: (position.heading != HEADING_UNAVAILABLE)
-                .then(|| format_smolstr!("{}°", position.heading)),
-            nav_status: nav_status_of(position.nav_status),
-            updated: format_timestamp(position.last_update.as_i64(), zone),
+            heading: position
+                .heading
+                .map(|heading| format_smolstr!("{heading}°")),
+            updated: format_timestamp(position.updated_at_ms.as_i64(), zone),
             static_updated_at: ship
-                .and_then(|ship| format_timestamp(ship.static_updated_at.as_i64(), zone)),
+                .and_then(|ship| format_timestamp(ship.static_updated_at_ms.as_i64(), zone)),
         }
     }
 
-    pub fn hover_rows(&self, lang: &LanguageState) -> [(SmolStr, SmolStr); 16] {
+    pub fn hover_rows(&self, lang: &LanguageState) -> [(SmolStr, SmolStr); 11] {
         let unavailable = lang.text("widget.shipping_chokepoints.unavailable");
         let text = |value: Option<&SmolStr>| value.cloned().unwrap_or_else(|| unavailable.clone());
         let values = [
@@ -1000,19 +924,10 @@ impl VesselDetails {
                 || unavailable.clone(),
                 |ship_type| lang.text(ship_type.label_key()),
             ),
-            self.flag
-                .map_or_else(|| unavailable.clone(), SmolStr::new_static),
+            text(self.flag.as_ref()),
             text(self.destination.as_ref()),
-            text(self.eta.as_ref()),
-            text(self.draught.as_ref()),
             text(self.dimensions.as_ref()),
-            text(self.speed.as_ref()),
-            text(self.course.as_ref()),
             text(self.heading.as_ref()),
-            self.nav_status.map_or_else(
-                || unavailable.clone(),
-                |status| lang.text(NAV_STATUS_KEYS[usize::from(status.index())]),
-            ),
             text(self.updated.as_ref()),
             text(self.static_updated_at.as_ref()),
         ];
@@ -1074,7 +989,7 @@ impl VesselStore {
             self.positions.clear();
             self.epoch = update.epoch;
 
-            if update.timestamp == UnixMillis::ZERO {
+            if update.timestamp_ms == UnixMillis::ZERO {
                 self.applied = 0;
                 self.gap = true;
                 self.has_state = false;
@@ -1085,13 +1000,13 @@ impl VesselStore {
                 .extend(update.ships.iter().map(|entry| (entry.mmsi, entry.clone())));
             self.positions
                 .extend(update.positions.iter().map(|entry| (entry.mmsi, *entry)));
-            self.applied = update.sequence;
+            self.applied = update.seq;
             self.gap = false;
             self.has_state = true;
             return;
         }
 
-        if update.epoch == self.epoch && update.base == self.applied {
+        if update.epoch == self.epoch && update.base_seq == self.applied {
             for ship in &update.ships {
                 self.ships.insert(ship.mmsi, ship.clone());
             }
@@ -1102,7 +1017,7 @@ impl VesselStore {
                 self.ships.remove(mmsi);
                 self.positions.remove(mmsi);
             }
-            self.applied = update.sequence;
+            self.applied = update.seq;
             self.gap = false;
             self.has_state = true;
         } else {
@@ -1144,11 +1059,9 @@ impl VesselStore {
                     ShipType::from_code(ship.ship_type)
                 }),
                 position: project(
-                    position.longitude_microdeg as f32 / 1_000_000.0,
-                    position.latitude_microdeg as f32 / 1_000_000.0,
+                    position.lon_microdeg as f32 / 1_000_000.0,
+                    position.lat_microdeg as f32 / 1_000_000.0,
                 ),
-                sog: position.sog,
-                cog: position.cog,
                 heading: position.heading,
             });
         }

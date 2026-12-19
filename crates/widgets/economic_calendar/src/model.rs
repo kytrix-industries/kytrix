@@ -1,13 +1,12 @@
-use std::{
-    fmt,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{fmt, sync::Arc};
 
-use data_core::error::LocalizedError as _;
+use data_core::{error::LocalizedError as _, stream::StreamCloseReason};
 use i18n::{t, translate::Translate};
 use kytrix_model::{
-    domains::{CalendarEvent as ModelCalendarEvent, CalendarImportance, FinancialCalendar},
+    domains::{
+        CalendarDate, CalendarEvent as ModelCalendarEvent, CalendarImportance,
+        EconomicCalendarSnapshot,
+    },
     error::KytrixError,
 };
 use smol_str::{SmolStr, format_smolstr};
@@ -17,8 +16,6 @@ use widget::{
     services::LanguageState,
     status::{FailureSpec, LocalizedText, NoticeSpec},
 };
-
-pub const REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 const SECONDS_PER_DAY: u32 = 24 * 60 * 60;
 
@@ -83,13 +80,22 @@ pub struct CalendarEvent {
     pub country: SmolStr,
     pub name: SmolStr,
     pub reference: Option<SmolStr>,
+    pub actual: Option<SmolStr>,
+    pub forecast: Option<SmolStr>,
+    pub previous: Option<SmolStr>,
     pub importance: Importance,
     pub all_day: bool,
 }
 
+fn clean_optional_text(value: Option<SmolStr>) -> Option<SmolStr> {
+    value
+        .map(|text| SmolStr::new(text.trim()))
+        .filter(|text| !text.is_empty())
+}
+
 impl CalendarEvent {
     pub fn from_model(event: ModelCalendarEvent) -> Result<Self, CalendarParseError> {
-        let utc_date = parse_calendar_date(event.year, event.month, event.day)?;
+        let utc_date = parse_calendar_date(event.date)?;
         let seconds_of_day = match event.seconds_of_day {
             Some(seconds) if seconds < SECONDS_PER_DAY => Some(seconds),
             Some(seconds) => return Err(CalendarParseError::InvalidTimeOfDay { seconds }),
@@ -103,10 +109,10 @@ impl CalendarEvent {
             utc_date,
             country: SmolStr::new(event.country_code.trim().to_uppercase()),
             name: SmolStr::new(event.name.trim()),
-            reference: event
-                .reference
-                .map(|reference| SmolStr::new(reference.trim()))
-                .filter(|reference| !reference.is_empty()),
+            reference: clean_optional_text(event.reference),
+            actual: clean_optional_text(event.actual),
+            forecast: clean_optional_text(event.forecast),
+            previous: clean_optional_text(event.previous),
             importance: Importance::from(event.importance),
             all_day: seconds_of_day.is_none(),
         })
@@ -123,13 +129,14 @@ impl CalendarEvent {
     }
 }
 
-fn parse_calendar_date(year: u32, month: u32, day: u32) -> Result<Date, CalendarParseError> {
-    let invalid = || CalendarParseError::InvalidDate { year, month, day };
-    let year = i32::try_from(year).map_err(|_| invalid())?;
-    let month = u8::try_from(month).map_err(|_| invalid())?;
-    let month = Month::try_from(month).map_err(|_| invalid())?;
-    let day = u8::try_from(day).map_err(|_| invalid())?;
-    Date::from_calendar_date(year, month, day).map_err(|_| invalid())
+fn parse_calendar_date(date: CalendarDate) -> Result<Date, CalendarParseError> {
+    let invalid = || CalendarParseError::InvalidDate {
+        year: date.year,
+        month: date.month,
+        day: date.day,
+    };
+    let month = Month::try_from(date.month).map_err(|_| invalid())?;
+    Date::from_calendar_date(i32::from(date.year), month, date.day).map_err(|_| invalid())
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -138,7 +145,7 @@ pub struct CalendarSnapshot {
 }
 
 impl CalendarSnapshot {
-    pub fn from_model(calendar: FinancialCalendar) -> Result<Self, CalendarParseError> {
+    pub fn from_model(calendar: EconomicCalendarSnapshot) -> Result<Self, CalendarParseError> {
         let mut events = Vec::with_capacity(calendar.events.len());
         for event in calendar.events {
             events.push(CalendarEvent::from_model(event)?);
@@ -409,13 +416,12 @@ pub struct CalendarWarm {
     pub snapshot: Arc<CalendarSnapshot>,
     pub filter: CalendarFilter,
     pub scroll_y: f32,
-    pub next_refresh_at: Option<Instant>,
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum CalendarParseError {
     #[error("the calendar carried an invalid date: {year}-{month}-{day}")]
-    InvalidDate { year: u32, month: u32, day: u32 },
+    InvalidDate { year: i16, month: u8, day: u8 },
     #[error("the calendar carried an invalid time of day: {seconds} seconds")]
     InvalidTimeOfDay { seconds: u32 },
 }
@@ -455,6 +461,8 @@ pub enum EconomicCalendarError {
     Unavailable,
     #[error("the economic calendar request failed: {0}")]
     Service(KytrixError),
+    #[error("the economic calendar stream closed: {0:?}")]
+    StreamClosed(StreamCloseReason),
     #[error("the economic calendar could not be read: {0}")]
     Parse(#[from] CalendarParseError),
 }
@@ -468,12 +476,26 @@ impl From<KytrixError> for EconomicCalendarError {
     }
 }
 
+impl From<StreamCloseReason> for EconomicCalendarError {
+    fn from(reason: StreamCloseReason) -> Self {
+        match reason {
+            StreamCloseReason::Authentication => Self::Service(KytrixError::Authentication),
+            StreamCloseReason::EntitlementRequired => Self::EntitlementRequired,
+            other => Self::StreamClosed(other),
+        }
+    }
+}
+
 impl EconomicCalendarError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::EntitlementRequired => "entitlement_required",
             Self::Unavailable => "unavailable",
             Self::Parse(parse) => parse.code(),
+            Self::StreamClosed(reason) => {
+                let key = reason.i18n_key();
+                key.strip_prefix("error.stream.").unwrap_or(key)
+            }
             Self::Service(service) => {
                 let key = service.i18n_key();
                 key.strip_prefix("error.kytrix.").unwrap_or(key)
@@ -495,6 +517,7 @@ impl EconomicCalendarError {
             }
             Self::Unavailable => lang.text("error.economic_calendar.stream_unavailable"),
             Self::Parse(parse) => parse.localized_message(lang),
+            Self::StreamClosed(reason) => lang.text(reason.i18n_key()),
             Self::Service(service) => localize_kytrix_error(service, lang),
         }
     }
@@ -591,17 +614,6 @@ pub fn filter_choice_text(translate: &Translate, filter: &SmolStr, value: &SmolS
         filter = filter,
         value = value
     )
-}
-
-pub fn format_countdown(remaining_secs: u64) -> SmolStr {
-    let hours = remaining_secs / 3600;
-    let minutes = (remaining_secs % 3600) / 60;
-    let seconds = remaining_secs % 60;
-    if hours > 0 {
-        format_smolstr!("{:02}:{:02}:{:02}", hours, minutes, seconds)
-    } else {
-        format_smolstr!("{:02}:{:02}", minutes, seconds)
-    }
 }
 
 pub fn logged_out_notice(lang: &LanguageState) -> NoticeSpec {

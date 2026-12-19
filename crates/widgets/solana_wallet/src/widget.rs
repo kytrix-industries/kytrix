@@ -20,9 +20,8 @@ use crate::{
     config::SolanaWalletConfig,
     dialog::{DialogSnapshot, ManageAddressesDialog},
     model::{
-        SelectionData, SelectionFeedback, SessionQuota, SolanaWalletDataError, SolanaWalletError,
-        SolanaWalletWarm, TransferFeed, empty_addresses_notice, logged_out_notice,
-        validate_solana_address,
+        SelectionData, SelectionFeedback, SessionQuota, SolanaWalletError, SolanaWalletWarm,
+        TransferFeed, empty_addresses_notice, logged_out_notice, validate_solana_address,
     },
     service::{SelectionRpcResult, SolanaWalletService, TransferStreamEvent},
     ui::{
@@ -79,14 +78,7 @@ impl SolanaWalletWidget {
     }
 
     fn effective_limit(&self) -> Option<usize> {
-        let fetched = self.selections.as_ref().map(|data| data.limit);
-        match (self.session_quota, fetched) {
-            (Some(quota), Some(_)) if quota.revision > 1 => Some(quota.limit),
-            (Some(quota), Some(fetched_limit)) => Some(quota.limit.min(fetched_limit)),
-            (Some(quota), None) => Some(quota.limit),
-            (None, Some(fetched_limit)) => Some(fetched_limit),
-            (None, None) => None,
-        }
+        self.session_quota.map(|quota| quota.limit)
     }
 
     fn monitored_quota_pair(&self) -> Option<(usize, usize)> {
@@ -336,30 +328,20 @@ impl SolanaWalletWidget {
                         }
                     }
                 }
-                SelectionRpcResult::Added { requested, outcome } => {
+                SelectionRpcResult::Added(outcome) => {
                     self.selection_mutating = false;
-                    let limit = self.effective_limit().unwrap_or(0);
                     let feedback = match outcome {
-                        MutationOutcome::Confirmed(selection) => {
-                            match self.selections.as_ref().and_then(|current| {
-                                current.with_added(&requested, selection, limit).ok()
-                            }) {
-                                Some(updated) => {
-                                    self.selections = Some(updated);
-                                    self.rebuild_monitored_set();
-                                    self.selection_error = None;
-                                    self.toolbar_dirty = true;
-                                    self.body_dirty = true;
-                                    self.status_dirty = true;
-                                    if let Some(dialog) = self.dialog.as_mut() {
-                                        dialog.clear_input();
-                                    }
-                                    Some(SelectionFeedback::Added)
-                                }
-                                None => Some(SelectionFeedback::Inconsistent(
-                                    SolanaWalletDataError::InconsistentSelections,
-                                )),
+                        MutationOutcome::Confirmed(selections) => {
+                            self.selections = Some(SelectionData::from_vec(selections));
+                            self.rebuild_monitored_set();
+                            self.selection_error = None;
+                            self.toolbar_dirty = true;
+                            self.body_dirty = true;
+                            self.status_dirty = true;
+                            if let Some(dialog) = self.dialog.as_mut() {
+                                dialog.clear_input();
                             }
+                            Some(SelectionFeedback::Added)
                         }
                         MutationOutcome::Rejected(err) => Some(SelectionFeedback::Rejected(err)),
                         MutationOutcome::Unknown(unknown) => {
@@ -370,27 +352,16 @@ impl SolanaWalletWidget {
                         dialog.set_feedback(feedback);
                     }
                 }
-                SelectionRpcResult::Deleted { requested, outcome } => {
+                SelectionRpcResult::Deleted(outcome) => {
                     self.selection_mutating = false;
                     let feedback = match outcome {
-                        MutationOutcome::Confirmed(()) => {
-                            match self
-                                .selections
-                                .as_ref()
-                                .map(|current| current.with_deleted(&requested))
-                            {
-                                Some(updated) => {
-                                    self.selections = Some(updated);
-                                    self.rebuild_monitored_set();
-                                    self.toolbar_dirty = true;
-                                    self.body_dirty = true;
-                                    self.status_dirty = true;
-                                    None
-                                }
-                                None => Some(SelectionFeedback::Inconsistent(
-                                    SolanaWalletDataError::InconsistentSelections,
-                                )),
-                            }
+                        MutationOutcome::Confirmed(selections) => {
+                            self.selections = Some(SelectionData::from_vec(selections));
+                            self.rebuild_monitored_set();
+                            self.toolbar_dirty = true;
+                            self.body_dirty = true;
+                            self.status_dirty = true;
+                            None
                         }
                         MutationOutcome::Rejected(err) => Some(SelectionFeedback::Rejected(err)),
                         MutationOutcome::Unknown(unknown) => {
@@ -504,8 +475,9 @@ impl SolanaWalletWidget {
             }
             return;
         }
-        let effective_limit = self.effective_limit().unwrap_or(selections.limit);
-        if selections.selections.len() >= effective_limit {
+        if let Some(effective_limit) = self.effective_limit()
+            && selections.selections.len() >= effective_limit
+        {
             if let Some(dialog) = self.dialog.as_mut() {
                 dialog.set_feedback(Some(SelectionFeedback::QuotaFull));
             }

@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use i18n::locale::Locale;
 use kytrix_model::ports::KytrixDataSource;
@@ -13,7 +13,6 @@ use ui::{
 use widget::{
     contract::{Widget, WidgetContext, WidgetInit},
     descriptor::{WidgetCategory, WidgetDescriptor},
-    header::mount_trailing_header,
     identity::WidgetId,
     persistence::WidgetConfig,
     services::LanguageState,
@@ -25,12 +24,11 @@ use crate::{
     model::{
         CalendarSnapshot, CalendarTable, CalendarWarm, EconomicCalendarError, logged_out_notice,
     },
-    service::{CalendarPollService, CalendarStreamEvent},
+    service::{CalendarStreamEvent, CalendarStreamService},
     ui::{
-        BodySlots, FilterBarRender, GridRender, ToolbarHandles, UiAction, UiActionQueue,
+        BodySlots, FilterBarRender, GridRender, UiAction, UiActionQueue,
         clear_children_and_layout_cache, is_narrow_width, mount_body_slots,
-        refresh_body_slot_theme, render_filter_bar, render_grid, render_toolbar,
-        update_countdown_in_place,
+        refresh_body_slot_theme, render_filter_bar, render_grid,
     },
 };
 
@@ -42,7 +40,7 @@ pub struct EconomicCalendarWidget {
     header_slot: NodeId,
     body_slots: BodySlots,
     data_source: Option<Arc<dyn KytrixDataSource>>,
-    service: Option<CalendarPollService>,
+    service: Option<CalendarStreamService>,
     actions: UiActionQueue,
     account_id: Option<SmolStr>,
     last_account_gen: u64,
@@ -55,12 +53,8 @@ pub struct EconomicCalendarWidget {
     scroll_y: f32,
     viewport_height: f32,
     error: Option<EconomicCalendarError>,
-    in_flight: bool,
-    next_refresh_at: Option<Instant>,
-    countdown_secs: Option<u64>,
-    toolbar_handles: ToolbarHandles,
+    stream_connecting: bool,
     grid_handle: Option<DataGridHandle>,
-    toolbar_dirty: bool,
     filter_dirty: bool,
     grid_dirty: bool,
     status_dirty: bool,
@@ -74,24 +68,13 @@ impl EconomicCalendarWidget {
         if self.service.is_none()
             && let Some(data_source) = &self.data_source
         {
-            self.service = Some(CalendarPollService::new(
+            self.service = Some(CalendarStreamService::new(
                 Arc::clone(data_source),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
             ));
         }
         self.service.is_some()
-    }
-
-    fn refresh_disabled(&self) -> bool {
-        self.account_id.is_none() || self.in_flight || self.error.is_some()
-    }
-
-    fn displayed_countdown(&self) -> Option<u64> {
-        if self.account_id.is_none() || self.in_flight || self.error.is_some() {
-            return None;
-        }
-        self.countdown_secs
     }
 
     fn current_status(&self, lang: &LanguageState) -> (WidgetStatusState, bool) {
@@ -105,18 +88,13 @@ impl EconomicCalendarWidget {
                 has_content,
             );
         }
-        if self.in_flight {
-            let state = if self.snapshot.is_some() {
-                WidgetStatusState::Loading
-            } else {
-                WidgetStatusState::Connecting
-            };
-            return (state, self.snapshot.is_some());
-        }
         if self.snapshot.is_some() {
-            (WidgetStatusState::Ready, true)
-        } else {
+            return (WidgetStatusState::Ready, true);
+        }
+        if self.stream_connecting {
             (WidgetStatusState::Connecting, false)
+        } else {
+            (WidgetStatusState::Ready, true)
         }
     }
 
@@ -153,11 +131,7 @@ impl EconomicCalendarWidget {
         self.grid_dirty = true;
     }
 
-    fn start_for_current_account(
-        &mut self,
-        ctx: &mut WidgetContext<'_>,
-        initial_deadline: Option<Instant>,
-    ) {
+    fn start_for_current_account(&mut self, ctx: &mut WidgetContext<'_>) {
         if let Some(service) = self.service.as_mut() {
             service.stop();
         }
@@ -165,87 +139,28 @@ impl EconomicCalendarWidget {
 
         if self.account_id.is_none() {
             self.clear_data();
-            self.in_flight = false;
-            self.next_refresh_at = None;
-            self.countdown_secs = None;
-            self.toolbar_dirty = true;
+            self.stream_connecting = false;
             self.status_dirty = true;
             return;
         }
 
         if !self.ensure_service(ctx) {
-            self.in_flight = false;
-            self.next_refresh_at = None;
-            self.countdown_secs = None;
+            self.stream_connecting = false;
             self.error = Some(EconomicCalendarError::Unavailable);
-            self.toolbar_dirty = true;
             self.filter_dirty = true;
             self.grid_dirty = true;
             self.status_dirty = true;
             return;
         }
 
-        let live_deadline = initial_deadline.filter(|&d| d > Instant::now());
-        if let Some(deadline) = live_deadline {
-            self.in_flight = false;
-            self.next_refresh_at = Some(deadline);
-            let rem_ms = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as u64;
-            self.countdown_secs = Some(rem_ms.div_ceil(1000));
-        } else {
-            self.in_flight = true;
-            self.next_refresh_at = None;
-            self.countdown_secs = None;
-        }
-
+        self.stream_connecting = true;
         if let Some(service) = self.service.as_mut() {
-            service.start(live_deadline);
+            service.start();
         }
 
-        self.toolbar_dirty = true;
         self.filter_dirty = true;
         self.grid_dirty = true;
         self.status_dirty = true;
-    }
-
-    fn trigger_manual_refresh(&mut self, ctx: &mut WidgetContext<'_>) {
-        if self.refresh_disabled() {
-            return;
-        }
-        self.trigger_fetch(ctx);
-    }
-
-    fn trigger_fetch(&mut self, ctx: &mut WidgetContext<'_>) {
-        if self.account_id.is_none() {
-            return;
-        }
-        if !self.ensure_service(ctx) {
-            self.error = Some(EconomicCalendarError::Unavailable);
-            self.in_flight = false;
-            self.next_refresh_at = None;
-            self.countdown_secs = None;
-            self.toolbar_dirty = true;
-            self.status_dirty = true;
-            return;
-        }
-        self.error = None;
-        self.in_flight = true;
-        self.next_refresh_at = None;
-        self.countdown_secs = None;
-        self.toolbar_dirty = true;
-        self.filter_dirty = true;
-        self.status_dirty = true;
-
-        if let Some(service) = self.service.as_mut() {
-            if service.is_running() {
-                if !service.request_refresh() {
-                    service.start(None);
-                }
-            } else {
-                service.start(None);
-            }
-        }
     }
 
     fn drain_service_events(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -256,61 +171,33 @@ impl EconomicCalendarWidget {
         let zone = ctx.host.current_time_zone(ctx.reactive);
         for event in events {
             match event {
-                CalendarStreamEvent::Fetching => {
-                    self.in_flight = true;
+                CalendarStreamEvent::Connecting => {
+                    self.stream_connecting = true;
                     self.error = None;
-                    self.toolbar_dirty = true;
                     self.status_dirty = true;
                 }
-                CalendarStreamEvent::Loaded {
-                    snapshot,
-                    next_refresh_at,
-                } => {
+                CalendarStreamEvent::Active => {
+                    self.stream_connecting = false;
+                    self.error = None;
+                    self.status_dirty = true;
+                }
+                CalendarStreamEvent::Loaded(snapshot) => {
                     self.table.rebuild(Arc::clone(&snapshot), zone);
                     self.snapshot = Some(snapshot);
                     self.error = None;
-                    self.in_flight = false;
-                    self.next_refresh_at = Some(next_refresh_at);
-                    let rem_ms = next_refresh_at
-                        .saturating_duration_since(Instant::now())
-                        .as_millis() as u64;
-                    self.countdown_secs = Some(rem_ms.div_ceil(1000));
-                    self.toolbar_dirty = true;
+                    self.stream_connecting = false;
                     self.filter_dirty = true;
                     self.grid_dirty = true;
                     self.status_dirty = true;
                 }
-                CalendarStreamEvent::Failed { error } => {
+                CalendarStreamEvent::Failed(error) => {
                     if error.is_entitlement_required() {
                         self.clear_data();
                     }
                     self.error = Some(error);
-                    self.in_flight = false;
-                    self.next_refresh_at = None;
-                    self.countdown_secs = None;
-                    self.toolbar_dirty = true;
+                    self.stream_connecting = false;
                     self.status_dirty = true;
                 }
-            }
-        }
-    }
-
-    fn sync_countdown_tick(&mut self, ctx: &mut WidgetContext<'_>) {
-        let Some(service) = self.service.as_ref() else {
-            return;
-        };
-        let Some(secs) = service.take_countdown_secs() else {
-            return;
-        };
-        if self.in_flight || self.error.is_some() || self.account_id.is_none() {
-            return;
-        }
-        if self.countdown_secs != Some(secs) {
-            self.countdown_secs = Some(secs);
-            if !self.toolbar_dirty
-                && !update_countdown_in_place(&mut ctx.ui, self.toolbar_handles, secs)
-            {
-                self.toolbar_dirty = true;
             }
         }
     }
@@ -325,7 +212,6 @@ impl EconomicCalendarWidget {
         let mut scroll_requested = false;
         for action in actions {
             match action {
-                UiAction::Refresh => self.trigger_manual_refresh(ctx),
                 UiAction::SelectImportance(idx) => {
                     let chosen = if idx == 0 {
                         None
@@ -442,18 +328,6 @@ impl EconomicCalendarWidget {
             ctx.set_status(status, has_content);
             self.status_dirty = false;
         }
-        if self.toolbar_dirty {
-            self.toolbar_handles = render_toolbar(
-                &mut ctx.ui,
-                self.header_slot,
-                self.displayed_countdown(),
-                self.refresh_disabled(),
-                &self.actions,
-                &ctx.host.dispatcher,
-                &ctx.host.language,
-            );
-            self.toolbar_dirty = false;
-        }
         if self.filter_dirty {
             let width = self.available_filter_width(ctx);
             self.last_narrow = is_narrow_width(width);
@@ -523,18 +397,15 @@ impl Widget for EconomicCalendarWidget {
         let mut table = CalendarTable::default();
         let mut snapshot = None;
         let mut scroll_y = 0.0_f32;
-        let mut warm_deadline = None;
         if let Some(warm) = matching_warm {
             table.restore(Arc::clone(&warm.snapshot), warm.filter, last_time_zone);
             snapshot = Some(warm.snapshot);
             scroll_y = warm.scroll_y;
-            warm_deadline = warm.next_refresh_at;
         }
 
-        let header_slot = mount_trailing_header(&mut ctx.ui, init.header_slot);
         let mut widget = Self {
             body_slot: init.body_slot,
-            header_slot,
+            header_slot: init.header_slot,
             body_slots,
             data_source: None,
             service: None,
@@ -550,18 +421,14 @@ impl Widget for EconomicCalendarWidget {
             scroll_y,
             viewport_height: DEFAULT_GRID_VIEWPORT_HEIGHT_PX,
             error: None,
-            in_flight: false,
-            next_refresh_at: None,
-            countdown_secs: None,
-            toolbar_handles: ToolbarHandles::default(),
+            stream_connecting: false,
             grid_handle: None,
-            toolbar_dirty: true,
             filter_dirty: true,
             grid_dirty: true,
             status_dirty: true,
         };
 
-        widget.start_for_current_account(ctx, warm_deadline);
+        widget.start_for_current_account(ctx);
         widget.flush_ui(ctx);
         widget
     }
@@ -574,12 +441,12 @@ impl Widget for EconomicCalendarWidget {
             if next_account != self.account_id {
                 self.account_id = next_account;
                 self.clear_data();
-                self.start_for_current_account(ctx, None);
+                self.start_for_current_account(ctx);
             }
         }
 
         if self.data_source.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
-            self.start_for_current_account(ctx, None);
+            self.start_for_current_account(ctx);
         }
 
         let current_lang = ctx.host.language.current();
@@ -594,21 +461,19 @@ impl Widget for EconomicCalendarWidget {
             if tz_changed {
                 self.table.regroup(current_tz);
             }
-            self.toolbar_dirty = true;
             self.filter_dirty = true;
             self.grid_dirty = true;
             self.status_dirty = true;
         }
 
         self.drain_service_events(ctx);
-        self.sync_countdown_tick(ctx);
         self.apply_ui_actions(ctx);
         self.sync_layout_metrics(ctx);
         self.flush_ui(ctx);
     }
 
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.trigger_fetch(ctx);
+        self.start_for_current_account(ctx);
         self.flush_ui(ctx);
     }
 
@@ -623,7 +488,6 @@ impl Widget for EconomicCalendarWidget {
         refresh_body_slot_theme(&mut ctx.ui, self.body_slots);
         ctx.surface
             .refresh_presentation(&mut ctx.ui, &ctx.host.language);
-        self.toolbar_dirty = true;
         self.filter_dirty = true;
         self.grid_dirty = true;
         self.status_dirty = true;
@@ -642,7 +506,6 @@ impl Widget for EconomicCalendarWidget {
             snapshot,
             filter: self.table.filter().clone(),
             scroll_y: self.scroll_y,
-            next_refresh_at: self.next_refresh_at,
         })
     }
 

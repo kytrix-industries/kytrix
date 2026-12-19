@@ -1,47 +1,41 @@
-use std::collections::BTreeMap;
-
-use ahash::AHashSet;
 use data_core::{
     address::{EvmAddress, SolanaAddress},
     time::UnixMillis,
 };
 use kytrix_model::{
     domains::{
-        BtcEtfRow, CalendarEvent, CalendarImportance, CryptocurrencyEtf, EthEtfRow,
-        FearAndGreedIndex, FearAndGreedPoint, FinancialCalendar, FinancialIndexCategory,
-        FinancialIndexDefinition, FinancialIndexTick, FinancialIndicesCatalog, HypeEtfRow,
-        LocalizedLabel, MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, NewsItem, NewsKind,
-        PentagonPizzaIndex, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
-        SolEtfRow, WalletChain, WalletSelection, WalletSelectionsPage, WalletTransfer, XMedia,
-        XPost, XPostReference, XPostsBatch, XSelection, XSelectionStatus, XSelectionsPage,
-        XTextSegment, XUserProfile, compare_wallet_selections,
+        CalendarDate, CalendarEvent, CalendarImportance, CryptoEtfSnapshot,
+        EconomicCalendarSnapshot, EtfAsset, EtfAssetTable, EtfFlowRow, FearAndGreedPoint,
+        FearAndGreedSnapshot, LocalizedLabel, MarketIndexCategory, MarketIndexDefinition,
+        MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, NewsSource,
+        PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
+        WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XMedia, XPost, XPostContent,
+        XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment,
+        XUserProfile, compare_wallet_selections,
     },
     error::{KytrixError, MutationUnknown},
-    session::{EntitlementFeature, EntitlementValue, PlanCode, SessionEntitlements},
+    session::{
+        AccountIdentity, LinkedIdentity, OAuthProvider, PlanCode, PlanFeatures, SessionEntitlements,
+    },
 };
-use kytrix_proto as proto;
-use prost::Message as _;
 use smol_str::SmolStr;
 use url::Url;
 
-use crate::ws::protocol::{RpcFailure, SubscriptionTopic};
+use crate::{
+    auth::service::is_valid_lowercase_uuid,
+    wire::{
+        codec::decode_server_frame_with,
+        schema::{
+            self as wire, MAX_NONCE_LEN, MAX_TOPIC_CODE_LEN, MAX_X_POSTS_LIMIT,
+            MAX_X_SEARCH_QUERY_LEN, WireError,
+        },
+    },
+    ws::protocol::{RpcFailure, SubscriptionTopic},
+};
 
-pub const MAX_WALLET_SELECTIONS: usize = 5_000;
-pub const MAX_X_POSTS: usize = 50;
-pub const MAX_X_POST_PROFILES: usize = 150;
-pub const MAX_X_TEXT_SEGMENTS: usize = 1_000;
-pub const MAX_X_MEDIA_ITEMS: usize = 4;
-pub const MAX_X_POST_DEPTH: usize = 2;
 pub const MAX_X_MEDIA_URL_BYTES: usize = 2_048;
 pub const MAX_X_MEDIA_DIMENSION: u32 = 16_384;
 pub const MAX_X_MEDIA_PIXELS: u64 = 100_000_000;
-pub const MAX_AUTH_NONCE_BYTES: usize = 200;
-pub const MAX_EVENT_ID_BYTES: usize = 512;
-pub const MAX_TOKEN_SYMBOL_BYTES: usize = 64;
-pub const MAX_INDEX_CODE_BYTES: usize = 64;
-pub const MAX_X_QUERY_BYTES: usize = 100;
-pub const MAX_X_USERNAME_BYTES: usize = 15;
-pub const MAX_X_USER_ID_BYTES: usize = 32;
 pub const MAX_AMOUNT_STR_BYTES: usize = 128;
 
 const ETH_MAX_UINT256_DECIMAL: &str =
@@ -51,27 +45,21 @@ const SOL_MAX_U64_DECIMAL: &str = "18446744073709551615";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecodedAuthChallenge {
     pub nonce: SmolStr,
-    pub expires_at: i64,
+    pub expires_at_ms: i64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DecodedEvent {
-    News(NewsItem),
-    FinancialIndex(FinancialIndexTick),
-    XPost(XPost),
-    XUserProfile(XUserProfile),
+#[derive(Clone, Debug, PartialEq)]
+pub enum DecodedPushEvent {
+    News(NewsEvent),
+    MarketIndicesCatalog(MarketIndicesCatalog),
+    MarketIndexQuote(MarketIndexQuote),
+    CryptoEtf(CryptoEtfSnapshot),
+    EconomicCalendar(EconomicCalendarSnapshot),
+    FearAndGreed(FearAndGreedSnapshot),
+    PentagonPizzaIndex(PentagonPizzaIndexSnapshot),
+    ShippingChokepoints(ShippingUpdate),
     WalletTransfer(WalletTransfer),
-    Shipping(ShippingUpdate),
-}
-
-pub enum DecodedServerMessage {
-    Response {
-        id: u32,
-        payload: proto::response::Response,
-    },
-    Event(DecodedEvent),
-    SessionState(SessionEntitlements),
-    AuthChallenge(DecodedAuthChallenge),
+    XFeed(XFeedEvent),
 }
 
 pub(crate) fn protocol_err(reason: &'static str) -> KytrixError {
@@ -86,849 +74,564 @@ pub(crate) fn invalid_arg(reason: &'static str) -> KytrixError {
     }
 }
 
-pub fn decode_server_message(
+pub fn decode_server_frame(
     raw: &[u8],
-    now_secs: i64,
-) -> Result<DecodedServerMessage, KytrixError> {
-    let envelope = proto::ServerMessage::decode(raw)
-        .map_err(|_| protocol_err("malformed server protobuf frame"))?;
-    let Some(message) = envelope.message else {
-        return Err(protocol_err("empty server message"));
-    };
-    match message {
-        proto::server_message::Message::Response(resp) => {
-            if resp.id == 0 {
-                return Err(protocol_err("response id must be non-zero"));
+    buf: &mut bitcode::Buffer,
+) -> Result<wire::ServerFrame, KytrixError> {
+    decode_server_frame_with(raw, buf).map_err(map_wire_error)
+}
+
+fn map_wire_error(err: WireError) -> KytrixError {
+    match err {
+        WireError::FrameTooLarge { .. } => protocol_err("server frame exceeds max size"),
+        WireError::DecodeFailed => protocol_err("malformed server wire frame"),
+        WireError::InvalidField(field) => {
+            let reason = format!("invalid server wire field: {field}");
+            KytrixError::Protocol {
+                reason: SmolStr::new(reason),
             }
-            let Some(payload) = resp.response else {
-                return Err(protocol_err("empty response payload"));
-            };
-            Ok(DecodedServerMessage::Response {
-                id: resp.id,
-                payload,
-            })
         }
-        proto::server_message::Message::Event(ev) => {
-            decode_event(ev).map(DecodedServerMessage::Event)
-        }
-        proto::server_message::Message::SessionState(ss) => {
-            decode_session_state(ss).map(DecodedServerMessage::SessionState)
-        }
-        proto::server_message::Message::AuthChallenge(ch) => {
-            decode_auth_challenge(ch, now_secs).map(DecodedServerMessage::AuthChallenge)
+        WireError::LimitExceeded(field) => {
+            let reason = format!("server wire limit exceeded: {field}");
+            KytrixError::Protocol {
+                reason: SmolStr::new(reason),
+            }
         }
     }
 }
 
-pub(crate) fn decode_error_code(raw: i32) -> RpcFailure {
-    match proto::ErrorCode::try_from(raw) {
-        Ok(proto::ErrorCode::RateLimit) => RpcFailure::Rejected(KytrixError::RateLimited),
-        Ok(proto::ErrorCode::EntitlementRequired) => {
+pub(crate) fn decode_error_code(code: wire::ErrorCode) -> RpcFailure {
+    match code {
+        wire::ErrorCode::Unauthorized => RpcFailure::Rejected(KytrixError::Authentication),
+        wire::ErrorCode::InvalidInput => RpcFailure::Rejected(invalid_arg("invalid input")),
+        wire::ErrorCode::FeatureNotEntitled => {
             RpcFailure::Rejected(KytrixError::EntitlementRequired)
         }
-        Ok(proto::ErrorCode::FinancialIndexTopicLimitExceeded) => {
-            RpcFailure::Rejected(KytrixError::TopicLimitExceeded)
-        }
-        Ok(proto::ErrorCode::InvalidTopic) => RpcFailure::Rejected(invalid_arg("invalid topic")),
-        Ok(proto::ErrorCode::AuthenticationUnavailable) => {
-            RpcFailure::Rejected(KytrixError::Authentication)
-        }
-        Ok(proto::ErrorCode::InvalidRequest) => {
-            RpcFailure::Rejected(protocol_err("invalid request"))
-        }
-        Ok(proto::ErrorCode::NotReady) => RpcFailure::Rejected(KytrixError::UpstreamUnavailable),
-        Ok(proto::ErrorCode::InvalidArgument) => {
-            RpcFailure::Rejected(invalid_arg("invalid argument"))
-        }
-        Ok(proto::ErrorCode::NotFound) => RpcFailure::Rejected(KytrixError::NotFound),
-        Ok(proto::ErrorCode::QuotaExceeded) => RpcFailure::Rejected(KytrixError::QuotaExceeded),
-        Ok(proto::ErrorCode::ProtectedAccount) => {
-            RpcFailure::Rejected(KytrixError::ProtectedAccount)
-        }
-        Ok(proto::ErrorCode::UpstreamUnavailable) => {
+        wire::ErrorCode::QuotaExceeded => RpcFailure::Rejected(KytrixError::QuotaExceeded),
+        wire::ErrorCode::NotFound => RpcFailure::Rejected(KytrixError::NotFound),
+        wire::ErrorCode::Conflict => RpcFailure::Rejected(invalid_arg("conflict")),
+        wire::ErrorCode::RateLimited => RpcFailure::Rejected(KytrixError::RateLimited),
+        wire::ErrorCode::UpstreamUnavailable => {
             RpcFailure::Rejected(KytrixError::UpstreamUnavailable)
         }
-        Ok(proto::ErrorCode::Timeout) => RpcFailure::Rejected(KytrixError::Timeout),
-        Ok(proto::ErrorCode::MutationUnknown) => {
-            RpcFailure::Unknown(MutationUnknown::ServerUnknown)
-        }
-        Ok(proto::ErrorCode::Protocol) => {
-            RpcFailure::Rejected(protocol_err("server protocol error"))
-        }
-        Ok(proto::ErrorCode::Unspecified) | Err(_) => {
-            RpcFailure::Rejected(protocol_err("unknown server error code"))
-        }
+        wire::ErrorCode::Timeout => RpcFailure::Rejected(KytrixError::Timeout),
+        wire::ErrorCode::Internal => RpcFailure::Unknown(MutationUnknown::ServerUnknown),
+    }
+}
+
+pub(crate) fn decode_topic_error(code: wire::ErrorCode) -> KytrixError {
+    match decode_error_code(code) {
+        RpcFailure::Rejected(err) => err,
+        RpcFailure::Unknown(_) => protocol_err("internal server topic error"),
     }
 }
 
 pub fn decode_auth_challenge(
-    challenge: proto::AuthChallenge,
+    nonce: String,
+    expires_at_ms: i64,
     now_secs: i64,
 ) -> Result<DecodedAuthChallenge, KytrixError> {
-    if challenge.nonce.is_empty()
-        || challenge.nonce.len() > MAX_AUTH_NONCE_BYTES
-        || !challenge.nonce.bytes().all(|b| b.is_ascii_graphic())
+    if nonce.is_empty()
+        || nonce.len() > MAX_NONCE_LEN
+        || !nonce.bytes().all(|b| b.is_ascii_graphic())
     {
         return Err(protocol_err("invalid auth challenge nonce"));
     }
-    if challenge.expires_at <= now_secs {
+    let now_ms = now_secs.saturating_mul(1_000);
+    if expires_at_ms <= now_ms {
         return Err(protocol_err("auth challenge already expired"));
     }
     Ok(DecodedAuthChallenge {
-        nonce: SmolStr::new(challenge.nonce),
-        expires_at: challenge.expires_at,
+        nonce: SmolStr::new(nonce),
+        expires_at_ms,
     })
 }
 
 pub fn decode_session_state(
-    state: proto::SessionState,
-) -> Result<SessionEntitlements, KytrixError> {
-    let plan = match proto::types::v1::EntitlementPlanCode::try_from(state.entitlement_plan_code) {
-        Ok(proto::types::v1::EntitlementPlanCode::Free) => PlanCode::Free,
-        Ok(proto::types::v1::EntitlementPlanCode::Plus) => PlanCode::Plus,
-        Ok(proto::types::v1::EntitlementPlanCode::Pro) => PlanCode::Pro,
-        Ok(proto::types::v1::EntitlementPlanCode::Unspecified) | Err(_) => {
-            return Err(protocol_err("invalid entitlement plan code"));
-        }
-    };
-
-    let mut values = BTreeMap::new();
-    for (key, val) in state.entitlement_values {
-        if key.is_empty() {
-            return Err(protocol_err("empty entitlement feature key"));
-        }
-        let mapped = match val.value {
-            Some(proto::types::v1::entitlement_feature_value::Value::Enabled(b)) => {
-                EntitlementValue::Enabled(b)
-            }
-            Some(proto::types::v1::entitlement_feature_value::Value::Limit(n)) => {
-                EntitlementValue::Limit(n)
-            }
-            None => return Err(protocol_err("missing entitlement feature value")),
-        };
-        values.insert(SmolStr::new(key), mapped);
+    state: wire::SessionState,
+) -> Result<(AccountIdentity, SessionEntitlements), KytrixError> {
+    if !is_valid_lowercase_uuid(&state.identity.user_id) {
+        return Err(protocol_err("invalid session user_id"));
+    }
+    let display_name = state.identity.display_name.trim();
+    if display_name.is_empty() || display_name.chars().any(char::is_control) {
+        return Err(protocol_err("invalid session display_name"));
     }
 
-    let mut catalog = Vec::with_capacity(state.entitlement_features.len());
-    for feat in state.entitlement_features {
-        if feat.key.is_empty() {
-            return Err(protocol_err("empty entitlement catalog key"));
+    let plan = decode_plan_code(state.identity.plan);
+
+    let mut identities = Vec::with_capacity(state.identity.identities.len());
+    for linked in state.identity.identities {
+        if let Some(handle) = &linked.display_handle
+            && handle.chars().any(char::is_control)
+        {
+            return Err(protocol_err("invalid session linked handle"));
         }
-        match proto::types::v1::EntitlementFeatureValueType::try_from(feat.value_type) {
-            Ok(
-                proto::types::v1::EntitlementFeatureValueType::Bool
-                | proto::types::v1::EntitlementFeatureValueType::Limit,
-            ) => {}
-            Ok(proto::types::v1::EntitlementFeatureValueType::Unspecified) | Err(_) => {
-                return Err(protocol_err("invalid entitlement value type"));
-            }
-        }
-        catalog.push(EntitlementFeature {
-            key: SmolStr::new(feat.key),
-            display_name_en: SmolStr::new(feat.display_name_en),
-            display_name_zh: SmolStr::new(feat.display_name_zh),
-            description: SmolStr::new(feat.description),
-            unit: SmolStr::new(feat.unit),
-            min_value: feat.min_value,
-            max_value: feat.max_value,
-            sort_order: feat.sort_order,
+        identities.push(LinkedIdentity {
+            provider: decode_oauth_provider(linked.provider),
+            display_handle: linked.display_handle.map(SmolStr::new),
         });
     }
 
-    let next_change_at = match state.next_change_at {
-        Some(secs) => Some(
-            UnixMillis::from_secs(secs)
-                .ok_or_else(|| protocol_err("invalid session next_change_at"))?,
-        ),
+    let next_change_at = match state.next_change_at_ms {
+        Some(ms) => Some(decode_timestamp(ms)?),
         None => None,
     };
 
-    Ok(SessionEntitlements {
-        revision: state.entitlement_revision,
+    let identity = AccountIdentity {
+        user_id: SmolStr::new(state.identity.user_id),
+        display_name: SmolStr::new(display_name),
         plan,
-        values,
-        catalog,
+        identities,
+    };
+    let entitlements = SessionEntitlements {
+        revision: state.revision,
+        plan,
+        features: PlanFeatures {
+            news: state.features.news,
+            crypto_etf: state.features.crypto_etf,
+            economic_calendar: state.features.economic_calendar,
+            fear_and_greed: state.features.fear_and_greed,
+            pentagon_pizza_index: state.features.pentagon_pizza_index,
+            shipping_chokepoints: state.features.shipping_chokepoints,
+            market_indices: state.features.market_indices,
+            ethereum_wallet: state.features.ethereum_wallet,
+            solana_wallet: state.features.solana_wallet,
+            x_feed: state.features.x_feed,
+        },
         next_change_at,
-    })
-}
-
-pub fn decode_shipping_area(raw: i32) -> Result<ShippingArea, KytrixError> {
-    match proto::types::v1::GlobalShippingChokepointArea::try_from(raw) {
-        Ok(proto::types::v1::GlobalShippingChokepointArea::Hormuz) => Ok(ShippingArea::Hormuz),
-        Ok(proto::types::v1::GlobalShippingChokepointArea::Unspecified) | Err(_) => {
-            Err(protocol_err("invalid shipping chokepoint area"))
-        }
-    }
-}
-
-pub const fn encode_shipping_area(area: ShippingArea) -> i32 {
-    match area {
-        ShippingArea::Hormuz => proto::types::v1::GlobalShippingChokepointArea::Hormuz as i32,
-    }
-}
-
-pub fn encode_topic(topic: &SubscriptionTopic) -> proto::Topic {
-    let inner = match topic {
-        SubscriptionTopic::News => proto::topic::Topic::News(proto::NewsTopic {}),
-        SubscriptionTopic::FinancialIndex(code) => {
-            proto::topic::Topic::FinancialIndex(proto::FinancialIndexTopic {
-                code: code.to_string(),
-            })
-        }
-        SubscriptionTopic::X => proto::topic::Topic::X(proto::XTopic {}),
-        SubscriptionTopic::EthereumWallet => {
-            proto::topic::Topic::EthereumWallet(proto::EthereumWalletTopic {})
-        }
-        SubscriptionTopic::GlobalShippingChokepoint(area) => {
-            proto::topic::Topic::GlobalShippingChokepoint(proto::GlobalShippingChokepointTopic {
-                area: encode_shipping_area(*area),
-            })
-        }
-        SubscriptionTopic::SolanaWallet => {
-            proto::topic::Topic::SolanaWallet(proto::SolanaWalletTopic {})
-        }
     };
-    proto::Topic { topic: Some(inner) }
+    Ok((identity, entitlements))
 }
 
-pub fn decode_topic(topic: proto::Topic) -> Result<SubscriptionTopic, KytrixError> {
-    let Some(inner) = topic.topic else {
-        return Err(protocol_err("empty topic"));
-    };
-    match inner {
-        proto::topic::Topic::News(_) => Ok(SubscriptionTopic::News),
-        proto::topic::Topic::FinancialIndex(fi) => {
-            validate_index_code(fi.code.as_str()).map(SubscriptionTopic::FinancialIndex)
-        }
-        proto::topic::Topic::X(_) => Ok(SubscriptionTopic::X),
-        proto::topic::Topic::EthereumWallet(_) => Ok(SubscriptionTopic::EthereumWallet),
-        proto::topic::Topic::GlobalShippingChokepoint(sh) => {
-            decode_shipping_area(sh.area).map(SubscriptionTopic::GlobalShippingChokepoint)
-        }
-        proto::topic::Topic::SolanaWallet(_) => Ok(SubscriptionTopic::SolanaWallet),
+fn decode_plan_code(plan: wire::PlanCode) -> PlanCode {
+    match plan {
+        wire::PlanCode::Free => PlanCode::Free,
+        wire::PlanCode::Plus => PlanCode::Plus,
+        wire::PlanCode::Pro => PlanCode::Pro,
     }
 }
 
-pub fn decode_event(event: proto::Event) -> Result<DecodedEvent, KytrixError> {
-    let Some(inner) = event.event else {
-        return Err(protocol_err("empty event"));
-    };
-    match inner {
-        proto::event::Event::News(news) => decode_news(news).map(DecodedEvent::News),
-        proto::event::Event::FinancialIndex(fi) => {
-            decode_financial_index_tick(fi).map(DecodedEvent::FinancialIndex)
-        }
-        proto::event::Event::XPost(post) => decode_x_post(post, 0).map(DecodedEvent::XPost),
-        proto::event::Event::XUserProfile(profile) => {
-            decode_x_user_profile(profile).map(DecodedEvent::XUserProfile)
-        }
-        proto::event::Event::EthereumWalletEvent(ev) => {
-            decode_eth_wallet_event(ev).map(DecodedEvent::WalletTransfer)
-        }
-        proto::event::Event::SolanaWalletEvent(ev) => {
-            decode_sol_wallet_event(ev).map(DecodedEvent::WalletTransfer)
-        }
-        proto::event::Event::GlobalShippingChokepointEvent(ev) => {
-            decode_shipping_event(ev).map(DecodedEvent::Shipping)
-        }
+fn decode_oauth_provider(provider: wire::OAuthProvider) -> OAuthProvider {
+    match provider {
+        wire::OAuthProvider::Google => OAuthProvider::Google,
+        wire::OAuthProvider::GitHub => OAuthProvider::GitHub,
+        wire::OAuthProvider::Microsoft => OAuthProvider::Microsoft,
+        wire::OAuthProvider::Telegram => OAuthProvider::Telegram,
+        wire::OAuthProvider::Discord => OAuthProvider::Discord,
+        wire::OAuthProvider::X => OAuthProvider::X,
     }
 }
 
-pub fn decode_news(news: proto::types::v1::News) -> Result<NewsItem, KytrixError> {
-    let kind = match proto::types::v1::NewsKind::try_from(news.kind) {
-        Ok(proto::types::v1::NewsKind::General) => NewsKind::General,
-        Ok(proto::types::v1::NewsKind::Crypto) => NewsKind::Crypto,
-        Ok(proto::types::v1::NewsKind::Political) => NewsKind::Political,
-        Ok(proto::types::v1::NewsKind::Unspecified) | Err(_) => {
-            return Err(protocol_err("invalid news kind"));
+pub(crate) fn encode_topic(topic: &SubscriptionTopic) -> wire::Topic {
+    match topic {
+        SubscriptionTopic::News => wire::Topic::News,
+        SubscriptionTopic::MarketIndicesCatalog => wire::Topic::MarketIndicesCatalog,
+        SubscriptionTopic::MarketIndex(code) => wire::Topic::MarketIndex(code.to_string()),
+        SubscriptionTopic::CryptoEtf => wire::Topic::CryptoEtf,
+        SubscriptionTopic::EconomicCalendar => wire::Topic::EconomicCalendar,
+        SubscriptionTopic::FearAndGreed => wire::Topic::FearAndGreed,
+        SubscriptionTopic::PentagonPizzaIndex => wire::Topic::PentagonPizzaIndex,
+        SubscriptionTopic::ShippingChokepoints(area) => {
+            wire::Topic::ShippingChokepoints(encode_shipping_area(*area))
         }
-    };
-    if news.content.is_empty() {
-        return Err(protocol_err("empty news content"));
+        SubscriptionTopic::EthereumWallet => wire::Topic::EthereumWallet,
+        SubscriptionTopic::SolanaWallet => wire::Topic::SolanaWallet,
+        SubscriptionTopic::XFeed => wire::Topic::XFeed,
     }
-    let timestamp =
-        UnixMillis::new(news.timestamp).ok_or_else(|| protocol_err("invalid news timestamp"))?;
+}
+
+pub(crate) fn decode_topic(topic: wire::Topic) -> Result<SubscriptionTopic, KytrixError> {
+    match topic {
+        wire::Topic::News => Ok(SubscriptionTopic::News),
+        wire::Topic::MarketIndicesCatalog => Ok(SubscriptionTopic::MarketIndicesCatalog),
+        wire::Topic::MarketIndex(code) => {
+            let valid =
+                validate_index_code(&code).map_err(|_| protocol_err("invalid index topic"))?;
+            Ok(SubscriptionTopic::MarketIndex(valid))
+        }
+        wire::Topic::CryptoEtf => Ok(SubscriptionTopic::CryptoEtf),
+        wire::Topic::EconomicCalendar => Ok(SubscriptionTopic::EconomicCalendar),
+        wire::Topic::FearAndGreed => Ok(SubscriptionTopic::FearAndGreed),
+        wire::Topic::PentagonPizzaIndex => Ok(SubscriptionTopic::PentagonPizzaIndex),
+        wire::Topic::ShippingChokepoints(area) => Ok(SubscriptionTopic::ShippingChokepoints(
+            decode_shipping_area(area),
+        )),
+        wire::Topic::EthereumWallet => Ok(SubscriptionTopic::EthereumWallet),
+        wire::Topic::SolanaWallet => Ok(SubscriptionTopic::SolanaWallet),
+        wire::Topic::XFeed => Ok(SubscriptionTopic::XFeed),
+    }
+}
+
+pub fn decode_push_event(event: wire::PushEvent) -> Result<DecodedPushEvent, KytrixError> {
+    match event {
+        wire::PushEvent::News(ev) => decode_news_event(ev).map(DecodedPushEvent::News),
+        wire::PushEvent::MarketIndicesCatalog(cat) => {
+            decode_market_indices_catalog(cat).map(DecodedPushEvent::MarketIndicesCatalog)
+        }
+        wire::PushEvent::MarketIndexQuote(q) => {
+            decode_market_index_quote(q).map(DecodedPushEvent::MarketIndexQuote)
+        }
+        wire::PushEvent::CryptoEtf(etf) => decode_crypto_etf(etf).map(DecodedPushEvent::CryptoEtf),
+        wire::PushEvent::EconomicCalendar(cal) => {
+            decode_economic_calendar(cal).map(DecodedPushEvent::EconomicCalendar)
+        }
+        wire::PushEvent::FearAndGreed(fg) => {
+            decode_fear_and_greed(fg).map(DecodedPushEvent::FearAndGreed)
+        }
+        wire::PushEvent::PentagonPizzaIndex(pizza) => {
+            decode_pentagon_pizza_index(pizza).map(DecodedPushEvent::PentagonPizzaIndex)
+        }
+        wire::PushEvent::ShippingChokepoints(ship) => {
+            decode_shipping_update(ship).map(DecodedPushEvent::ShippingChokepoints)
+        }
+        wire::PushEvent::WalletTransfer(wt) => {
+            decode_wallet_transfer(wt).map(DecodedPushEvent::WalletTransfer)
+        }
+        wire::PushEvent::XFeed(x) => decode_x_feed_event(x).map(DecodedPushEvent::XFeed),
+    }
+}
+
+fn decode_timestamp(ms: i64) -> Result<UnixMillis, KytrixError> {
+    UnixMillis::new(ms).ok_or_else(|| protocol_err("negative timestamp_ms"))
+}
+
+fn decode_calendar_date(date: wire::CalendarDate) -> CalendarDate {
+    CalendarDate {
+        year: date.year,
+        month: date.month,
+        day: date.day,
+    }
+}
+
+fn decode_localized_label(label: wire::LocalizedLabel) -> LocalizedLabel {
+    LocalizedLabel {
+        en: SmolStr::new(label.en),
+        zh: SmolStr::new(label.zh),
+    }
+}
+
+pub fn decode_news_event(event: wire::NewsEvent) -> Result<NewsEvent, KytrixError> {
+    match event {
+        wire::NewsEvent::Snapshot(items) => {
+            let mut decoded = Vec::with_capacity(items.len());
+            for item in items {
+                decoded.push(decode_news_item(item)?);
+            }
+            Ok(NewsEvent::Snapshot(decoded))
+        }
+        wire::NewsEvent::Item(item) => decode_news_item(item).map(NewsEvent::Item),
+    }
+}
+
+pub fn decode_news_item(item: wire::NewsItem) -> Result<NewsItem, KytrixError> {
+    if let Some(url) = &item.url
+        && !validate_http_or_https_url(url)
+    {
+        return Err(protocol_err("invalid news item url"));
+    }
     Ok(NewsItem {
-        kind,
-        title: news.title.map(SmolStr::new),
-        content: SmolStr::new(news.content),
-        timestamp,
+        id: SmolStr::new(item.id),
+        kind: match item.kind {
+            wire::NewsKind::General => NewsKind::General,
+            wire::NewsKind::Crypto => NewsKind::Crypto,
+            wire::NewsKind::Political => NewsKind::Political,
+        },
+        source: match item.source {
+            wire::NewsSource::Telegram => NewsSource::Telegram,
+            wire::NewsSource::FinancialJuice => NewsSource::FinancialJuice,
+        },
+        channel: item.channel.map(SmolStr::new),
+        title: item.title.map(SmolStr::new),
+        content: SmolStr::new(item.content),
+        url: item.url.map(SmolStr::new),
+        published_at_ms: decode_timestamp(item.published_at_ms)?,
     })
 }
 
-pub fn decode_financial_indices(
-    resp: proto::GetFinancialIndicesResponse,
-) -> Result<FinancialIndicesCatalog, KytrixError> {
-    let indices = resp
-        .indices
-        .ok_or_else(|| protocol_err("missing financial indices payload"))?;
-
-    let mut categories = Vec::with_capacity(indices.categories.len());
-    for cat in indices.categories {
-        if cat.code.is_empty() {
-            return Err(protocol_err("empty financial index category code"));
-        }
-        let name = cat
-            .name
-            .ok_or_else(|| protocol_err("missing category localized name"))?;
-        categories.push(FinancialIndexCategory {
+pub fn decode_market_indices_catalog(
+    catalog: wire::MarketIndicesCatalog,
+) -> Result<MarketIndicesCatalog, KytrixError> {
+    let mut categories = Vec::with_capacity(catalog.categories.len());
+    for cat in catalog.categories {
+        categories.push(MarketIndexCategory {
             code: SmolStr::new(cat.code),
-            name: LocalizedLabel {
-                en: SmolStr::new(name.en),
-                zh: SmolStr::new(name.zh),
-            },
+            name: decode_localized_label(cat.name),
         });
     }
-
-    let mut defs = Vec::with_capacity(indices.indices.len());
-    for def in indices.indices {
-        let code = validate_index_code(def.code.as_str())?;
-        if def.category.is_empty() {
-            return Err(protocol_err("empty financial index category"));
-        }
-        let request_code = validate_index_code(def.request_code.as_str())?;
-        let name = def
-            .name
-            .ok_or_else(|| protocol_err("missing index localized name"))?;
-        defs.push(FinancialIndexDefinition {
+    let mut indices = Vec::with_capacity(catalog.indices.len());
+    for def in catalog.indices {
+        let code =
+            validate_index_code(&def.code).map_err(|_| protocol_err("invalid catalog code"))?;
+        indices.push(MarketIndexDefinition {
             code,
             category: SmolStr::new(def.category),
-            name: LocalizedLabel {
-                en: SmolStr::new(name.en),
-                zh: SmolStr::new(name.zh),
-            },
-            request_code,
+            name: decode_localized_label(def.name),
         });
     }
-
-    Ok(FinancialIndicesCatalog {
+    Ok(MarketIndicesCatalog {
+        revision: catalog.revision,
         categories,
-        indices: defs,
+        indices,
     })
 }
 
-pub fn decode_financial_index_tick(
-    fi: proto::types::v1::FinancialIndex,
-) -> Result<FinancialIndexTick, KytrixError> {
-    let code = validate_index_code(fi.code.as_str())?;
-    let timestamp = UnixMillis::new(fi.timestamp)
-        .ok_or_else(|| protocol_err("invalid financial index timestamp"))?;
-    Ok(FinancialIndexTick {
+pub fn decode_market_index_quote(
+    quote: wire::MarketIndexQuote,
+) -> Result<MarketIndexQuote, KytrixError> {
+    let code = validate_index_code(&quote.code).map_err(|_| protocol_err("invalid quote code"))?;
+    if !quote.last_price.is_finite()
+        || !quote.open_price.is_finite()
+        || !quote.high_price.is_finite()
+        || !quote.low_price.is_finite()
+        || !quote.prev_close_price.is_finite()
+        || !quote.change_pct.is_finite()
+    {
+        return Err(protocol_err("non-finite market index quote"));
+    }
+    Ok(MarketIndexQuote {
         code,
-        last_cents: fi.last_price,
-        open_cents: fi.open_price,
-        high_cents: fi.high_price,
-        low_cents: fi.low_price,
-        close_cents: fi.close_price,
-        is_trading: fi.is_trading,
-        timestamp,
+        last_price: quote.last_price,
+        open_price: quote.open_price,
+        high_price: quote.high_price,
+        low_price: quote.low_price,
+        prev_close_price: quote.prev_close_price,
+        change_pct: quote.change_pct,
+        is_trading: quote.is_trading,
+        timestamp_ms: decode_timestamp(quote.timestamp_ms)?,
     })
 }
 
-pub fn decode_cryptocurrency_etf(
-    resp: proto::GetCryptocurrencyEtfResponse,
-) -> Result<CryptocurrencyEtf, KytrixError> {
-    let etf = resp
-        .cryptocurrency_etf
-        .ok_or_else(|| protocol_err("missing cryptocurrency etf payload"))?;
-    let timestamp =
-        UnixMillis::new(etf.timestamp).ok_or_else(|| protocol_err("invalid etf timestamp"))?;
-
-    let mut btc = BTreeMap::new();
-    for (date, row) in etf.btc {
-        if date.is_empty() {
-            return Err(protocol_err("empty etf date key"));
+pub fn decode_crypto_etf(
+    snapshot: wire::CryptoEtfSnapshot,
+) -> Result<CryptoEtfSnapshot, KytrixError> {
+    let mut assets = Vec::with_capacity(snapshot.assets.len());
+    for table in snapshot.assets {
+        let asset = match table.asset {
+            wire::EtfAsset::Btc => EtfAsset::Btc,
+            wire::EtfAsset::Eth => EtfAsset::Eth,
+            wire::EtfAsset::Sol => EtfAsset::Sol,
+            wire::EtfAsset::Hype => EtfAsset::Hype,
+        };
+        let tickers: Vec<SmolStr> = table.tickers.into_iter().map(SmolStr::new).collect();
+        let mut rows = Vec::with_capacity(table.rows.len());
+        for row in table.rows {
+            if row.values.len() != tickers.len() {
+                return Err(protocol_err("crypto etf row width mismatch"));
+            }
+            if row.values.iter().any(|v| v.is_some_and(|n| !n.is_finite()))
+                || row.total.is_some_and(|n| !n.is_finite())
+            {
+                return Err(protocol_err("non-finite crypto etf flow"));
+            }
+            rows.push(EtfFlowRow {
+                date: decode_calendar_date(row.date),
+                values: row.values,
+                total: row.total,
+            });
         }
-        btc.insert(
-            SmolStr::new(date),
-            BtcEtfRow {
-                ibit: SmolStr::new(row.ibit),
-                fbtc: SmolStr::new(row.fbtc),
-                bitb: SmolStr::new(row.bitb),
-                arkb: SmolStr::new(row.arkb),
-                btco: SmolStr::new(row.btco),
-                ezbc: SmolStr::new(row.ezbc),
-                brrr: SmolStr::new(row.brrr),
-                hodl: SmolStr::new(row.hodl),
-                btcw: SmolStr::new(row.btcw),
-                msbt: SmolStr::new(row.msbt),
-                gbtc: SmolStr::new(row.gbtc),
-                btc: SmolStr::new(row.btc),
-            },
-        );
+        assets.push(EtfAssetTable {
+            asset,
+            tickers,
+            rows,
+        });
     }
-
-    let mut eth = BTreeMap::new();
-    for (date, row) in etf.eth {
-        if date.is_empty() {
-            return Err(protocol_err("empty etf date key"));
-        }
-        eth.insert(
-            SmolStr::new(date),
-            EthEtfRow {
-                etha: SmolStr::new(row.etha),
-                ethb: SmolStr::new(row.ethb),
-                feth: SmolStr::new(row.feth),
-                ethw: SmolStr::new(row.ethw),
-                teth: SmolStr::new(row.teth),
-                ethv: SmolStr::new(row.ethv),
-                qeth: SmolStr::new(row.qeth),
-                ezet: SmolStr::new(row.ezet),
-                ethe: SmolStr::new(row.ethe),
-                eth: SmolStr::new(row.eth),
-            },
-        );
-    }
-
-    let mut sol = BTreeMap::new();
-    for (date, row) in etf.sol {
-        if date.is_empty() {
-            return Err(protocol_err("empty etf date key"));
-        }
-        sol.insert(
-            SmolStr::new(date),
-            SolEtfRow {
-                bsol: SmolStr::new(row.bsol),
-                vsol: SmolStr::new(row.vsol),
-                fsol: SmolStr::new(row.fsol),
-                tsol: SmolStr::new(row.tsol),
-                soez: SmolStr::new(row.soez),
-                gsol: SmolStr::new(row.gsol),
-            },
-        );
-    }
-
-    let mut hype = BTreeMap::new();
-    for (date, row) in etf.hype {
-        if date.is_empty() {
-            return Err(protocol_err("empty etf date key"));
-        }
-        hype.insert(
-            SmolStr::new(date),
-            HypeEtfRow {
-                bhyp: SmolStr::new(row.bhyp),
-                thyp: SmolStr::new(row.thyp),
-                hypg: SmolStr::new(row.hypg),
-            },
-        );
-    }
-
-    Ok(CryptocurrencyEtf {
-        btc,
-        eth,
-        sol,
-        hype,
-        timestamp,
+    Ok(CryptoEtfSnapshot {
+        assets,
+        updated_at_ms: decode_timestamp(snapshot.updated_at_ms)?,
     })
 }
 
-pub fn decode_financial_calendar(
-    resp: proto::GetFinancialCalendarResponse,
-) -> Result<FinancialCalendar, KytrixError> {
-    let cal = resp
-        .financial_calendar
-        .ok_or_else(|| protocol_err("missing financial calendar payload"))?;
-    let timestamp = UnixMillis::new(cal.timestamp)
-        .ok_or_else(|| protocol_err("invalid financial calendar timestamp"))?;
-
-    let mut events = Vec::with_capacity(cal.events.len());
-    for ev in cal.events {
-        if ev.year == 0
-            || !(1..=12).contains(&ev.month)
-            || !(1..=31).contains(&ev.day)
-            || ev.country_code.is_empty()
-            || ev.name.is_empty()
-        {
-            return Err(protocol_err("invalid financial calendar event"));
-        }
-        if let Some(secs) = ev.seconds_of_day
-            && secs >= 86_400
-        {
-            return Err(protocol_err("invalid calendar seconds_of_day"));
-        }
-        let importance =
-            match proto::types::v1::FinancialCalendarEventImportance::try_from(ev.importance) {
-                Ok(proto::types::v1::FinancialCalendarEventImportance::Unspecified) => {
-                    CalendarImportance::Unspecified
-                }
-                Ok(proto::types::v1::FinancialCalendarEventImportance::Low) => {
-                    CalendarImportance::Low
-                }
-                Ok(proto::types::v1::FinancialCalendarEventImportance::Medium) => {
-                    CalendarImportance::Medium
-                }
-                Ok(proto::types::v1::FinancialCalendarEventImportance::High) => {
-                    CalendarImportance::High
-                }
-                Err(_) => return Err(protocol_err("invalid calendar importance")),
-            };
+pub fn decode_economic_calendar(
+    snapshot: wire::EconomicCalendarSnapshot,
+) -> Result<EconomicCalendarSnapshot, KytrixError> {
+    let mut events = Vec::with_capacity(snapshot.events.len());
+    for ev in snapshot.events {
         events.push(CalendarEvent {
-            year: ev.year,
-            month: ev.month,
-            day: ev.day,
+            date: decode_calendar_date(ev.date),
             seconds_of_day: ev.seconds_of_day,
             country_code: SmolStr::new(ev.country_code),
             name: SmolStr::new(ev.name),
-            importance,
+            importance: match ev.importance {
+                wire::CalendarImportance::Unspecified => CalendarImportance::Unspecified,
+                wire::CalendarImportance::Low => CalendarImportance::Low,
+                wire::CalendarImportance::Medium => CalendarImportance::Medium,
+                wire::CalendarImportance::High => CalendarImportance::High,
+            },
             reference: ev.reference.map(SmolStr::new),
+            actual: ev.actual.map(SmolStr::new),
+            forecast: ev.forecast.map(SmolStr::new),
+            previous: ev.previous.map(SmolStr::new),
         });
     }
-
-    Ok(FinancialCalendar { events, timestamp })
+    Ok(EconomicCalendarSnapshot {
+        events,
+        updated_at_ms: decode_timestamp(snapshot.updated_at_ms)?,
+    })
 }
 
 pub fn decode_fear_and_greed(
-    resp: proto::GetCoinMarketCapFearAndGreedIndexResponse,
-) -> Result<FearAndGreedIndex, KytrixError> {
-    let idx = resp
-        .coin_market_cap_fear_and_greed_index
-        .ok_or_else(|| protocol_err("missing fear and greed payload"))?;
-    if idx.current > 100 {
-        return Err(protocol_err("fear and greed score out of range"));
-    }
-    let timestamp = UnixMillis::new(idx.timestamp)
-        .ok_or_else(|| protocol_err("invalid fear and greed timestamp"))?;
-
-    Ok(FearAndGreedIndex {
-        current: idx.current,
-        yesterday: idx.yesterday.map(decode_fng_point).transpose()?,
-        last_week: idx.last_week.map(decode_fng_point).transpose()?,
-        last_month: idx.last_month.map(decode_fng_point).transpose()?,
-        last_year: idx.last_year.map(decode_fng_point).transpose()?,
-        yearly_high: idx.yearly_high.map(decode_fng_point).transpose()?,
-        yearly_low: idx.yearly_low.map(decode_fng_point).transpose()?,
-        timestamp,
-    })
-}
-
-fn decode_fng_point(
-    pt: proto::types::v1::CoinMarketCapFearAndGreedIndexPoint,
-) -> Result<FearAndGreedPoint, KytrixError> {
-    if pt.date.is_empty() || pt.score > 100 {
-        return Err(protocol_err("invalid fear and greed point"));
-    }
-    Ok(FearAndGreedPoint {
-        date: SmolStr::new(pt.date),
+    snapshot: wire::FearAndGreedSnapshot,
+) -> Result<FearAndGreedSnapshot, KytrixError> {
+    let map_point = |pt: wire::FearAndGreedPoint| FearAndGreedPoint {
+        date: decode_calendar_date(pt.date),
         score: pt.score,
+    };
+    Ok(FearAndGreedSnapshot {
+        current: snapshot.current,
+        yesterday: snapshot.yesterday.map(map_point),
+        last_week: snapshot.last_week.map(map_point),
+        last_month: snapshot.last_month.map(map_point),
+        last_year: snapshot.last_year.map(map_point),
+        yearly_high: snapshot.yearly_high.map(map_point),
+        yearly_low: snapshot.yearly_low.map(map_point),
+        updated_at_ms: decode_timestamp(snapshot.updated_at_ms)?,
     })
 }
 
-pub fn decode_pentagon_pizza(
-    resp: proto::GetPentagonPizzaIndexResponse,
-) -> Result<PentagonPizzaIndex, KytrixError> {
-    let idx = resp
-        .pentagon_pizza_index
-        .ok_or_else(|| protocol_err("missing pentagon pizza payload"))?;
-    let observed_at = UnixMillis::new(idx.observed_at)
-        .ok_or_else(|| protocol_err("invalid pentagon pizza observed_at"))?;
-    let timestamp = UnixMillis::new(idx.timestamp)
-        .ok_or_else(|| protocol_err("invalid pentagon pizza timestamp"))?;
-    Ok(PentagonPizzaIndex {
-        defcon_level: idx.defcon_level,
-        observed_at,
-        timestamp,
+pub fn decode_pentagon_pizza_index(
+    snapshot: wire::PentagonPizzaIndexSnapshot,
+) -> Result<PentagonPizzaIndexSnapshot, KytrixError> {
+    Ok(PentagonPizzaIndexSnapshot {
+        defcon_level: snapshot.defcon_level,
+        observed_at_ms: decode_timestamp(snapshot.observed_at_ms)?,
+        updated_at_ms: decode_timestamp(snapshot.updated_at_ms)?,
     })
 }
 
-pub fn decode_shipping_event(
-    ev: proto::types::v1::GlobalShippingChokepointEvent,
-) -> Result<ShippingUpdate, KytrixError> {
-    let area = decode_shipping_area(ev.area)?;
-    let timestamp = UnixMillis::new(ev.timestamp)
-        .ok_or_else(|| protocol_err("invalid shipping event timestamp"))?;
+pub(crate) fn encode_shipping_area(area: ShippingArea) -> wire::ShippingArea {
+    match area {
+        ShippingArea::Hormuz => wire::ShippingArea::Hormuz,
+    }
+}
 
-    let mut ships = Vec::with_capacity(ev.ships.len());
-    for ship in ev.ships {
-        if ship.mmsi == 0 {
-            return Err(protocol_err("invalid shipping mmsi"));
-        }
-        let static_updated_at = UnixMillis::new(ship.static_updated_at)
-            .ok_or_else(|| protocol_err("invalid shipping static_updated_at"))?;
+pub(crate) fn decode_shipping_area(area: wire::ShippingArea) -> ShippingArea {
+    match area {
+        wire::ShippingArea::Hormuz => ShippingArea::Hormuz,
+    }
+}
+
+pub fn decode_shipping_update(update: wire::ShippingUpdate) -> Result<ShippingUpdate, KytrixError> {
+    let mut ships = Vec::with_capacity(update.ships.len());
+    for s in update.ships {
         ships.push(ShippingShip {
-            mmsi: ship.mmsi,
-            imo: ship.imo,
-            call_sign: SmolStr::new(ship.call_sign),
-            name: SmolStr::new(ship.name),
-            destination: SmolStr::new(ship.destination),
-            ship_type: ship.ship_type,
-            flag_mid: ship.flag_mid,
-            draught: ship.draught,
-            dim_to_bow: ship.dim_to_bow,
-            dim_to_stern: ship.dim_to_stern,
-            dim_to_port: ship.dim_to_port,
-            dim_to_starboard: ship.dim_to_starboard,
-            eta_month: ship.eta_month,
-            eta_day: ship.eta_day,
-            eta_hour: ship.eta_hour,
-            eta_minute: ship.eta_minute,
-            static_updated_at,
+            mmsi: s.mmsi,
+            name: SmolStr::new(s.name),
+            ship_type: s.ship_type,
+            flag: s.flag.map(SmolStr::new),
+            destination: s.destination.map(SmolStr::new),
+            imo: s.imo,
+            callsign: s.callsign.map(SmolStr::new),
+            length_m: s.length_m,
+            width_m: s.width_m,
+            static_updated_at_ms: decode_timestamp(s.static_updated_at_ms)?,
         });
     }
-
-    let mut positions = Vec::with_capacity(ev.positions.len());
-    for pos in ev.positions {
-        if pos.mmsi == 0
-            || !(-90_000_000..=90_000_000).contains(&pos.latitude)
-            || !(-180_000_000..=180_000_000).contains(&pos.longitude)
-        {
-            return Err(protocol_err("invalid shipping position"));
-        }
-        let last_update = UnixMillis::new(pos.last_update)
-            .ok_or_else(|| protocol_err("invalid shipping last_update"))?;
+    let mut positions = Vec::with_capacity(update.positions.len());
+    for p in update.positions {
         positions.push(ShippingPosition {
-            mmsi: pos.mmsi,
-            latitude_microdeg: pos.latitude,
-            longitude_microdeg: pos.longitude,
-            sog: pos.sog,
-            cog: pos.cog,
-            heading: pos.heading,
-            nav_status: pos.nav_status,
-            last_update,
+            mmsi: p.mmsi,
+            lat_microdeg: p.lat_microdeg,
+            lon_microdeg: p.lon_microdeg,
+            heading: p.heading,
+            updated_at_ms: decode_timestamp(p.updated_at_ms)?,
         });
     }
-
-    if ev.removed.contains(&0) {
-        return Err(protocol_err("invalid removed shipping mmsi"));
-    }
-
     Ok(ShippingUpdate {
-        area,
-        epoch: ev.epoch,
-        sequence: ev.sequence,
-        base: ev.base,
-        keyframe: ev.keyframe,
+        area: decode_shipping_area(update.area),
+        epoch: update.epoch,
+        seq: update.seq,
+        base_seq: update.base_seq,
+        keyframe: update.keyframe,
         ships,
         positions,
-        removed: ev.removed,
-        timestamp,
+        removed: update.removed,
+        timestamp_ms: decode_timestamp(update.timestamp_ms)?,
     })
 }
 
-pub fn decode_eth_wallet_selections(
-    resp: proto::GetEthereumWalletSelectionsResponse,
-) -> Result<WalletSelectionsPage, KytrixError> {
-    if resp.selections.len() > MAX_WALLET_SELECTIONS {
-        return Err(protocol_err("too many ethereum wallet selections"));
+pub(crate) fn encode_wallet_chain(chain: WalletChain) -> wire::WalletChain {
+    match chain {
+        WalletChain::Ethereum => wire::WalletChain::Ethereum,
+        WalletChain::Solana => wire::WalletChain::Solana,
     }
-    let mut selections = Vec::with_capacity(resp.selections.len());
-    for sel in resp.selections {
-        selections.push(decode_eth_selection_item(sel)?);
-    }
-    selections.sort_by(compare_wallet_selections);
-    Ok(WalletSelectionsPage {
-        selections,
-        limit: resp.ethereum_wallet_monitor_address_limit as usize,
-    })
 }
 
-pub fn decode_eth_wallet_selection(
-    resp: proto::AddEthereumWalletSelectionResponse,
-) -> Result<WalletSelection, KytrixError> {
-    let sel = resp
-        .selection
-        .ok_or_else(|| protocol_err("missing added ethereum wallet selection"))?;
-    decode_eth_selection_item(sel)
+fn decode_wallet_chain(chain: wire::WalletChain) -> WalletChain {
+    match chain {
+        wire::WalletChain::Ethereum => WalletChain::Ethereum,
+        wire::WalletChain::Solana => WalletChain::Solana,
+    }
 }
 
-fn decode_eth_selection_item(
-    sel: proto::types::v1::EthereumWalletSelection,
-) -> Result<WalletSelection, KytrixError> {
-    EvmAddress::parse(sel.address.as_str())
-        .map_err(|_| protocol_err("non-canonical ethereum wallet address"))?;
-    let created_at = UnixMillis::new(sel.created_at)
-        .ok_or_else(|| protocol_err("invalid wallet selection timestamp"))?;
-    Ok(WalletSelection {
-        address: SmolStr::new(sel.address),
-        created_at,
-    })
+pub fn decode_wallet_selections(
+    chain: WalletChain,
+    items: Vec<wire::WalletSelection>,
+) -> Result<Vec<WalletSelection>, KytrixError> {
+    let mut decoded = Vec::with_capacity(items.len());
+    for item in items {
+        let address = normalize_server_wallet_address(chain, &item.address)?;
+        decoded.push(WalletSelection {
+            address,
+            created_at_ms: decode_timestamp(item.created_at_ms)?,
+        });
+    }
+    decoded.sort_by(compare_wallet_selections);
+    Ok(decoded)
 }
 
-pub fn decode_eth_wallet_event(
-    ev: proto::types::v1::EthereumWalletEvent,
-) -> Result<WalletTransfer, KytrixError> {
-    if ev.event_id.is_empty()
-        || ev.event_id.len() > MAX_EVENT_ID_BYTES
-        || ev.token_symbol.is_empty()
-        || ev.token_symbol.len() > MAX_TOKEN_SYMBOL_BYTES
-    {
-        return Err(protocol_err("invalid ethereum wallet event metadata"));
-    }
-    EvmAddress::parse(ev.from_address.as_str())
-        .map_err(|_| protocol_err("invalid ethereum from_address"))?;
-    EvmAddress::parse(ev.to_address.as_str())
-        .map_err(|_| protocol_err("invalid ethereum to_address"))?;
-    if !validate_decimal_uint_bound(ev.amount.as_str(), ETH_MAX_UINT256_DECIMAL) {
-        return Err(protocol_err("invalid ethereum transfer amount"));
-    }
-    let timestamp = UnixMillis::from_secs(ev.timestamp)
-        .ok_or_else(|| protocol_err("invalid ethereum transfer timestamp"))?;
-    Ok(WalletTransfer {
-        chain: WalletChain::Ethereum,
-        event_id: SmolStr::new(ev.event_id),
-        from_address: SmolStr::new(ev.from_address),
-        to_address: SmolStr::new(ev.to_address),
-        amount: SmolStr::new(ev.amount),
-        token_symbol: SmolStr::new(ev.token_symbol),
-        timestamp,
-    })
-}
-
-pub fn decode_sol_wallet_selections(
-    resp: proto::GetSolanaWalletSelectionsResponse,
-) -> Result<WalletSelectionsPage, KytrixError> {
-    if resp.selections.len() > MAX_WALLET_SELECTIONS {
-        return Err(protocol_err("too many solana wallet selections"));
-    }
-    let mut selections = Vec::with_capacity(resp.selections.len());
-    for sel in resp.selections {
-        selections.push(decode_sol_selection_item(sel)?);
-    }
-    selections.sort_by(compare_wallet_selections);
-    Ok(WalletSelectionsPage {
-        selections,
-        limit: resp.solana_wallet_monitor_address_limit as usize,
-    })
-}
-
-pub fn decode_sol_wallet_selection(
-    resp: proto::AddSolanaWalletSelectionResponse,
-) -> Result<WalletSelection, KytrixError> {
-    let sel = resp
-        .selection
-        .ok_or_else(|| protocol_err("missing added solana wallet selection"))?;
-    decode_sol_selection_item(sel)
-}
-
-fn decode_sol_selection_item(
-    sel: proto::types::v1::SolanaWalletSelection,
-) -> Result<WalletSelection, KytrixError> {
-    if !is_canonical_solana_address(sel.address.as_str()) {
-        return Err(protocol_err("non-canonical solana wallet address"));
-    }
-    let created_at = UnixMillis::new(sel.created_at)
-        .ok_or_else(|| protocol_err("invalid wallet selection timestamp"))?;
-    Ok(WalletSelection {
-        address: SmolStr::new(sel.address),
-        created_at,
-    })
-}
-
-pub fn decode_sol_wallet_event(
-    ev: proto::types::v1::SolanaWalletEvent,
-) -> Result<WalletTransfer, KytrixError> {
-    if ev.event_id.is_empty()
-        || ev.event_id.len() > MAX_EVENT_ID_BYTES
-        || ev.token_symbol.is_empty()
-        || ev.token_symbol.len() > MAX_TOKEN_SYMBOL_BYTES
-    {
-        return Err(protocol_err("invalid solana wallet event metadata"));
-    }
-    if !is_canonical_solana_address(ev.from_address.as_str())
-        || !is_canonical_solana_address(ev.to_address.as_str())
-    {
-        return Err(protocol_err("invalid solana transfer address"));
-    }
-    if !validate_decimal_uint_bound(ev.amount.as_str(), SOL_MAX_U64_DECIMAL) {
-        return Err(protocol_err("invalid solana transfer amount"));
-    }
-    let timestamp = UnixMillis::from_secs(ev.timestamp)
-        .ok_or_else(|| protocol_err("invalid solana transfer timestamp"))?;
-    Ok(WalletTransfer {
-        chain: WalletChain::Solana,
-        event_id: SmolStr::new(ev.event_id),
-        from_address: SmolStr::new(ev.from_address),
-        to_address: SmolStr::new(ev.to_address),
-        amount: SmolStr::new(ev.amount),
-        token_symbol: SmolStr::new(ev.token_symbol),
-        timestamp,
-    })
-}
-
-pub fn decode_x_search_users(
-    resp: proto::SearchXUserResponse,
-) -> Result<Vec<XUserProfile>, KytrixError> {
-    if resp.profiles.len() > MAX_X_SEARCH_PROFILES {
-        return Err(protocol_err("too many x search profiles"));
-    }
-    let mut profiles = Vec::with_capacity(resp.profiles.len());
-    for profile in resp.profiles {
-        profiles.push(decode_x_user_profile(profile)?);
-    }
-    Ok(profiles)
-}
-
-pub fn decode_x_selections(
-    resp: proto::GetXUserSelectionsResponse,
-) -> Result<XSelectionsPage, KytrixError> {
-    if resp.selections.len() > MAX_X_SELECTIONS {
-        return Err(protocol_err("too many x selections"));
-    }
-    let mut selections = Vec::with_capacity(resp.selections.len());
-    for sel in resp.selections {
-        selections.push(decode_x_selection_item(sel)?);
-    }
-    Ok(XSelectionsPage {
-        selections,
-        limit: resp.x_account_limit as usize,
-    })
-}
-
-pub fn decode_x_selection(
-    resp: proto::AddXUserSelectionResponse,
-) -> Result<XSelection, KytrixError> {
-    let sel = resp
-        .selection
-        .ok_or_else(|| protocol_err("missing added x selection"))?;
-    decode_x_selection_item(sel)
-}
-
-fn decode_x_selection_item(
-    sel: proto::types::v1::XUserSelection,
-) -> Result<XSelection, KytrixError> {
-    let x_user_id = validate_x_user_id(sel.x_user_id.as_str())
-        .map_err(|_| protocol_err("invalid x selection user_id"))?;
-    let status = match proto::types::v1::XUserSelectionStatus::try_from(sel.selection_status) {
-        Ok(proto::types::v1::XUserSelectionStatus::Pending) => XSelectionStatus::Pending,
-        Ok(proto::types::v1::XUserSelectionStatus::Active) => XSelectionStatus::Active,
-        Ok(proto::types::v1::XUserSelectionStatus::Paused) => XSelectionStatus::Paused,
-        Ok(proto::types::v1::XUserSelectionStatus::Unspecified) | Err(_) => {
-            return Err(protocol_err("invalid x selection status"));
+fn normalize_server_wallet_address(chain: WalletChain, raw: &str) -> Result<SmolStr, KytrixError> {
+    match chain {
+        WalletChain::Ethereum => EvmAddress::parse_case_insensitive(raw)
+            .map(|addr| addr.to_hex())
+            .map_err(|_| protocol_err("invalid ethereum address in server payload")),
+        WalletChain::Solana => {
+            if !is_canonical_solana_address(raw) {
+                return Err(protocol_err("invalid solana address in server payload"));
+            }
+            Ok(SmolStr::new(raw))
         }
-    };
-    let created_at = UnixMillis::new(sel.created_at)
-        .ok_or_else(|| protocol_err("invalid x selection created_at"))?;
-    let updated_at = UnixMillis::new(sel.updated_at)
-        .ok_or_else(|| protocol_err("invalid x selection updated_at"))?;
-    let profile = sel.profile.map(decode_x_user_profile).transpose()?;
-
-    match (status, &profile) {
-        (XSelectionStatus::Active, Some(p)) if p.x_user_id == x_user_id => {}
-        (XSelectionStatus::Pending | XSelectionStatus::Paused, None) => {}
-        _ => return Err(protocol_err("inconsistent x selection status and profile")),
     }
+}
 
-    Ok(XSelection {
-        x_user_id,
-        status,
-        created_at,
-        updated_at,
-        profile,
+pub fn decode_wallet_transfer(
+    transfer: wire::WalletTransfer,
+) -> Result<WalletTransfer, KytrixError> {
+    let chain = decode_wallet_chain(transfer.chain);
+    let from_address = match transfer.from_address {
+        Some(addr) => Some(normalize_server_wallet_address(chain, &addr)?),
+        None => None,
+    };
+    let to_address = match transfer.to_address {
+        Some(addr) => Some(normalize_server_wallet_address(chain, &addr)?),
+        None => None,
+    };
+    let max_int = match chain {
+        WalletChain::Ethereum => ETH_MAX_UINT256_DECIMAL,
+        WalletChain::Solana => SOL_MAX_U64_DECIMAL,
+    };
+    if !validate_decimal_uint_bound(&transfer.amount, max_int) {
+        return Err(protocol_err("invalid wallet transfer amount"));
+    }
+    Ok(WalletTransfer {
+        chain,
+        event_id: SmolStr::new(transfer.event_id),
+        tx_hash: SmolStr::new(transfer.tx_hash),
+        from_address,
+        to_address,
+        amount: SmolStr::new(transfer.amount),
+        token_symbol: SmolStr::new(transfer.token_symbol),
+        timestamp_ms: decode_timestamp(transfer.timestamp_ms)?,
     })
 }
 
-pub fn decode_x_user_profile(
-    profile: proto::types::v1::XUserProfile,
-) -> Result<XUserProfile, KytrixError> {
-    let x_user_id = validate_x_user_id(profile.x_user_id.as_str())
-        .map_err(|_| protocol_err("invalid x profile user_id"))?;
-    let username = validate_x_username(profile.username.as_str())
-        .map_err(|_| protocol_err("invalid x profile username"))?;
-    if !profile.avatar_url.is_empty() && !validate_https_url(profile.avatar_url.as_str()) {
-        return Err(protocol_err("invalid x profile avatar_url"));
+pub fn decode_x_user_profile(profile: wire::XUserProfile) -> Result<XUserProfile, KytrixError> {
+    if !profile.avatar_url.is_empty() && !validate_http_or_https_url(&profile.avatar_url) {
+        return Err(protocol_err("invalid x user avatar url"));
     }
     Ok(XUserProfile {
-        x_user_id,
-        username,
+        x_user_id: profile.x_user_id,
+        username: SmolStr::new(profile.username),
         display_name: SmolStr::new(profile.display_name),
         avatar_url: SmolStr::new(profile.avatar_url),
         verified: profile.verified,
@@ -940,69 +643,102 @@ pub fn decode_x_user_profile(
     })
 }
 
-pub fn decode_x_posts(resp: proto::GetXPostsResponse) -> Result<XPostsBatch, KytrixError> {
-    let batch = resp
-        .posts
-        .ok_or_else(|| protocol_err("missing x posts payload"))?;
-    if batch.posts.len() > MAX_X_POSTS || batch.profiles.len() > MAX_X_POST_PROFILES {
-        return Err(protocol_err("x posts batch exceeds limit"));
+pub fn decode_x_user_profiles(
+    profiles: Vec<wire::XUserProfile>,
+) -> Result<Vec<XUserProfile>, KytrixError> {
+    let mut decoded = Vec::with_capacity(profiles.len());
+    for profile in profiles {
+        decoded.push(decode_x_user_profile(profile)?);
     }
-
-    let mut posts = Vec::with_capacity(batch.posts.len());
-    let mut author_ids = AHashSet::with_capacity(batch.posts.len());
-    for raw_post in batch.posts {
-        let post = decode_x_post(raw_post, 0)?;
-        collect_post_authors(&post, &mut author_ids);
-        posts.push(post);
-    }
-
-    let mut profiles = Vec::with_capacity(batch.profiles.len());
-    let mut profile_ids = AHashSet::with_capacity(batch.profiles.len());
-    for raw_profile in batch.profiles {
-        let profile = decode_x_user_profile(raw_profile)?;
-        if !profile_ids.insert(profile.x_user_id.clone()) {
-            return Err(protocol_err("duplicate x profile in posts batch"));
-        }
-        profiles.push(profile);
-    }
-
-    if profile_ids != author_ids {
-        return Err(protocol_err("x posts profiles do not match post authors"));
-    }
-
-    Ok(XPostsBatch { posts, profiles })
+    Ok(decoded)
 }
 
-fn collect_post_authors(post: &XPost, out: &mut AHashSet<SmolStr>) {
-    out.insert(post.x_user_id.clone());
-    if let Some(reference) = &post.reference {
-        match reference {
-            XPostReference::Repost(inner) | XPostReference::Quote(inner) => {
-                collect_post_authors(inner, out);
+pub fn decode_x_selections(
+    selections: Vec<wire::XSelection>,
+) -> Result<Vec<XSelection>, KytrixError> {
+    let mut decoded = Vec::with_capacity(selections.len());
+    for sel in selections {
+        let profile = match sel.profile {
+            Some(p) => Some(decode_x_user_profile(p)?),
+            None => None,
+        };
+        decoded.push(XSelection {
+            x_user_id: sel.x_user_id,
+            status: match sel.status {
+                wire::XSelectionStatus::Pending => XSelectionStatus::Pending,
+                wire::XSelectionStatus::Active => XSelectionStatus::Active,
+                wire::XSelectionStatus::Paused => XSelectionStatus::Paused,
+            },
+            created_at_ms: decode_timestamp(sel.created_at_ms)?,
+            updated_at_ms: decode_timestamp(sel.updated_at_ms)?,
+            profile,
+        });
+    }
+    Ok(decoded)
+}
+
+fn decode_x_media(media: wire::XMedia) -> Result<XMedia, KytrixError> {
+    match media {
+        wire::XMedia::Image {
+            image_url,
+            width,
+            height,
+        } => {
+            if !validate_https_url(&image_url) || !validate_media_dims(width, height) {
+                return Err(protocol_err("invalid x image media"));
             }
+            Ok(XMedia::Image {
+                image_url: SmolStr::new(image_url),
+                width,
+                height,
+            })
+        }
+        wire::XMedia::Video {
+            playback_url,
+            thumbnail_url,
+            width,
+            height,
+        } => {
+            if !validate_https_url(&playback_url)
+                || !validate_https_url(&thumbnail_url)
+                || !validate_media_dims(width, height)
+            {
+                return Err(protocol_err("invalid x video media"));
+            }
+            Ok(XMedia::Video {
+                playback_url: SmolStr::new(playback_url),
+                thumbnail_url: SmolStr::new(thumbnail_url),
+                width,
+                height,
+            })
+        }
+        wire::XMedia::Gif {
+            animation_url,
+            image_url,
+            width,
+            height,
+        } => {
+            if !validate_https_url(&animation_url)
+                || !validate_https_url(&image_url)
+                || !validate_media_dims(width, height)
+            {
+                return Err(protocol_err("invalid x gif media"));
+            }
+            Ok(XMedia::Gif {
+                animation_url: SmolStr::new(animation_url),
+                image_url: SmolStr::new(image_url),
+                width,
+                height,
+            })
         }
     }
 }
 
-pub fn decode_x_post(post: proto::types::v1::XPost, depth: usize) -> Result<XPost, KytrixError> {
-    if depth > MAX_X_POST_DEPTH {
-        return Err(protocol_err("x post reference depth exceeded"));
-    }
-    if post.post_id.is_empty() || post.post_id.len() > 64 {
-        return Err(protocol_err("invalid x post_id"));
-    }
-    let x_user_id = validate_x_user_id(post.x_user_id.as_str())
-        .map_err(|_| protocol_err("invalid x post user_id"))?;
-    let timestamp = UnixMillis::from_secs(post.timestamp)
-        .ok_or_else(|| protocol_err("invalid x post timestamp"))?;
-
-    if post.text_segments.len() > MAX_X_TEXT_SEGMENTS {
-        return Err(protocol_err("too many x text segments"));
-    }
-    let mut text_segments = Vec::with_capacity(post.text_segments.len());
-    for seg in post.text_segments {
+fn decode_x_post_content(content: wire::XPostContent) -> Result<XPostContent, KytrixError> {
+    let mut text_segments = Vec::with_capacity(content.text_segments.len());
+    for seg in content.text_segments {
         if let Some(url) = &seg.url
-            && !validate_http_or_https_url(url.as_str())
+            && !validate_http_or_https_url(url)
         {
             return Err(protocol_err("invalid x text segment url"));
         }
@@ -1011,123 +747,95 @@ pub fn decode_x_post(post: proto::types::v1::XPost, depth: usize) -> Result<XPos
             url: seg.url.map(SmolStr::new),
         });
     }
-
-    if post.media.len() > MAX_X_MEDIA_ITEMS {
-        return Err(protocol_err("too many x media items"));
-    }
-    let mut media = Vec::with_capacity(post.media.len());
-    for item in post.media {
+    let mut media = Vec::with_capacity(content.media.len());
+    for item in content.media {
         media.push(decode_x_media(item)?);
     }
-
-    let reference = match post.reference {
-        Some(proto::types::v1::x_post::Reference::Repost(inner)) => Some(XPostReference::Repost(
-            Box::new(decode_x_post(*inner, depth + 1)?),
-        )),
-        Some(proto::types::v1::x_post::Reference::Quote(inner)) => Some(XPostReference::Quote(
-            Box::new(decode_x_post(*inner, depth + 1)?),
-        )),
-        None => None,
-    };
-
-    Ok(XPost {
-        post_id: SmolStr::new(post.post_id),
-        timestamp,
-        x_user_id,
+    Ok(XPostContent {
+        post_id: content.post_id,
+        timestamp_ms: decode_timestamp(content.timestamp_ms)?,
+        x_user_id: content.x_user_id,
         text_segments,
         media,
-        reference,
     })
 }
 
-fn decode_x_media(media: proto::types::v1::XPostMedia) -> Result<XMedia, KytrixError> {
-    let Some(content) = media.content else {
-        return Err(protocol_err("empty x media content"));
+pub fn decode_x_post(post: wire::XPost) -> Result<XPost, KytrixError> {
+    let content = decode_x_post_content(post.content)?;
+    let reference = match post.reference {
+        Some(wire::XPostReference::Repost(reposted)) => {
+            let inner = decode_x_post_content(reposted.content)?;
+            let quote = match reposted.quote {
+                Some(q) => Some(decode_x_post_content(q)?),
+                None => None,
+            };
+            Some(XPostReference::Repost(XRepostedPost {
+                content: inner,
+                quote,
+            }))
+        }
+        Some(wire::XPostReference::Quote(q)) => {
+            Some(XPostReference::Quote(decode_x_post_content(q)?))
+        }
+        None => None,
     };
-    match content {
-        proto::types::v1::x_post_media::Content::Image(img) => {
-            if !validate_https_url(img.image_url.as_str())
-                || !validate_media_dims(img.width, img.height)
-            {
-                return Err(protocol_err("invalid x image media"));
-            }
-            Ok(XMedia::Image {
-                image_url: SmolStr::new(img.image_url),
-                width: img.width,
-                height: img.height,
-            })
-        }
-        proto::types::v1::x_post_media::Content::Video(vid) => {
-            if !validate_https_url(vid.playback_url.as_str())
-                || !validate_https_url(vid.thumbnail_url.as_str())
-                || !validate_media_dims(vid.width, vid.height)
-            {
-                return Err(protocol_err("invalid x video media"));
-            }
-            Ok(XMedia::Video {
-                playback_url: SmolStr::new(vid.playback_url),
-                thumbnail_url: SmolStr::new(vid.thumbnail_url),
-                width: vid.width,
-                height: vid.height,
-            })
-        }
-        proto::types::v1::x_post_media::Content::Gif(gif) => {
-            if !validate_https_url(gif.animation_url.as_str())
-                || !validate_https_url(gif.image_url.as_str())
-                || !validate_media_dims(gif.width, gif.height)
-            {
-                return Err(protocol_err("invalid x gif media"));
-            }
-            Ok(XMedia::Gif {
-                animation_url: SmolStr::new(gif.animation_url),
-                image_url: SmolStr::new(gif.image_url),
-                width: gif.width,
-                height: gif.height,
-            })
-        }
+    Ok(XPost { content, reference })
+}
+
+pub fn decode_x_posts_batch(batch: wire::XPostsBatch) -> Result<XPostsBatch, KytrixError> {
+    let mut posts = Vec::with_capacity(batch.posts.len());
+    for post in batch.posts {
+        posts.push(decode_x_post(post)?);
+    }
+    let profiles = decode_x_user_profiles(batch.profiles)?;
+    Ok(XPostsBatch { posts, profiles })
+}
+
+pub fn decode_x_feed_event(event: wire::XFeedEvent) -> Result<XFeedEvent, KytrixError> {
+    match event {
+        wire::XFeedEvent::Profile(p) => decode_x_user_profile(p).map(XFeedEvent::Profile),
+        wire::XFeedEvent::Post { post, profiles } => Ok(XFeedEvent::Post {
+            post: decode_x_post(post)?,
+            profiles: decode_x_user_profiles(profiles)?,
+        }),
     }
 }
 
 pub fn validate_index_code(raw: &str) -> Result<SmolStr, KytrixError> {
     if raw.is_empty()
-        || raw.len() > MAX_INDEX_CODE_BYTES
+        || raw.len() > MAX_TOPIC_CODE_LEN
         || !raw.bytes().all(|b| b.is_ascii_graphic())
     {
-        return Err(invalid_arg("invalid financial index code"));
+        return Err(invalid_arg("invalid market index code"));
     }
     Ok(SmolStr::new(raw))
 }
 
 pub fn validate_x_search_query(raw: &str) -> Result<SmolStr, KytrixError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_X_QUERY_BYTES {
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_X_SEARCH_QUERY_LEN
+        || trimmed.chars().any(char::is_control)
+    {
         return Err(invalid_arg("invalid x search query"));
     }
     Ok(SmolStr::new(trimmed))
 }
 
-pub fn validate_x_username(raw: &str) -> Result<SmolStr, KytrixError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_X_USERNAME_BYTES
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Err(invalid_arg("invalid x username"));
+pub fn validate_x_user_id_num(x_user_id: u64) -> Result<u64, KytrixError> {
+    if (1..=i64::MAX as u64).contains(&x_user_id) {
+        Ok(x_user_id)
+    } else {
+        Err(invalid_arg("invalid x user id"))
     }
-    Ok(SmolStr::new(trimmed))
 }
 
-pub fn validate_x_user_id(raw: &str) -> Result<SmolStr, KytrixError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_X_USER_ID_BYTES
-        || !trimmed.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err(invalid_arg("invalid x user id"));
+pub fn validate_x_posts_limit(limit: Option<u16>) -> Result<Option<u16>, KytrixError> {
+    if limit.is_none_or(|l| (1..=MAX_X_POSTS_LIMIT).contains(&l)) {
+        Ok(limit)
+    } else {
+        Err(invalid_arg("invalid x posts limit"))
     }
-    Ok(SmolStr::new(trimmed))
 }
 
 pub fn normalize_wallet_address(chain: WalletChain, raw: &str) -> Result<SmolStr, KytrixError> {
@@ -1211,7 +919,7 @@ pub fn validate_https_url(raw: &str) -> bool {
         && url.password().is_none()
 }
 
-fn validate_http_or_https_url(raw: &str) -> bool {
+pub(crate) fn validate_http_or_https_url(raw: &str) -> bool {
     if raw.len() > MAX_X_MEDIA_URL_BYTES {
         return false;
     }

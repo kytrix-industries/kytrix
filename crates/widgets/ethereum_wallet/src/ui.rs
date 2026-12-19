@@ -387,46 +387,46 @@ fn render_transfer_row(
         VisualStyle::default(),
     );
 
-    let primary_address = item.primary_address(env.monitored).clone();
-    let copy_addr = primary_address.clone();
-    let copy_queue = Rc::clone(env.actions);
-    let copy_wake = env.dispatcher.clone();
-    let copy_label = &env.copy_label;
-    IconButton::new(
-        IconName::Copy,
-        format_smolstr!("{copy_label} {primary_address}"),
-    )
-    .tone(ButtonTone::Ghost)
-    .size(ControlSize::Xs)
-    .mount_with(ctx, action_strip, move || {
-        copy_queue
-            .borrow_mut()
-            .push(UiAction::CopyText(copy_addr.clone()));
-        copy_wake.wake();
-    });
+    let primary_address = item.primary_address(env.monitored);
+    if let Some(primary) = primary_address {
+        let copy_addr = primary.clone();
+        let copy_queue = Rc::clone(env.actions);
+        let copy_wake = env.dispatcher.clone();
+        let copy_label = &env.copy_label;
+        IconButton::new(IconName::Copy, format_smolstr!("{copy_label} {primary}"))
+            .tone(ButtonTone::Ghost)
+            .size(ControlSize::Xs)
+            .mount_with(ctx, action_strip, move || {
+                copy_queue
+                    .borrow_mut()
+                    .push(UiAction::CopyText(copy_addr.clone()));
+                copy_wake.wake();
+            });
+    }
 
     let open_url = item.explorer_url(env.monitored);
     let url_queue = Rc::clone(env.actions);
     let url_wake = env.dispatcher.clone();
-    IconButton::new(
-        IconName::ExternalLink,
-        format_smolstr!("Etherscan {primary_address}"),
-    )
-    .tone(ButtonTone::Ghost)
-    .size(ControlSize::Xs)
-    .mount_with(ctx, action_strip, move || {
-        url_queue
-            .borrow_mut()
-            .push(UiAction::OpenUrl(open_url.clone()));
-        url_wake.wake();
-    });
+    let etherscan_a11y = primary_address.map_or_else(
+        || format_smolstr!("Etherscan {}", item.tx_hash),
+        |addr| format_smolstr!("Etherscan {addr}"),
+    );
+    IconButton::new(IconName::ExternalLink, etherscan_a11y)
+        .tone(ButtonTone::Ghost)
+        .size(ControlSize::Xs)
+        .mount_with(ctx, action_strip, move || {
+            url_queue
+                .borrow_mut()
+                .push(UiAction::OpenUrl(open_url.clone()));
+            url_wake.wake();
+        });
 
     render_address_line(
         ctx,
         row,
         &env.from_label,
-        &item.from_address,
-        env.monitored.contains(&item.from_address),
+        item.from_address.as_ref(),
+        item.is_from_monitored(env.monitored),
         env.actions,
         env.dispatcher,
     );
@@ -434,8 +434,8 @@ fn render_transfer_row(
         ctx,
         row,
         &env.to_label,
-        &item.to_address,
-        env.monitored.contains(&item.to_address),
+        item.to_address.as_ref(),
+        item.is_to_monitored(env.monitored),
         env.actions,
         env.dispatcher,
     );
@@ -445,7 +445,7 @@ fn render_address_line(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
     label: &SmolStr,
-    address: &SmolStr,
+    address: Option<&SmolStr>,
     is_monitored: bool,
     actions: &UiActionQueue,
     dispatcher: &Dispatcher,
@@ -497,20 +497,26 @@ fn render_address_line(
             .overflow_hidden(),
         VisualStyle::default(),
     );
-    ctx.set_cursor(addr_box, Cursor::Pointer);
-    let addr_copy = address.clone();
-    let queue = Rc::clone(actions);
-    let wake = dispatcher.clone();
-    wire_click_handler(ctx, addr_box, false, move || {
-        queue
-            .borrow_mut()
-            .push(UiAction::CopyText(addr_copy.clone()));
-        wake.wake();
-    });
+    let text = match address {
+        Some(addr) => {
+            ctx.set_cursor(addr_box, Cursor::Pointer);
+            let addr_copy = addr.clone();
+            let queue = Rc::clone(actions);
+            let wake = dispatcher.clone();
+            wire_click_handler(ctx, addr_box, false, move || {
+                queue
+                    .borrow_mut()
+                    .push(UiAction::CopyText(addr_copy.clone()));
+                wake.wake();
+            });
+            addr.clone()
+        }
+        None => SmolStr::new_static("--"),
+    };
 
     ctx.mount_text_styled(
         addr_box,
-        address.clone(),
+        text,
         addr_style,
         LayoutStyle::default()
             .flex_grow(1.0)

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use data_core::{error::LocalizedError as _, stream::StreamCloseReason};
 use kytrix_model::{
-    domains::{NewsItem as StreamNewsItem, NewsKind},
+    domains::{NewsItem as StreamNewsItem, NewsKind, NewsSource},
     error::KytrixError,
 };
 use smol_str::{SmolStr, format_smolstr};
@@ -43,13 +43,23 @@ impl From<NewsKind> for NewsCategory {
     }
 }
 
+pub const fn news_source_label(source: NewsSource) -> &'static str {
+    match source {
+        NewsSource::Telegram => "Telegram",
+        NewsSource::FinancialJuice => "FinancialJuice",
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NewsItem {
     pub id: u64,
+    pub wire_id: SmolStr,
     pub timestamp: i64,
     pub title: Option<SmolStr>,
     pub content: SmolStr,
     pub category: NewsCategory,
+    pub source: NewsSource,
+    pub channel: Option<SmolStr>,
     pub url: Option<SmolStr>,
 }
 
@@ -59,13 +69,24 @@ impl NewsItem {
             .title
             .map(|t| SmolStr::new(t.trim()))
             .filter(|t| !t.is_empty());
-        let url = extract_first_url(event.content.as_str());
+        let channel = event
+            .channel
+            .map(|c| SmolStr::new(c.trim()))
+            .filter(|c| !c.is_empty());
+        let url = event
+            .url
+            .map(|u| SmolStr::new(u.trim()))
+            .filter(|u| !u.is_empty())
+            .or_else(|| extract_first_url(event.content.as_str()));
         Self {
             id,
-            timestamp: event.timestamp.as_i64(),
+            wire_id: event.id,
+            timestamp: event.published_at_ms.as_i64(),
             title,
             content: event.content,
             category: NewsCategory::from(event.kind),
+            source: event.source,
+            channel,
             url,
         }
     }
@@ -75,6 +96,7 @@ impl NewsItem {
 pub struct NewsSnapshot {
     pub items: Arc<[NewsItem]>,
     pub lead_id: Option<u64>,
+    pub from_snapshot: bool,
 }
 
 impl NewsSnapshot {
@@ -132,11 +154,15 @@ impl NewsFeed {
     }
 
     pub fn push(&mut self, event: StreamNewsItem) -> bool {
+        if !event.id.is_empty() && self.items.iter().any(|current| current.wire_id == event.id) {
+            return false;
+        }
+        let published_at = event.published_at_ms.as_i64();
         if self.items.len() == MAX_NEWS_ITEMS
             && self
                 .items
                 .last()
-                .is_some_and(|oldest| event.timestamp.as_i64() < oldest.timestamp)
+                .is_some_and(|oldest| published_at < oldest.timestamp)
         {
             return false;
         }
@@ -156,10 +182,21 @@ impl NewsFeed {
         true
     }
 
-    pub fn snapshot(&self) -> NewsSnapshot {
+    pub fn replace_snapshot(&mut self, events: Vec<StreamNewsItem>) {
+        self.items.clear();
+        for event in events {
+            let _ = self.push(event);
+        }
+    }
+
+    pub fn snapshot(&self, from_snapshot: bool) -> NewsSnapshot {
         let lead_id = self.lead_id();
         let items: Arc<[NewsItem]> = self.items.as_slice().into();
-        NewsSnapshot { items, lead_id }
+        NewsSnapshot {
+            items,
+            lead_id,
+            from_snapshot,
+        }
     }
 
     pub fn replace_from_snapshot(&mut self, snapshot: &NewsSnapshot) -> bool {

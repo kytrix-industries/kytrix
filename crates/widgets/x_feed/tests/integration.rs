@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     io::Cursor,
     sync::{
         Arc, Mutex,
@@ -20,16 +19,16 @@ use i18n::locale::Locale;
 use image::{ImageFormat, Rgba, RgbaImage};
 use kytrix_model::{
     domains::{
-        CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar, FinancialIndexTick,
-        FinancialIndicesCatalog, NewsItem, PentagonPizzaIndex, ShippingArea, ShippingUpdate,
-        WalletChain, WalletSelection, WalletSelectionsPage, WalletTransfer, XMedia, XPost,
-        XPostReference, XPostsBatch, XSelection, XSelectionStatus, XSelectionsPage, XStreamEvent,
-        XTextSegment, XUserProfile,
+        CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote,
+        MarketIndicesCatalog, NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate,
+        WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XMedia, XPost, XPostContent,
+        XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment,
+        XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     memory::InMemoryKytrixHub,
     ports::{KytrixDataSource, MediaStore},
-    session::{EntitlementValue, PlanCode, SessionEntitlements},
+    session::{PlanCode, PlanFeatures, SessionEntitlements},
 };
 use proptest::prelude::*;
 use smol_str::{SmolStr, format_smolstr};
@@ -67,9 +66,8 @@ use widget_x_feed::{
         MEDIA_MAX_BYTES, MEDIA_URL_MAX_BYTES, XMediaError, fetch_and_decode, plausible_media_url,
     },
     model::{
-        EntitlementQuota, MAX_SEARCH_QUERY_BYTES, MAX_TWEETS, TweetFeed, X_ENTITLEMENT_KEY,
-        extract_entitlement_quota, format_absolute_time, format_count, tweet_url,
-        valid_search_query,
+        MAX_SEARCH_QUERY_BYTES, MAX_TWEETS, TweetFeed, extract_entitlement_quota,
+        format_absolute_time, format_count, tweet_url, valid_search_query,
     },
     widget::XFeedWidget,
 };
@@ -239,7 +237,7 @@ impl MediaStore for FakeMediaStore {
 #[derive(Default)]
 struct InitialXState {
     x_selections: Vec<XSelection>,
-    x_limit: usize,
+    x_limit: u32,
     x_search_profiles: Vec<XUserProfile>,
     x_posts: XPostsBatch,
     subscribe_error: Option<KytrixError>,
@@ -258,11 +256,19 @@ impl TestXSource {
         let hub = InMemoryKytrixHub::new();
         {
             let mut state = hub.state.write();
-            state.x_selections = Ok(XSelectionsPage {
-                selections: initial.x_selections,
-                limit: initial.x_limit,
-            });
+            state.x_selections = Ok(initial.x_selections);
             state.x_posts = Ok(initial.x_posts);
+        }
+        if initial.x_limit > 0 {
+            hub.set_entitlements(Some(SessionEntitlements {
+                revision: 1,
+                plan: PlanCode::Plus,
+                features: PlanFeatures {
+                    x_feed: initial.x_limit,
+                    ..PlanFeatures::default()
+                },
+                next_change_at: None,
+            }));
         }
         Self {
             hub,
@@ -277,17 +283,24 @@ impl TestXSource {
         for producer in &state.x_producers {
             if !producer.is_closed() {
                 producer.set_state(StreamState::Live);
-                let _ = producer.try_push(XStreamEvent::Profile(profile.clone()));
+                let _ = producer.try_push(XFeedEvent::Profile(profile.clone()));
             }
         }
     }
 
     fn push_post(&self, post: XPost) {
+        self.push_post_with_profiles(post, Vec::new());
+    }
+
+    fn push_post_with_profiles(&self, post: XPost, profiles: Vec<XUserProfile>) {
         let state = self.hub.state.read();
         for producer in &state.x_producers {
             if !producer.is_closed() {
                 producer.set_state(StreamState::Live);
-                let _ = producer.try_push(XStreamEvent::Post(post.clone()));
+                let _ = producer.try_push(XFeedEvent::Post {
+                    post: post.clone(),
+                    profiles: profiles.clone(),
+                });
             }
         }
     }
@@ -296,24 +309,10 @@ impl TestXSource {
         self.hub.set_entitlements(Some(SessionEntitlements {
             revision,
             plan: PlanCode::Plus,
-            values: BTreeMap::from([(
-                SmolStr::new_static(X_ENTITLEMENT_KEY),
-                EntitlementValue::Limit(limit),
-            )]),
-            catalog: Vec::new(),
-            next_change_at: None,
-        }));
-    }
-
-    fn push_session_unlimited(&self, revision: u64) {
-        self.hub.set_entitlements(Some(SessionEntitlements {
-            revision,
-            plan: PlanCode::Pro,
-            values: BTreeMap::from([(
-                SmolStr::new_static(X_ENTITLEMENT_KEY),
-                EntitlementValue::Enabled(true),
-            )]),
-            catalog: Vec::new(),
+            features: PlanFeatures {
+                x_feed: limit,
+                ..PlanFeatures::default()
+            },
             next_change_at: None,
         }));
     }
@@ -332,18 +331,13 @@ impl TestXSource {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = error;
     }
 
-    fn server_selection_ids(&self) -> Vec<String> {
+    fn server_selection_ids(&self) -> Vec<u64> {
         self.hub
             .state
             .read()
             .x_selections
             .as_ref()
-            .map(|page| {
-                page.selections
-                    .iter()
-                    .map(|sel| sel.x_user_id.to_string())
-                    .collect()
-            })
+            .map(|selections| selections.iter().map(|sel| sel.x_user_id).collect())
             .unwrap_or_default()
     }
 }
@@ -357,37 +351,45 @@ impl KytrixDataSource for TestXSource {
         self.hub.subscribe_entitlements()
     }
 
-    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>> {
-        self.hub.fetch_cryptocurrency_etf()
-    }
-
-    fn fetch_financial_indices(
+    fn subscribe_crypto_etf(
         &self,
-    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>> {
-        self.hub.fetch_financial_indices()
+    ) -> BoxFuture<'_, Result<DataStream<CryptoEtfSnapshot>, KytrixError>> {
+        self.hub.subscribe_crypto_etf()
     }
 
-    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>> {
-        self.hub.fetch_financial_calendar()
+    fn subscribe_market_indices_catalog(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndicesCatalog>, KytrixError>> {
+        self.hub.subscribe_market_indices_catalog()
     }
 
-    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>> {
-        self.hub.fetch_fear_and_greed()
+    fn subscribe_economic_calendar(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>> {
+        self.hub.subscribe_economic_calendar()
     }
 
-    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>> {
-        self.hub.fetch_pentagon_pizza()
+    fn subscribe_fear_and_greed(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>> {
+        self.hub.subscribe_fear_and_greed()
     }
 
-    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsItem>, KytrixError>> {
+    fn subscribe_pentagon_pizza_index(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>> {
+        self.hub.subscribe_pentagon_pizza_index()
+    }
+
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
         self.hub.subscribe_news()
     }
 
-    fn subscribe_financial_indices(
+    fn subscribe_market_indices(
         &self,
         codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>> {
-        self.hub.subscribe_financial_indices(codes)
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexQuote>, KytrixError>> {
+        self.hub.subscribe_market_indices(codes)
     }
 
     fn subscribe_shipping_chokepoint(
@@ -400,7 +402,7 @@ impl KytrixDataSource for TestXSource {
     fn wallet_selections(
         &self,
         chain: WalletChain,
-    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>> {
+    ) -> BoxFuture<'_, Result<Vec<WalletSelection>, KytrixError>> {
         self.hub.wallet_selections(chain)
     }
 
@@ -408,7 +410,7 @@ impl KytrixDataSource for TestXSource {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         self.hub.add_wallet_selection(chain, address)
     }
 
@@ -416,7 +418,7 @@ impl KytrixDataSource for TestXSource {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<()>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         self.hub.remove_wallet_selection(chain, address)
     }
 
@@ -454,7 +456,7 @@ impl KytrixDataSource for TestXSource {
         Box::pin(async move { Ok(matched) })
     }
 
-    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>> {
+    fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
         if let Some(error) = self
             .x_error
             .lock()
@@ -466,7 +468,7 @@ impl KytrixDataSource for TestXSource {
         self.hub.x_selections()
     }
 
-    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>> {
+    fn add_x_selection(&self, x_user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
         if let Some(error) = self
             .x_error
             .lock()
@@ -480,7 +482,7 @@ impl KytrixDataSource for TestXSource {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .find(|profile| profile.username.eq_ignore_ascii_case(username.as_str()))
+            .find(|profile| profile.x_user_id == x_user_id)
             .cloned();
         let selection = match catalog_profile {
             Some(profile) => {
@@ -490,30 +492,34 @@ impl KytrixDataSource for TestXSource {
                     });
                 }
                 XSelection {
-                    x_user_id: profile.x_user_id.clone(),
+                    x_user_id: profile.x_user_id,
                     status: XSelectionStatus::Active,
-                    created_at: unix_ms(100),
-                    updated_at: unix_ms(100),
+                    created_at_ms: unix_ms(100),
+                    updated_at_ms: unix_ms(100),
                     profile: Some(profile),
                 }
             }
             None => XSelection {
-                x_user_id: username,
+                x_user_id,
                 status: XSelectionStatus::Pending,
-                created_at: unix_ms(100),
-                updated_at: unix_ms(100),
+                created_at_ms: unix_ms(100),
+                updated_at_ms: unix_ms(100),
                 profile: None,
             },
         };
-        if let Ok(page) = &mut self.hub.state.write().x_selections {
-            page.selections
-                .retain(|existing| existing.x_user_id != selection.x_user_id);
-            page.selections.push(selection.clone());
+        let mut updated = Vec::new();
+        if let Ok(selections) = &mut self.hub.state.write().x_selections {
+            selections.retain(|existing| existing.x_user_id != selection.x_user_id);
+            selections.push(selection);
+            updated = selections.clone();
         }
-        Box::pin(async move { MutationOutcome::Confirmed(selection) })
+        Box::pin(async move { MutationOutcome::Confirmed(updated) })
     }
 
-    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>> {
+    fn remove_x_selection(
+        &self,
+        x_user_id: u64,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
         if let Some(error) = self
             .x_error
             .lock()
@@ -525,7 +531,11 @@ impl KytrixDataSource for TestXSource {
         self.hub.remove_x_selection(x_user_id)
     }
 
-    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+    fn fetch_x_posts(
+        &self,
+        x_user_id: Option<u64>,
+        limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
         if let Some(error) = self
             .x_error
             .lock()
@@ -534,10 +544,10 @@ impl KytrixDataSource for TestXSource {
         {
             return Box::pin(async move { Err(error) });
         }
-        self.hub.fetch_x_posts()
+        self.hub.fetch_x_posts(x_user_id, limit)
     }
 
-    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>> {
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XFeedEvent>, KytrixError>> {
         if let Some(error) = self
             .subscribe_error
             .lock()
@@ -571,12 +581,12 @@ impl TestRig {
         self.source.push_post(post);
     }
 
-    fn push_session_quota(&self, revision: u64, limit: u32) {
-        self.source.push_session_quota(revision, limit);
+    fn push_post_with_profiles(&self, post: XPost, profiles: Vec<XUserProfile>) {
+        self.source.push_post_with_profiles(post, profiles);
     }
 
-    fn push_session_unlimited(&self, revision: u64) {
-        self.source.push_session_unlimited(revision);
+    fn push_session_quota(&self, revision: u64, limit: u32) {
+        self.source.push_session_quota(revision, limit);
     }
 
     fn set_x_error(&self, error: Option<KytrixError>) {
@@ -587,13 +597,13 @@ impl TestRig {
         self.source.set_subscribe_error(error);
     }
 
-    fn server_selection_ids(&self) -> Vec<String> {
+    fn server_selection_ids(&self) -> Vec<u64> {
         self.source.server_selection_ids()
     }
 }
 
 fn make_profile(
-    id: &str,
+    id: u64,
     username: &str,
     display_name: &str,
     avatar_url: &str,
@@ -601,7 +611,7 @@ fn make_profile(
     flags: (bool, bool),
 ) -> XUserProfile {
     XUserProfile {
-        x_user_id: SmolStr::new(id),
+        x_user_id: id,
         username: SmolStr::new(username),
         display_name: SmolStr::new(display_name),
         avatar_url: SmolStr::new(avatar_url),
@@ -616,10 +626,10 @@ fn make_profile(
 
 fn make_selection(profile: XUserProfile) -> XSelection {
     XSelection {
-        x_user_id: profile.x_user_id.clone(),
+        x_user_id: profile.x_user_id,
         status: XSelectionStatus::Active,
-        created_at: unix_ms(100),
-        updated_at: unix_ms(100),
+        created_at_ms: unix_ms(100),
+        updated_at_ms: unix_ms(100),
         profile: Some(profile),
     }
 }
@@ -770,7 +780,7 @@ fn descriptor_config_allowlist_size_cap_and_media_store_decode_eviction() {
     assert!(!valid_search_query("bad\nquery"));
     assert!(!valid_search_query(&"a".repeat(101)));
     assert_eq!(
-        tweet_url("alice", "123456"),
+        tweet_url("alice", 123456),
         SmolStr::new_static("https://x.com/alice/status/123456")
     );
     assert_eq!(format_count(42), SmolStr::new_static("42"));
@@ -791,57 +801,48 @@ fn descriptor_config_allowlist_size_cap_and_media_store_decode_eviction() {
     let limited = SessionEntitlements {
         revision: 1,
         plan: PlanCode::Plus,
-        values: BTreeMap::from([(
-            SmolStr::new_static(X_ENTITLEMENT_KEY),
-            EntitlementValue::Limit(5),
-        )]),
-        catalog: Vec::new(),
+        features: PlanFeatures {
+            x_feed: 5,
+            ..PlanFeatures::default()
+        },
         next_change_at: None,
     };
-    assert_eq!(
-        extract_entitlement_quota(&limited),
-        Some(EntitlementQuota::Limited(5))
-    );
-    let unlimited = SessionEntitlements {
+    assert_eq!(extract_entitlement_quota(&limited), 5);
+    let pro = SessionEntitlements {
         revision: 2,
         plan: PlanCode::Pro,
-        values: BTreeMap::from([(
-            SmolStr::new_static(X_ENTITLEMENT_KEY),
-            EntitlementValue::Enabled(true),
-        )]),
-        catalog: Vec::new(),
+        features: PlanFeatures {
+            x_feed: 50,
+            ..PlanFeatures::default()
+        },
         next_change_at: None,
     };
-    assert_eq!(
-        extract_entitlement_quota(&unlimited),
-        Some(EntitlementQuota::Unlimited)
-    );
+    assert_eq!(extract_entitlement_quota(&pro), 50);
 
     let mut feed = TweetFeed::new();
-    for i in 1_i64..=55_i64 {
+    for i in 1_u64..=55_u64 {
         assert!(
             feed.push(XPost {
-                post_id: format_smolstr!("{i}"),
-                timestamp: unix_ms(1_700_000_000_000 + i * 1_000),
-                x_user_id: SmolStr::new_static("100"),
-                text_segments: vec![XTextSegment {
-                    text: format_smolstr!("post {i}"),
-                    url: None,
-                }],
+                content: XPostContent {
+                    post_id: i,
+                    timestamp_ms: unix_ms(1_700_000_000_000 + (i as i64) * 1_000),
+                    x_user_id: 100,
+                    text_segments: vec![XTextSegment {
+                        text: format_smolstr!("post {i}"),
+                        url: None,
+                    }],
+                    media: Vec::new(),
+                },
                 reference: None,
-                media: Vec::new(),
             })
             .is_some()
         );
     }
     assert_eq!(feed.len(), MAX_TWEETS);
-    assert_eq!(feed.get(0).expect("newest").tweet_id.as_str(), "55");
-    assert_eq!(
-        feed.get(MAX_TWEETS - 1).expect("oldest").tweet_id.as_str(),
-        "6"
-    );
+    assert_eq!(feed.get(0).expect("newest").tweet_id, 55);
+    assert_eq!(feed.get(MAX_TWEETS - 1).expect("oldest").tweet_id, 6);
     assert!(feed.upsert_profile(XUserProfile {
-        x_user_id: SmolStr::new_static("100"),
+        x_user_id: 100,
         username: SmolStr::new_static("alice"),
         display_name: SmolStr::new_static("Alice v2"),
         avatar_url: SmolStr::new_static(AVATAR_ALICE),
@@ -853,7 +854,7 @@ fn descriptor_config_allowlist_size_cap_and_media_store_decode_eviction() {
         protected: false,
     }));
     assert!(!feed.upsert_profile(XUserProfile {
-        x_user_id: SmolStr::new_static("100"),
+        x_user_id: 100,
         username: SmolStr::new_static("alice"),
         display_name: SmolStr::new_static("Alice stale"),
         avatar_url: SmolStr::new_static(AVATAR_ALICE),
@@ -864,7 +865,7 @@ fn descriptor_config_allowlist_size_cap_and_media_store_decode_eviction() {
         following_count: 0,
         protected: false,
     }));
-    assert_eq!(feed.author("100").display_name.as_str(), "Alice v2");
+    assert_eq!(feed.author(100).display_name.as_str(), "Alice v2");
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -955,12 +956,14 @@ proptest! {
         let mut feed = TweetFeed::new();
         for (idx, ts) in timestamps.iter().enumerate() {
             let _ = feed.push(XPost {
-                post_id: format_smolstr!("{}", 1000 + idx),
-                timestamp: unix_secs(*ts),
-                x_user_id: SmolStr::new_static("100"),
-                text_segments: vec![make_text_segment("msg", None)],
+                content: XPostContent {
+                    post_id: 1000 + (idx as u64),
+                    timestamp_ms: unix_secs(*ts),
+                    x_user_id: 100,
+                    text_segments: vec![make_text_segment("msg", None)],
+                    media: Vec::new(),
+                },
                 reference: None,
-                media: Vec::new(),
             });
         }
         prop_assert!(feed.len() <= MAX_TWEETS);
@@ -975,23 +978,16 @@ proptest! {
 #[test]
 fn signed_out_to_sign_in_and_two_page_account_management_dialog() {
     let alice = make_profile(
-        "101",
+        101,
         "alice",
         "Alice Quant",
         AVATAR_ALICE,
         (1_250, 42),
         (false, true),
     );
-    let bob = make_profile(
-        "102",
-        "bob",
-        "Bob Macro",
-        AVATAR_BOB,
-        (1, 10),
-        (false, false),
-    );
+    let bob = make_profile(102, "bob", "Bob Macro", AVATAR_BOB, (1, 10), (false, false));
     let locked = make_profile(
-        "103",
+        103,
         "secret",
         "Locked Desk",
         AVATAR_CAROL,
@@ -1083,7 +1079,7 @@ fn signed_out_to_sign_in_and_two_page_account_management_dialog() {
                 .iter()
                 .any(|t| t.contains("Already monitored"))
     });
-    assert_eq!(rig.server_selection_ids(), vec!["101".to_owned()]);
+    assert_eq!(rig.server_selection_ids(), vec![101]);
 
     rig.push_session_quota(2, 1);
     harness.pump_until(Duration::from_secs(5), |h| {
@@ -1114,15 +1110,9 @@ fn signed_out_to_sign_in_and_two_page_account_management_dialog() {
         accesskit::Role::Alert,
         "Your current tier's X account quota is full",
     );
-    assert_eq!(rig.server_selection_ids(), vec!["101".to_owned()]);
+    assert_eq!(rig.server_selection_ids(), vec![101]);
 
-    rig.push_session_unlimited(3);
-    harness.pump_until(Duration::from_secs(5), |h| {
-        !h.visible_texts()
-            .iter()
-            .any(|t| t.contains("Monitored accounts:"))
-    });
-    rig.push_session_quota(4, 3);
+    rig.push_session_quota(3, 3);
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
@@ -1134,10 +1124,7 @@ fn signed_out_to_sign_in_and_two_page_account_management_dialog() {
             .iter()
             .any(|t| t.contains("Monitored accounts: 2/3"))
     });
-    assert_eq!(
-        rig.server_selection_ids(),
-        vec!["101".to_owned(), "102".to_owned()]
-    );
+    assert_eq!(rig.server_selection_ids(), vec![101, 102]);
 
     harness.click_a11y(accesskit::Role::TextInput, "username");
     clear_text_input(&mut harness, 3);
@@ -1176,7 +1163,7 @@ fn signed_out_to_sign_in_and_two_page_account_management_dialog() {
             .any(|t| t.contains("Monitored accounts: 1/3"))
             && !h.visible_texts().iter().any(|t| t.contains("Alice Quant"))
     });
-    assert_eq!(rig.server_selection_ids(), vec!["102".to_owned()]);
+    assert_eq!(rig.server_selection_ids(), vec![102]);
     assert_no_visible_text_overlap(harness.window());
 
     harness.click_a11y(accesskit::Role::Button, "Close");
@@ -1196,7 +1183,7 @@ fn signed_out_to_sign_in_and_two_page_account_management_dialog() {
 #[test]
 fn feed_repost_quote_media_grid_retry_links_virtual_scroll_and_cap_50() {
     let alice = make_profile(
-        "101",
+        101,
         "alice",
         "Alice Quant",
         AVATAR_ALICE,
@@ -1204,7 +1191,7 @@ fn feed_repost_quote_media_grid_retry_links_virtual_scroll_and_cap_50() {
         (false, true),
     );
     let bob = make_profile(
-        "102",
+        102,
         "bob",
         "Bob Macro",
         AVATAR_BOB,
@@ -1212,7 +1199,7 @@ fn feed_repost_quote_media_grid_retry_links_virtual_scroll_and_cap_50() {
         (false, false),
     );
     let carol = make_profile(
-        "103",
+        103,
         "carol",
         "Carol Desk",
         AVATAR_CAROL,
@@ -1221,60 +1208,67 @@ fn feed_repost_quote_media_grid_retry_links_virtual_scroll_and_cap_50() {
     );
 
     let media_post = XPost {
-        post_id: SmolStr::new_static("5003"),
-        timestamp: unix_secs(1_700_000_300),
-        x_user_id: SmolStr::new_static("101"),
-        text_segments: vec![
-            make_text_segment("Read ", None),
-            make_text_segment("https://docs.kytrix.xyz/x-guide", Some(LINK_DOCS)),
-            make_text_segment(" now", None),
-        ],
+        content: XPostContent {
+            post_id: 5003,
+            timestamp_ms: unix_secs(1_700_000_300),
+            x_user_id: 101,
+            text_segments: vec![
+                make_text_segment("Read ", None),
+                make_text_segment("https://docs.kytrix.xyz/x-guide", Some(LINK_DOCS)),
+                make_text_segment(" now", None),
+            ],
+            media: vec![
+                make_image_media(MEDIA_PHOTO_1, 320, 240),
+                make_image_media(MEDIA_PHOTO_2, 320, 240),
+                make_video_media(
+                    "https://video.twimg.com/ext_tw_video/v1.mp4",
+                    MEDIA_VIDEO_THUMB,
+                    320,
+                    240,
+                ),
+                make_image_media(MEDIA_FLAKY, 320, 240),
+            ],
+        },
         reference: None,
-        media: vec![
-            make_image_media(MEDIA_PHOTO_1, 320, 240),
-            make_image_media(MEDIA_PHOTO_2, 320, 240),
-            make_video_media(
-                "https://video.twimg.com/ext_tw_video/v1.mp4",
-                MEDIA_VIDEO_THUMB,
-                320,
-                240,
-            ),
-            make_image_media(MEDIA_FLAKY, 320, 240),
-        ],
     };
 
-    let repost_inner = XPost {
-        post_id: SmolStr::new_static("5001"),
-        timestamp: unix_secs(1_700_000_200),
-        x_user_id: SmolStr::new_static("102"),
+    let repost_inner = XPostContent {
+        post_id: 5001,
+        timestamp_ms: unix_secs(1_700_000_200),
+        x_user_id: 102,
         text_segments: vec![make_text_segment("Macro CPI headline print", None)],
-        reference: None,
         media: Vec::new(),
     };
     let repost_outer = XPost {
-        post_id: SmolStr::new_static("5002"),
-        timestamp: unix_secs(1_700_000_250),
-        x_user_id: SmolStr::new_static("101"),
-        text_segments: Vec::new(),
-        reference: Some(XPostReference::Repost(Box::new(repost_inner))),
-        media: Vec::new(),
+        content: XPostContent {
+            post_id: 5002,
+            timestamp_ms: unix_secs(1_700_000_250),
+            x_user_id: 101,
+            text_segments: Vec::new(),
+            media: Vec::new(),
+        },
+        reference: Some(XPostReference::Repost(XRepostedPost {
+            content: repost_inner,
+            quote: None,
+        })),
     };
 
-    let quoted_inner = XPost {
-        post_id: SmolStr::new_static("4999"),
-        timestamp: unix_secs(1_700_000_100),
-        x_user_id: SmolStr::new_static("103"),
+    let quoted_inner = XPostContent {
+        post_id: 4999,
+        timestamp_ms: unix_secs(1_700_000_100),
+        x_user_id: 103,
         text_segments: vec![make_text_segment("Quoted thesis from Carol", None)],
-        reference: None,
         media: vec![make_image_media(MEDIA_QUOTE_IMG, 320, 200)],
     };
     let quote_outer = XPost {
-        post_id: SmolStr::new_static("5000"),
-        timestamp: unix_secs(1_700_000_150),
-        x_user_id: SmolStr::new_static("101"),
-        text_segments: vec![make_text_segment("Strong agreement on this view", None)],
-        reference: Some(XPostReference::Quote(Box::new(quoted_inner))),
-        media: Vec::new(),
+        content: XPostContent {
+            post_id: 5000,
+            timestamp_ms: unix_secs(1_700_000_150),
+            x_user_id: 101,
+            text_segments: vec![make_text_segment("Strong agreement on this view", None)],
+            media: Vec::new(),
+        },
+        reference: Some(XPostReference::Quote(quoted_inner)),
     };
 
     let initial = InitialXState {
@@ -1409,7 +1403,7 @@ fn feed_repost_quote_media_grid_retry_links_virtual_scroll_and_cap_50() {
     );
 
     rig.push_profile(make_profile(
-        "101",
+        101,
         "alice",
         "Alice Quant",
         AVATAR_ALICE,
@@ -1417,14 +1411,58 @@ fn feed_repost_quote_media_grid_retry_links_virtual_scroll_and_cap_50() {
         (false, true),
     ));
     rig.push_profile(make_profile(
-        "102",
+        102,
         "bob",
         "Bob Macro",
         AVATAR_BOB,
         (900, 15),
         (false, false),
     ));
-    for i in 1_i64..=55_i64 {
+    let bundled_profile = make_profile(
+        104,
+        "dave",
+        "Dave Flows",
+        AVATAR_CAROL,
+        (300, 5),
+        (false, false),
+    );
+    let quote_bundled = XPost {
+        content: XPostContent {
+            post_id: 5999,
+            timestamp_ms: unix_secs(1_700_000_900),
+            x_user_id: 101,
+            text_segments: Vec::new(),
+            media: Vec::new(),
+        },
+        reference: Some(XPostReference::Repost(XRepostedPost {
+            content: XPostContent {
+                post_id: 5998,
+                timestamp_ms: unix_secs(1_700_000_890),
+                x_user_id: 104,
+                text_segments: vec![make_text_segment("Bundled Dave quote check", None)],
+                media: Vec::new(),
+            },
+            quote: Some(XPostContent {
+                post_id: 5997,
+                timestamp_ms: unix_secs(1_700_000_880),
+                x_user_id: 102,
+                text_segments: vec![make_text_segment("Nested Bob quote", None)],
+                media: Vec::new(),
+            }),
+        })),
+    };
+    rig.push_post_with_profiles(quote_bundled, vec![bundled_profile]);
+    harness.pump_until(Duration::from_secs(5), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains("Bundled Dave quote check"))
+            && h.visible_texts()
+                .iter()
+                .any(|t| t.contains("Nested Bob quote"))
+            && h.visible_texts().iter().any(|t| t.contains("Dave Flows"))
+    });
+
+    for i in 1_u64..=55_u64 {
         let (author_id, text, media) = if i <= 25 {
             let media = if i == 6 || i == 10 {
                 vec![make_image_media(MEDIA_PHOTO_2, 320, 240)]
@@ -1432,22 +1470,24 @@ fn feed_repost_quote_media_grid_retry_links_virtual_scroll_and_cap_50() {
                 Vec::new()
             };
             (
-                "102",
+                102,
                 format!(
                     "LIVE_TWEET_{i:02} macro desk liquidity note covering global rates and fx flows"
                 ),
                 media,
             )
         } else {
-            ("101", format!("LIVE_TWEET_{i:02}"), Vec::new())
+            (101, format!("LIVE_TWEET_{i:02}"), Vec::new())
         };
         rig.push_post(XPost {
-            post_id: format_smolstr!("{}", 6000 + i),
-            timestamp: unix_secs(1_700_001_000 + i * 10),
-            x_user_id: SmolStr::new(author_id),
-            text_segments: vec![make_text_segment(&text, None)],
+            content: XPostContent {
+                post_id: 6000 + i,
+                timestamp_ms: unix_secs(1_700_001_000 + (i as i64) * 10),
+                x_user_id: author_id,
+                text_segments: vec![make_text_segment(&text, None)],
+                media,
+            },
             reference: None,
-            media,
         });
     }
     harness.pump_until(Duration::from_secs(5), |h| {
@@ -1541,7 +1581,7 @@ fn feed_repost_quote_media_grid_retry_links_virtual_scroll_and_cap_50() {
 #[test]
 fn empty_tweets_rpc_error_and_entitlement_required_retry_recovery() {
     let alice = make_profile(
-        "101",
+        101,
         "alice",
         "Alice Quant",
         AVATAR_ALICE,
@@ -1598,7 +1638,7 @@ fn empty_tweets_rpc_error_and_entitlement_required_retry_recovery() {
 #[test]
 fn theme_locale_timezone_resize_standard_gates_and_warm_cache_restore() {
     let alice = make_profile(
-        "101",
+        101,
         "alice",
         "Alice Quant",
         AVATAR_ALICE,
@@ -1606,28 +1646,32 @@ fn theme_locale_timezone_resize_standard_gates_and_warm_cache_restore() {
         (false, true),
     );
     let bob = make_profile(
-        "102",
+        102,
         "bob",
         "Bob Macro",
         AVATAR_BOB,
         (500, 10),
         (false, false),
     );
-    let inner = XPost {
-        post_id: SmolStr::new_static("7001"),
-        timestamp: unix_secs(1_700_000_000),
-        x_user_id: SmolStr::new_static("102"),
+    let inner = XPostContent {
+        post_id: 7001,
+        timestamp_ms: unix_secs(1_700_000_000),
+        x_user_id: 102,
         text_segments: vec![make_text_segment("Warm cache persistence check", None)],
-        reference: None,
         media: vec![make_image_media(MEDIA_PHOTO_1, 320, 240)],
     };
     let repost = XPost {
-        post_id: SmolStr::new_static("7002"),
-        timestamp: unix_secs(1_700_000_000),
-        x_user_id: SmolStr::new_static("101"),
-        text_segments: Vec::new(),
-        reference: Some(XPostReference::Repost(Box::new(inner))),
-        media: Vec::new(),
+        content: XPostContent {
+            post_id: 7002,
+            timestamp_ms: unix_secs(1_700_000_000),
+            x_user_id: 101,
+            text_segments: Vec::new(),
+            media: Vec::new(),
+        },
+        reference: Some(XPostReference::Repost(XRepostedPost {
+            content: inner,
+            quote: None,
+        })),
     };
 
     let initial = InitialXState {

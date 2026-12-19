@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use i18n::t;
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
     color::Color,
@@ -19,13 +19,13 @@ use ui::{
     math::{LogicalEdges, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::TextWrap,
+    text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, IconSize, TextRole},
     tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
 
-use crate::model::{NewsCategory, NewsItem, format_timestamp};
+use crate::model::{NewsCategory, NewsItem, format_timestamp, news_source_label};
 
 pub const ROW_ESTIMATE_HEIGHT: f32 = 84.0;
 
@@ -280,9 +280,39 @@ fn render_news_row(ctx: &mut UiContext<'_>, slot: NodeId, item: &NewsItem, env: 
         VisualStyle::default(),
     );
 
+    let meta_left = ctx.mount_box(
+        meta,
+        LayoutStyle::default()
+            .row()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .min_width(px(0.0))
+            .align_center()
+            .gap(px(6.0), px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+
     let mut badge = Badge::new(category_text).tone(category_badge_tone(item.category));
     badge.tabular = false;
-    badge.mount(ctx, meta);
+    badge.mount(ctx, meta_left);
+
+    let source_label = match &item.channel {
+        Some(ch) => format_smolstr!("{} · {ch}", news_source_label(item.source)),
+        None => SmolStr::new_static(news_source_label(item.source)),
+    };
+    let mut source_style = ctx
+        .theme
+        .text_style(TextRole::Meta, ctx.theme.palette.text_muted);
+    source_style.wrap = TextWrap::NoWrap;
+    source_style.overflow = TextOverflow::Ellipsis;
+    source_style.max_lines = Some(1);
+    ctx.mount_text_styled(
+        meta_left,
+        source_label,
+        source_style,
+        LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+    );
 
     ctx.mount_text(
         meta,

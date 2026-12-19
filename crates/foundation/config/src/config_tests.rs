@@ -27,8 +27,8 @@ use crate::{
     hub::{ConfigHub, NetworkSnapshot, VenuesSnapshot},
     paths::{self, cache_dir, config_dir, config_file, default_models_dir, workspaces_file},
     schema::{
-        AccountMeta, AccountWalletKind, AppConfig, BinanceSpotHttpOrigin, BinanceSpotWsOrigin,
-        DataTimeZone, DownloadSite, LongbridgeRegion, MarketColorScheme, NamedProxyConfig,
+        AccountMeta, AppConfig, BinanceSpotHttpOrigin, BinanceSpotWsOrigin, DataTimeZone,
+        DownloadSite, LinkedAccountMeta, LongbridgeRegion, MarketColorScheme, NamedProxyConfig,
         NetworkSettings, OkxRegion, ProxyProtocol, ProxyRoute, TranslationSettings, VenueSettings,
     },
     secret::{
@@ -284,19 +284,36 @@ fn arb_data_time_zone() -> impl Strategy<Value = DataTimeZone> {
         .prop_map(|hours| DataTimeZone::new(hours).unwrap())
 }
 
+fn arb_linked_account_meta() -> impl Strategy<Value = LinkedAccountMeta> {
+    (
+        prop_oneof![
+            Just("google"),
+            Just("github"),
+            Just("microsoft"),
+            Just("telegram"),
+            Just("discord"),
+            Just("x"),
+        ],
+        proptest::option::of("[a-z0-9_@.-]{1,24}".prop_map(SmolStr::new)),
+    )
+        .prop_map(|(provider, display_handle)| LinkedAccountMeta {
+            provider: SmolStr::new_static(provider),
+            display_handle,
+        })
+}
+
 fn arb_account_meta() -> impl Strategy<Value = AccountMeta> {
     (
         "[a-z0-9_-]{1,16}",
-        "[0-9a-zA-Z]{4,32}",
-        prop_oneof![
-            Just(AccountWalletKind::Ethereum),
-            Just(AccountWalletKind::Solana),
-        ],
+        "[a-zA-Z0-9 _-]{1,24}",
+        prop_oneof![Just("free"), Just("plus"), Just("pro")],
+        prop::collection::vec(arb_linked_account_meta(), 0..4),
     )
-        .prop_map(|(user_id, wallet_address, wallet_kind)| AccountMeta {
+        .prop_map(|(user_id, display_name, plan, identities)| AccountMeta {
             user_id: SmolStr::new(user_id),
-            wallet_address: SmolStr::new(wallet_address),
-            wallet_kind,
+            display_name: SmolStr::new(display_name),
+            plan: SmolStr::new_static(plan),
+            identities,
         })
 }
 
@@ -615,29 +632,29 @@ fn schema_time_zone_and_enum_variants_roundtrip() {
     assert!(serde_json::from_str::<DataTimeZone>("-13").is_err());
     assert!(serde_json::from_str::<DataTimeZone>("\"utc\"").is_err());
 
-    for (variant, expected) in [
-        (AccountWalletKind::Ethereum, "\"ethereum\""),
-        (AccountWalletKind::Solana, "\"solana\""),
-    ] {
-        let raw = serde_json::to_string(&variant).unwrap();
-        assert_eq!(raw, expected);
-        assert_eq!(
-            serde_json::from_str::<AccountWalletKind>(&raw).unwrap(),
-            variant
-        );
-    }
-    assert!(serde_json::from_str::<AccountWalletKind>("\"btc\"").is_err());
-
     let account = AccountMeta {
         user_id: SmolStr::new_static("u-1"),
-        wallet_address: SmolStr::new_static("0xabc"),
-        wallet_kind: AccountWalletKind::Ethereum,
+        display_name: SmolStr::new_static("Alice"),
+        plan: SmolStr::new_static("pro"),
+        identities: vec![
+            LinkedAccountMeta {
+                provider: SmolStr::new_static("google"),
+                display_handle: Some(SmolStr::new_static("alice@example.com")),
+            },
+            LinkedAccountMeta {
+                provider: SmolStr::new_static("github"),
+                display_handle: None,
+            },
+        ],
     };
     let account_json = serde_json::to_string(&account).unwrap();
     assert_eq!(
         serde_json::from_str::<AccountMeta>(&account_json).unwrap(),
         account
     );
+    let account_minimal: AccountMeta =
+        serde_json::from_str(r#"{"user_id":"u-2","display_name":"Bob","plan":"free"}"#).unwrap();
+    assert!(account_minimal.identities.is_empty());
 
     for (variant, expected) in [
         (ProxyProtocol::Http, "\"http\""),

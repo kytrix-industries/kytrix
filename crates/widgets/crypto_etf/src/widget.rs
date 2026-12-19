@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use i18n::locale::Locale;
 use kytrix_model::ports::KytrixDataSource;
@@ -12,7 +12,6 @@ use ui::{
 use widget::{
     contract::{Widget, WidgetContext, WidgetInit},
     descriptor::{WidgetCategory, WidgetDescriptor},
-    header::mount_trailing_header,
     identity::WidgetId,
     persistence::WidgetConfig,
     services::LanguageState,
@@ -23,15 +22,15 @@ use crate::{
     chart::{ChartBuildInput, build_etf_chart, make_plot_rect, resolve_hover_index},
     config::CryptoEtfConfig,
     model::{
-        EtfDataset, EtfError, EtfFundSelection, EtfSnapshot, EtfWarm, EtfWindow, empty_data_notice,
-        format_countdown, logged_out_notice,
+        EtfDataset, EtfError, EtfFundSelection, EtfSnapshot, EtfWarm, empty_data_notice,
+        logged_out_notice,
     },
-    service::{EtfPollService, EtfStreamEvent},
+    service::{EtfStreamEvent, EtfStreamService},
     ui::{
-        BodyShell, ControlsRenderInput, NARROW_BREAKPOINT_PX, ToolbarHandles, UiAction,
-        UiActionQueue, apply_shell_theme, clear_children_and_layout_cache, estimate_plot_size,
-        mount_body_shell, render_chart_full, render_chart_hover_only, render_controls,
-        render_empty_asset_body, render_kpi_strip, render_toolbar, update_countdown_in_place,
+        BodyShell, ControlsRenderInput, NARROW_BREAKPOINT_PX, UiAction, UiActionQueue,
+        apply_shell_theme, clear_children_and_layout_cache, estimate_plot_size, mount_body_shell,
+        render_chart_full, render_chart_hover_only, render_controls, render_empty_asset_body,
+        render_kpi_strip,
     },
 };
 
@@ -40,7 +39,7 @@ pub struct CryptoEtfWidget {
     header_slot: NodeId,
     shell: BodyShell,
     data_source: Option<Arc<dyn KytrixDataSource>>,
-    service: Option<EtfPollService>,
+    service: Option<EtfStreamService>,
     actions: UiActionQueue,
     account_id: Option<SmolStr>,
     last_account_gen: u64,
@@ -52,12 +51,8 @@ pub struct CryptoEtfWidget {
     snapshot: Option<Arc<EtfSnapshot>>,
     hovered_index: Option<usize>,
     hover_local_y: Option<f32>,
+    subscribed: bool,
     error: Option<EtfError>,
-    in_flight: bool,
-    next_refresh_at: Option<Instant>,
-    countdown_label: Option<SmolStr>,
-    toolbar_handles: ToolbarHandles,
-    toolbar_dirty: bool,
     controls_dirty: bool,
     kpi_dirty: bool,
     chart_dirty: bool,
@@ -73,7 +68,7 @@ impl CryptoEtfWidget {
         if self.service.is_none()
             && let Some(data_source) = &self.data_source
         {
-            self.service = Some(EtfPollService::new(
+            self.service = Some(EtfStreamService::new(
                 Arc::clone(data_source),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
@@ -92,17 +87,6 @@ impl CryptoEtfWidget {
         self.snapshot.as_ref().is_some_and(|snap| !snap.is_empty())
     }
 
-    fn refresh_disabled(&self) -> bool {
-        self.account_id.is_none() || self.in_flight || self.error.is_some()
-    }
-
-    fn displayed_countdown(&self) -> Option<&SmolStr> {
-        if self.account_id.is_none() || self.in_flight || self.error.is_some() {
-            return None;
-        }
-        self.countdown_label.as_ref()
-    }
-
     fn current_status(&self, lang: &LanguageState) -> (WidgetStatusState, bool) {
         if self.account_id.is_none() {
             return (WidgetStatusState::Waiting(logged_out_notice(lang)), false);
@@ -114,29 +98,17 @@ impl CryptoEtfWidget {
                 has_content,
             );
         }
-        if self.in_flight {
-            let has_content = self.has_any_data();
-            let state = if has_content {
-                WidgetStatusState::Loading
-            } else {
-                WidgetStatusState::Connecting
-            };
-            return (state, has_content);
-        }
         match &self.snapshot {
             Some(snap) if snap.is_empty() => {
                 (WidgetStatusState::Waiting(empty_data_notice(lang)), false)
             }
             Some(_) => (WidgetStatusState::Ready, true),
+            None if self.subscribed => (WidgetStatusState::Loading, false),
             None => (WidgetStatusState::Connecting, false),
         }
     }
 
-    fn start_for_current_account(
-        &mut self,
-        ctx: &mut WidgetContext<'_>,
-        initial_deadline: Option<Instant>,
-    ) {
+    fn start_for_current_account(&mut self, ctx: &mut WidgetContext<'_>) {
         self.hovered_index = None;
         self.hover_local_y = None;
 
@@ -144,91 +116,33 @@ impl CryptoEtfWidget {
             service.stop();
         }
         self.error = None;
+        self.subscribed = false;
 
         if self.account_id.is_none() {
             self.snapshot = None;
-            self.in_flight = false;
-            self.next_refresh_at = None;
-            self.countdown_label = None;
             self.mark_all_dirty();
             return;
         }
 
         if !self.ensure_service(ctx) {
-            self.in_flight = false;
-            self.next_refresh_at = None;
-            self.countdown_label = None;
             self.error = Some(EtfError::Unavailable);
             self.mark_all_dirty();
             return;
         }
 
-        let live_deadline = initial_deadline.filter(|&d| d > Instant::now());
-        if let Some(deadline) = live_deadline {
-            self.in_flight = false;
-            self.next_refresh_at = Some(deadline);
-            let rem_ms = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as u64;
-            self.countdown_label = Some(format_countdown(rem_ms.div_ceil(1_000)));
-        } else {
-            self.in_flight = true;
-            self.next_refresh_at = None;
-            self.countdown_label = None;
-        }
-
         if let Some(service) = self.service.as_mut() {
-            service.start(live_deadline);
+            service.start();
         }
 
         self.mark_all_dirty();
     }
 
     fn mark_all_dirty(&mut self) {
-        self.toolbar_dirty = true;
         self.controls_dirty = true;
         self.kpi_dirty = true;
         self.chart_dirty = true;
         self.status_dirty = true;
         self.hover_only_dirty = false;
-    }
-
-    fn trigger_manual_refresh(&mut self, ctx: &mut WidgetContext<'_>) {
-        if self.refresh_disabled() {
-            return;
-        }
-        self.trigger_fetch(ctx);
-    }
-
-    fn trigger_fetch(&mut self, ctx: &mut WidgetContext<'_>) {
-        if self.account_id.is_none() {
-            return;
-        }
-        if !self.ensure_service(ctx) {
-            self.error = Some(EtfError::Unavailable);
-            self.in_flight = false;
-            self.next_refresh_at = None;
-            self.countdown_label = None;
-            self.toolbar_dirty = true;
-            self.status_dirty = true;
-            return;
-        }
-        self.error = None;
-        self.in_flight = true;
-        self.next_refresh_at = None;
-        self.countdown_label = None;
-        self.toolbar_dirty = true;
-        self.status_dirty = true;
-
-        if let Some(service) = self.service.as_mut() {
-            if service.is_running() {
-                if !service.request_refresh() {
-                    service.start(None);
-                }
-            } else {
-                service.start(None);
-            }
-        }
     }
 
     fn drain_service_events(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -238,16 +152,22 @@ impl CryptoEtfWidget {
         let events = service.drain_events();
         for event in events {
             match event {
-                EtfStreamEvent::Fetching => {
-                    self.in_flight = true;
-                    self.error = None;
-                    self.toolbar_dirty = true;
+                EtfStreamEvent::Connecting => {
+                    self.subscribed = false;
                     self.status_dirty = true;
                 }
-                EtfStreamEvent::Loaded {
-                    snapshot,
-                    next_refresh_at,
-                } => {
+                EtfStreamEvent::Active => {
+                    self.subscribed = true;
+                    if !self
+                        .error
+                        .as_ref()
+                        .is_some_and(EtfError::is_entitlement_required)
+                    {
+                        self.error = None;
+                    }
+                    self.status_dirty = true;
+                }
+                EtfStreamEvent::Loaded(snapshot) => {
                     let changed = self
                         .snapshot
                         .as_ref()
@@ -258,12 +178,6 @@ impl CryptoEtfWidget {
                     }
                     self.snapshot = Some(snapshot);
                     self.error = None;
-                    self.in_flight = false;
-                    self.next_refresh_at = Some(next_refresh_at);
-                    let rem_ms = next_refresh_at
-                        .saturating_duration_since(Instant::now())
-                        .as_millis() as u64;
-                    self.countdown_label = Some(format_countdown(rem_ms.div_ceil(1_000)));
                     if changed {
                         self.hovered_index = None;
                         self.hover_local_y = None;
@@ -271,10 +185,10 @@ impl CryptoEtfWidget {
                         self.kpi_dirty = true;
                         self.chart_dirty = true;
                     }
-                    self.toolbar_dirty = true;
                     self.status_dirty = true;
                 }
-                EtfStreamEvent::Failed { error } => {
+                EtfStreamEvent::Failed(error) => {
+                    self.subscribed = false;
                     if error.is_entitlement_required() && self.snapshot.take().is_some() {
                         self.hovered_index = None;
                         self.hover_local_y = None;
@@ -283,33 +197,8 @@ impl CryptoEtfWidget {
                         self.chart_dirty = true;
                     }
                     self.error = Some(error);
-                    self.in_flight = false;
-                    self.next_refresh_at = None;
-                    self.countdown_label = None;
-                    self.toolbar_dirty = true;
                     self.status_dirty = true;
                 }
-            }
-        }
-    }
-
-    fn sync_countdown_tick(&mut self, ctx: &mut WidgetContext<'_>) {
-        let Some(service) = self.service.as_ref() else {
-            return;
-        };
-        let Some(secs) = service.take_countdown_secs() else {
-            return;
-        };
-        if self.in_flight || self.error.is_some() || self.account_id.is_none() {
-            return;
-        }
-        let next_label = format_countdown(secs);
-        if self.countdown_label.as_ref() != Some(&next_label) {
-            self.countdown_label = Some(next_label.clone());
-            if !self.toolbar_dirty
-                && !update_countdown_in_place(&mut ctx.ui, self.toolbar_handles, &next_label)
-            {
-                self.toolbar_dirty = true;
             }
         }
     }
@@ -347,7 +236,6 @@ impl CryptoEtfWidget {
         let actions: Vec<UiAction> = std::mem::take(&mut *self.actions.borrow_mut());
         for action in actions {
             match action {
-                UiAction::Refresh => self.trigger_manual_refresh(ctx),
                 UiAction::SelectAsset(asset) => {
                     if asset != self.config.asset {
                         self.config.asset = asset;
@@ -379,7 +267,7 @@ impl CryptoEtfWidget {
                     self.controls_dirty = true;
                 }
                 UiAction::SelectWindow(idx) => {
-                    if let Some(&window) = EtfWindow::ALL.get(idx)
+                    if let Some(&window) = crate::model::EtfWindow::ALL.get(idx)
                         && window != self.config.window
                     {
                         self.config.window = window;
@@ -430,19 +318,6 @@ impl CryptoEtfWidget {
             let (status, has_content) = self.current_status(&ctx.host.language);
             ctx.set_status(status, has_content);
             self.status_dirty = false;
-        }
-
-        if self.toolbar_dirty {
-            self.toolbar_handles = render_toolbar(
-                &mut ctx.ui,
-                self.header_slot,
-                self.displayed_countdown(),
-                self.refresh_disabled(),
-                &self.actions,
-                &ctx.host.dispatcher,
-                &ctx.host.language,
-            );
-            self.toolbar_dirty = false;
         }
 
         let is_narrow = ctx.ui.window.viewport().width.value() < NARROW_BREAKPOINT_PX;
@@ -571,7 +446,7 @@ impl Widget for CryptoEtfWidget {
         let matching_warm = init
             .warm
             .filter(|warm| account_id.as_ref() == Some(&warm.account_id));
-        let (mut config, warm_snapshot, warm_deadline) = match matching_warm {
+        let (mut config, warm_snapshot) = match matching_warm {
             Some(warm) => (
                 CryptoEtfConfig {
                     asset: warm.asset,
@@ -579,9 +454,8 @@ impl Widget for CryptoEtfWidget {
                     window: warm.window,
                 },
                 Some(warm.snapshot),
-                warm.next_refresh_at,
             ),
-            None => (init.config, None, None),
+            None => (init.config, None),
         };
         if let Some(snap) = &warm_snapshot {
             let ds = snap.dataset(config.asset);
@@ -590,10 +464,9 @@ impl Widget for CryptoEtfWidget {
 
         let initial_plot_size = estimate_plot_size(last_viewport, config.fund.is_all());
 
-        let header_slot = mount_trailing_header(&mut ctx.ui, init.header_slot);
         let mut widget = Self {
             body_slot: init.body_slot,
-            header_slot,
+            header_slot: init.header_slot,
             shell,
             data_source: None,
             service: None,
@@ -608,12 +481,8 @@ impl Widget for CryptoEtfWidget {
             snapshot: warm_snapshot,
             hovered_index: None,
             hover_local_y: None,
+            subscribed: false,
             error: None,
-            in_flight: false,
-            next_refresh_at: None,
-            countdown_label: None,
-            toolbar_handles: ToolbarHandles::default(),
-            toolbar_dirty: true,
             controls_dirty: true,
             kpi_dirty: true,
             chart_dirty: true,
@@ -621,7 +490,7 @@ impl Widget for CryptoEtfWidget {
             status_dirty: true,
         };
 
-        widget.start_for_current_account(ctx, warm_deadline);
+        widget.start_for_current_account(ctx);
         widget.flush_ui(ctx);
         widget
     }
@@ -634,12 +503,12 @@ impl Widget for CryptoEtfWidget {
             if next_account != self.account_id {
                 self.account_id = next_account;
                 self.snapshot = None;
-                self.start_for_current_account(ctx, None);
+                self.start_for_current_account(ctx);
             }
         }
 
         if self.data_source.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
-            self.start_for_current_account(ctx, None);
+            self.start_for_current_account(ctx);
         }
 
         let current_lang = ctx.host.language.current();
@@ -652,7 +521,6 @@ impl Widget for CryptoEtfWidget {
         }
 
         self.drain_service_events(ctx);
-        self.sync_countdown_tick(ctx);
         self.handle_actions(ctx);
 
         let viewport = ctx.ui.window.viewport();
@@ -684,7 +552,7 @@ impl Widget for CryptoEtfWidget {
     }
 
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.trigger_fetch(ctx);
+        self.start_for_current_account(ctx);
         self.flush_ui(ctx);
     }
 
@@ -709,7 +577,6 @@ impl Widget for CryptoEtfWidget {
             asset: self.config.asset,
             fund: self.config.fund.clone(),
             window: self.config.window,
-            next_refresh_at: self.next_refresh_at,
         })
     }
 

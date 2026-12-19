@@ -8,7 +8,7 @@ use crate::{
         PERF_GATE_PACKAGES, PerfGateError, PerfGateOptions, PerfGateProfile, PerfGateReport,
         PerfMetricSample, build_compile_command, build_perf_gate_command,
         evaluate_metric_regression, evaluate_report, evaluate_report_inner, has_redline_violation,
-        parse_bench_executables, resolve_rounds, resolve_rounds_with_env,
+        merge_pkg_report, parse_bench_executables, resolve_rounds, resolve_rounds_with_env,
         resolve_selected_packages, validate_options, validate_report,
     },
     workspace::{WorkspaceGraph, WorkspacePackage},
@@ -40,7 +40,7 @@ fn sample_report(profile: &str, metrics: Vec<PerfMetricSample>) -> PerfGateRepor
 }
 
 #[test]
-fn perf_gate_packages_includes_all_ten_crates() {
+fn perf_gate_packages_includes_all_eleven_crates() {
     assert_eq!(
         PERF_GATE_PACKAGES,
         [
@@ -54,6 +54,7 @@ fn perf_gate_packages_includes_all_ten_crates() {
             "widget_perpetual_metrics",
             "widget_volume_heatmap",
             "kytrix",
+            "kytrix_client",
         ]
     );
 }
@@ -660,4 +661,75 @@ fn has_redline_violation_detects_over_redline_and_non_finite_metrics() {
 
     let nan = sample_report("perf-gate", vec![metric("frame_us", f64::NAN, None, None)]);
     assert!(has_redline_violation(&nan));
+}
+
+#[test]
+fn merge_pkg_report_treats_none_backend_as_agnostic_and_rejects_gpu_mismatch() {
+    let gpu_report = |name: &str, backend: &str| PerfGateReport {
+        os: "windows".to_owned(),
+        arch: "x86_64".to_owned(),
+        backend: backend.to_owned(),
+        profile: "perf-gate".to_owned(),
+        metrics: vec![metric(name, 10.0, None, None)],
+    };
+
+    let mut gpu_then_none = None;
+    merge_pkg_report(
+        &mut gpu_then_none,
+        "ui",
+        gpu_report("ui_frame_us", "D3D12(Hardware)"),
+    )
+    .expect("first gpu report");
+    merge_pkg_report(
+        &mut gpu_then_none,
+        "kytrix_client",
+        gpu_report("kytrix_wire_encode_client_frame_us", "none"),
+    )
+    .expect("none backend merges into gpu backend");
+    let combined = gpu_then_none.expect("combined report");
+    assert_eq!(combined.backend, "D3D12(Hardware)");
+    assert_eq!(combined.metrics.len(), 2);
+
+    let mut none_then_gpu = None;
+    merge_pkg_report(
+        &mut none_then_gpu,
+        "kytrix_client",
+        gpu_report("kytrix_wire_encode_client_frame_us", "none"),
+    )
+    .expect("first none report");
+    merge_pkg_report(
+        &mut none_then_gpu,
+        "ui",
+        gpu_report("ui_frame_us", "Metal(Apple M4)"),
+    )
+    .expect("gpu backend promotes none backend");
+    let promoted = none_then_gpu.expect("promoted report");
+    assert_eq!(promoted.backend, "Metal(Apple M4)");
+    assert_eq!(promoted.metrics.len(), 2);
+
+    let mut none_only = None;
+    merge_pkg_report(
+        &mut none_only,
+        "kytrix_client",
+        gpu_report("kytrix_wire_encode_client_frame_us", "none"),
+    )
+    .expect("first none report");
+    merge_pkg_report(
+        &mut none_only,
+        "kytrix_client_extra",
+        gpu_report("kytrix_wire_decode_shipping_delta_200_us", "none"),
+    )
+    .expect("none merges with none");
+    assert_eq!(none_only.expect("none report").backend, "none");
+
+    let mut mismatch = None;
+    merge_pkg_report(
+        &mut mismatch,
+        "ui",
+        gpu_report("ui_frame_us", "D3D12(Hardware)"),
+    )
+    .expect("first gpu report");
+    let err = merge_pkg_report(&mut mismatch, "widget", gpu_report("widget_us", "Vulkan"))
+        .expect_err("mismatched non-none backends must fail");
+    assert!(matches!(err, PerfGateError::InvalidReport(_)));
 }

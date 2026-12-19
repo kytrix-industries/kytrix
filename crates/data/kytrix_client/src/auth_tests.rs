@@ -12,12 +12,11 @@ use config::{
     error::SecretError,
     secret::{InMemorySecretStore, SecretFuture, SecretKey, SecretStore},
 };
-use data_core::address::SolanaAddress;
 use http::StatusCode;
 use kytrix_model::{
     error::KytrixError,
     ports::KytrixAuthService,
-    session::{AuthSessionState, PlanCode, WalletKind},
+    session::{AccountIdentity, AuthSessionState, LinkedIdentity, OAuthProvider, PlanCode},
 };
 use p256::{
     Sec1Point,
@@ -624,13 +623,36 @@ fn auth_client_login_singleflight_refresh_handoff_and_signout() {
         assert_eq!(tok1.as_str(), "access_tok_1");
 
         let handoff = auth.dashboard_handoff_url().await.expect("handoff url");
-        assert!(handoff.as_str().contains("/dashboard#ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789_"));
+        assert!(handoff.as_str().contains("/account#ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789_"));
         {
             let st = server.state().lock();
             let req = st.handoff_requests.last().expect("recorded handoff request");
             assert_eq!(req.authorization.as_deref(), Some("DPoP access_tok_1"));
             assert!(req.dpop.is_some());
         }
+
+        let live_identity = AccountIdentity {
+            user_id: identity.user_id.clone(),
+            display_name: SmolStr::new_static("Updated Display"),
+            plan: PlanCode::Plus,
+            identities: vec![LinkedIdentity {
+                provider: OAuthProvider::GitHub,
+                display_handle: Some(SmolStr::new_static("octocat")),
+            }],
+        };
+        auth.apply_live_identity(live_identity.clone());
+        assert_eq!(
+            auth.session_state(),
+            AuthSessionState::SignedIn(live_identity.clone())
+        );
+        auth.apply_live_identity(live_identity.clone());
+        auth.apply_live_identity(AccountIdentity {
+            user_id: SmolStr::new_static("99999999-2222-3333-4444-555555555555"),
+            display_name: SmolStr::new_static("Other User"),
+            plan: PlanCode::Free,
+            identities: Vec::new(),
+        });
+        assert_eq!(auth.session_state(), AuthSessionState::SignedIn(live_identity));
 
         server.state().lock().handoff_responses.push_back(FakeHttpReply::status_body(
             StatusCode::UNAUTHORIZED,
@@ -667,7 +689,7 @@ fn auth_client_login_singleflight_refresh_handoff_and_signout() {
                 http::HeaderValue::from_static("application/json"),
             )],
             body: Bytes::from_static(
-                br#"{"access_token":"access_tok_2","token_type":"DPoP","expires_in":600,"refresh_token":"refresh_tok_2","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_wallet_kind":"ethereum","kytrix_wallet_address":"0x0123456789abcdef0123456789abcdef01234567","kytrix_plan_code":"pro"}"#,
+                br#"{"access_token":"access_tok_2","token_type":"DPoP","expires_in":600,"refresh_token":"refresh_tok_2","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_display_name":"Tester","kytrix_plan_code":"pro","kytrix_identities":[{"provider":"github","display_handle":"tester"}]}"#,
             ),
             delay: Duration::from_millis(60),
         });
@@ -686,11 +708,9 @@ fn auth_client_login_singleflight_refresh_handoff_and_signout() {
         let (tok2_cached, _) = auth.access_token(30).await.expect("cached after rotation");
         assert_eq!(tok2_cached.as_str(), "access_tok_2");
 
-        server.state().lock().default_wallet_kind = WalletKind::Solana;
-        server.state().lock().default_wallet_address =
-            SolanaAddress::from_bytes([5u8; 32]).to_base58();
+        server.state().lock().default_display_name = SmolStr::new_static("UpdatedTester");
         clock_val.store(1_700_001_500, Ordering::SeqCst);
-        let (tok3, _) = auth.access_token(30).await.expect("solana rotation");
+        let (tok3, _) = auth.access_token(30).await.expect("rotated token");
         assert_eq!(tok3.as_str(), "access_tok_2");
 
         let auth2 = AuthClient::new(
@@ -798,17 +818,35 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
 
         server.state().lock().token_responses.push_back(FakeHttpReply::status_body(
             StatusCode::TOO_MANY_REQUESTS,
-            Bytes::from_static(br#"{"error":"temporarily_unavailable"}"#),
+            Bytes::from_static(br#"{"error":{"code":"RATE_LIMITED","message":"slow down"}}"#),
         ));
         clock_val.fetch_add(1000, Ordering::SeqCst);
         assert_eq!(auth.access_token(30).await, Err(KytrixError::RateLimited));
         assert!(matches!(auth.session_state(), AuthSessionState::SignedIn(_)));
 
-        server.state().lock().token_responses.push_back(FakeHttpReply::status_body(
-            StatusCode::BAD_REQUEST,
-            Bytes::from_static(br#"{"error":"invalid_grant"}"#),
+        for err_code in ["INVALID_GRANT", "TOKEN_REUSE_DETECTED", "USER_DISABLED"] {
+            let _ = complete_browser_login(&auth).await.unwrap();
+            server.state().lock().token_responses.push_back(FakeHttpReply::status_body(
+                StatusCode::UNAUTHORIZED,
+                Bytes::from(format!(
+                    r#"{{"error":{{"code":"{err_code}","message":"revoked"}}}}"#
+                )),
+            ));
+            clock_val.fetch_add(1000, Ordering::SeqCst);
+            assert_eq!(auth.access_token(30).await, Err(KytrixError::Authentication));
+            assert_eq!(auth.session_state(), AuthSessionState::Invalidated);
+        }
+
+        let _ = complete_browser_login(&auth).await.unwrap();
+        server.state().lock().handoff_responses.push_back(FakeHttpReply::status_body(
+            StatusCode::FORBIDDEN,
+            Bytes::from_static(br#"{"error":{"code":"USER_DISABLED","message":"disabled"}}"#),
         ));
-        assert_eq!(auth.access_token(30).await, Err(KytrixError::Authentication));
+        assert_eq!(auth.dashboard_handoff_url().await, Err(KytrixError::Authentication));
+        assert_eq!(auth.session_state(), AuthSessionState::Invalidated);
+
+        let _ = complete_browser_login(&auth).await.unwrap();
+        auth.invalidate_session().await;
         assert_eq!(auth.session_state(), AuthSessionState::Invalidated);
 
         let _ = complete_browser_login(&auth).await.unwrap();
@@ -832,7 +870,7 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
 
         let _ = complete_browser_login(&auth).await.unwrap();
         server.state().lock().token_responses.push_back(FakeHttpReply::ok_json(
-            br#"{"access_token":"a","token_type":"DPoP","expires_in":600,"refresh_token":"r","scope":"realtime","kytrix_user_id":"99999999-2222-3333-4444-555555555555","kytrix_wallet_kind":"ethereum","kytrix_wallet_address":"0x0123456789abcdef0123456789abcdef01234567","kytrix_plan_code":"free"}"#
+            br#"{"access_token":"a","token_type":"DPoP","expires_in":600,"refresh_token":"r","scope":"realtime","kytrix_user_id":"99999999-2222-3333-4444-555555555555","kytrix_display_name":"Tester","kytrix_plan_code":"free","kytrix_identities":[]}"#
                 .as_slice(),
         ));
         clock_val.fetch_add(1000, Ordering::SeqCst);
@@ -867,7 +905,7 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
         let oversized_rt = "r".repeat(2600);
         server.state().lock().token_responses.push_back(FakeHttpReply::ok_json(
             format!(
-                r#"{{"access_token":"a","token_type":"DPoP","expires_in":600,"refresh_token":"{oversized_rt}","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_wallet_kind":"ethereum","kytrix_wallet_address":"0x0123456789abcdef0123456789abcdef01234567","kytrix_plan_code":"free"}}"#
+                r#"{{"access_token":"a","token_type":"DPoP","expires_in":600,"refresh_token":"{oversized_rt}","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_display_name":"Tester","kytrix_plan_code":"free","kytrix_identities":[]}}"#
             )
             .into_bytes(),
         ));
@@ -876,35 +914,35 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
         for bad_login_reply in [
             FakeHttpReply::status_body(
                 StatusCode::BAD_REQUEST,
-                Bytes::from_static(br#"{"error":"invalid_grant"}"#),
+                Bytes::from_static(br#"{"error":{"code":"INVALID_GRANT","message":"bad code"}}"#),
             ),
             FakeHttpReply::status_body(
                 StatusCode::TOO_MANY_REQUESTS,
-                Bytes::from_static(br#"{"error":"slow_down"}"#),
+                Bytes::from_static(br#"{"error":{"code":"RATE_LIMITED","message":"slow down"}}"#),
             ),
             FakeHttpReply::ok_json(b"bad json".as_slice()),
             FakeHttpReply::ok_json(
-                br#"{"access_token":"bad space","token_type":"DPoP","expires_in":600,"refresh_token":"r","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_wallet_kind":"ethereum","kytrix_wallet_address":"0x0123456789abcdef0123456789abcdef01234567","kytrix_plan_code":"free"}"#
+                br#"{"access_token":"bad space","token_type":"DPoP","expires_in":600,"refresh_token":"r","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_display_name":"Tester","kytrix_plan_code":"free","kytrix_identities":[]}"#
                     .as_slice(),
             ),
             FakeHttpReply::ok_json(
-                br#"{"access_token":"a","token_type":"Bearer","expires_in":600,"refresh_token":"r","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_wallet_kind":"ethereum","kytrix_wallet_address":"0x0123456789abcdef0123456789abcdef01234567","kytrix_plan_code":"free"}"#
+                br#"{"access_token":"a","token_type":"Bearer","expires_in":600,"refresh_token":"r","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_display_name":"Tester","kytrix_plan_code":"free","kytrix_identities":[]}"#
                     .as_slice(),
             ),
             FakeHttpReply::ok_json(
-                br#"{"access_token":"a","token_type":"DPoP","expires_in":0,"refresh_token":"r","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_wallet_kind":"ethereum","kytrix_wallet_address":"0x0123456789abcdef0123456789abcdef01234567","kytrix_plan_code":"free"}"#
+                br#"{"access_token":"a","token_type":"DPoP","expires_in":0,"refresh_token":"r","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_display_name":"Tester","kytrix_plan_code":"free","kytrix_identities":[]}"#
                     .as_slice(),
             ),
             FakeHttpReply::ok_json(
-                br#"{"access_token":"a","token_type":"DPoP","expires_in":600,"refresh_token":"r","scope":"other","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_wallet_kind":"ethereum","kytrix_wallet_address":"0x0123456789abcdef0123456789abcdef01234567","kytrix_plan_code":"free"}"#
+                br#"{"access_token":"a","token_type":"DPoP","expires_in":600,"refresh_token":"r","scope":"other","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_display_name":"Tester","kytrix_plan_code":"free","kytrix_identities":[]}"#
                     .as_slice(),
             ),
             FakeHttpReply::ok_json(
-                br#"{"access_token":"a","token_type":"DPoP","expires_in":600,"refresh_token":"r","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_wallet_kind":"ethereum","kytrix_wallet_address":"0xBAD","kytrix_plan_code":"free"}"#
+                br#"{"access_token":"a","token_type":"DPoP","expires_in":600,"refresh_token":"r","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_display_name":"   ","kytrix_plan_code":"free","kytrix_identities":[]}"#
                     .as_slice(),
             ),
             FakeHttpReply::ok_json(
-                br#"{"access_token":"a","token_type":"DPoP","expires_in":600,"refresh_token":"r","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_wallet_kind":"solana","kytrix_wallet_address":"bad","kytrix_plan_code":"free"}"#
+                br#"{"access_token":"a","token_type":"DPoP","expires_in":600,"refresh_token":"r","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_display_name":"Tester","kytrix_plan_code":"free","kytrix_identities":[{"provider":"github","display_handle":"bad\nhandle"}]}"#
                     .as_slice(),
             ),
         ] {
@@ -928,7 +966,7 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
         drop(dead_listener);
         let dead_ep = KytrixEndpoints {
             account_origin: Url::parse(&format!("http://{dead_addr}")).unwrap(),
-            api_resource: Url::parse(&format!("http://{dead_addr}/")).unwrap(),
+            api_origin: Url::parse(&format!("http://{dead_addr}/")).unwrap(),
             ws_url: Url::parse(&format!("ws://{dead_addr}/ws")).unwrap(),
         };
         let key = DpopKey::generate();
@@ -978,7 +1016,7 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
         });
         let raw_ep = KytrixEndpoints {
             account_origin: Url::parse(&format!("http://{raw_addr}")).unwrap(),
-            api_resource: Url::parse(&format!("http://{raw_addr}/")).unwrap(),
+            api_origin: Url::parse(&format!("http://{raw_addr}/")).unwrap(),
             ws_url: Url::parse(&format!("ws://{raw_addr}/ws")).unwrap(),
         };
         let raw_sec = Arc::new(InMemorySecretStore::new());
@@ -1040,7 +1078,7 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
         });
         let trunc_ep = KytrixEndpoints {
             account_origin: Url::parse(&format!("http://{trunc_addr}")).unwrap(),
-            api_resource: Url::parse(&format!("http://{trunc_addr}/")).unwrap(),
+            api_origin: Url::parse(&format!("http://{trunc_addr}/")).unwrap(),
             ws_url: Url::parse(&format!("ws://{trunc_addr}/ws")).unwrap(),
         };
         let trunc_login_auth = AuthClient::new(
@@ -1054,9 +1092,24 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
             Err(KytrixError::Network { .. })
         ));
 
+        let dead_handoff_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_handoff_addr = dead_handoff_listener.local_addr().unwrap();
+        let valid_tok_body = r#"{"access_token":"tok_h","token_type":"DPoP","expires_in":600,"refresh_token":"rt_h","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_display_name":"Tester","kytrix_plan_code":"free","kytrix_identities":[]}"#;
+        let dead_handoff_task = test_handle().spawn(async move {
+            if let Ok((mut s, _)) = dead_handoff_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    valid_tok_body.len(),
+                    valid_tok_body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
         let dead_handoff_ep = KytrixEndpoints {
             account_origin: server.endpoints().account_origin,
-            api_resource: Url::parse(&format!("http://{dead_addr}/")).unwrap(),
+            api_origin: Url::parse(&format!("http://{dead_handoff_addr}/")).unwrap(),
             ws_url: server.endpoints().ws_url,
         };
         let dead_handoff_auth = AuthClient::new(
@@ -1066,14 +1119,36 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
             test_handle(),
         );
         let _ = complete_browser_login(&dead_handoff_auth).await.unwrap();
+        let _ = dead_handoff_task.await;
         assert!(matches!(
             dead_handoff_auth.dashboard_handoff_url().await,
             Err(KytrixError::Network { .. })
         ));
 
+        let trunc_handoff_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trunc_handoff_addr = trunc_handoff_listener.local_addr().unwrap();
+        test_handle().spawn(async move {
+            if let Ok((mut s, _)) = trunc_handoff_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    valid_tok_body.len(),
+                    valid_tok_body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+            if let Ok((mut s, _)) = trunc_handoff_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50000\r\n\r\nhi")
+                    .await;
+            }
+        });
         let trunc_handoff_ep = KytrixEndpoints {
             account_origin: server.endpoints().account_origin,
-            api_resource: Url::parse(&format!("http://{trunc_addr}/")).unwrap(),
+            api_origin: Url::parse(&format!("http://{trunc_handoff_addr}/")).unwrap(),
             ws_url: server.endpoints().ws_url,
         };
         let trunc_handoff_auth = AuthClient::new(
@@ -1098,7 +1173,7 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
         });
         let abort_ep = KytrixEndpoints {
             account_origin: Url::parse(&format!("http://{abort_addr}")).unwrap(),
-            api_resource: Url::parse(&format!("http://{abort_addr}/")).unwrap(),
+            api_origin: Url::parse(&format!("http://{abort_addr}/")).unwrap(),
             ws_url: Url::parse(&format!("ws://{abort_addr}/ws")).unwrap(),
         };
         let abort_sec = Arc::new(InMemorySecretStore::new());

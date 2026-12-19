@@ -7,16 +7,16 @@ use data_core::{download::BoxFuture, stream::DataStream, time::UnixMillis};
 use i18n::locale::Locale;
 use kytrix_model::{
     domains::{
-        CryptocurrencyEtf, FearAndGreedIndex, FearAndGreedPoint as ModelFearAndGreedPoint,
-        FinancialCalendar, FinancialIndexTick, FinancialIndicesCatalog, NewsItem,
-        PentagonPizzaIndex, ShippingArea, ShippingUpdate, WalletChain, WalletSelection,
-        WalletSelectionsPage, WalletTransfer, XPostsBatch, XSelection, XSelectionsPage,
-        XStreamEvent, XUserProfile,
+        CalendarDate, CryptoEtfSnapshot, EconomicCalendarSnapshot,
+        FearAndGreedPoint as ModelFearAndGreedPoint,
+        FearAndGreedSnapshot as ModelFearAndGreedSnapshot, MarketIndexQuote, MarketIndicesCatalog,
+        NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain,
+        WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     memory::InMemoryKytrixHub,
     ports::KytrixDataSource,
-    session::SessionEntitlements,
+    session::{PlanCode, PlanFeatures, SessionEntitlements},
 };
 use proptest::prelude::*;
 use smol_str::SmolStr;
@@ -61,36 +61,36 @@ use widget_fear_and_greed::{
 const COLLECTED_AT_UTC_0600: i64 = 1_792_821_600_000;
 const COLLECTED_AT_UTC_0700: i64 = 1_792_825_200_000;
 
-fn model_point(date: &str, score: u32) -> ModelFearAndGreedPoint {
+fn model_point(year: i16, month: u8, day: u8, score: u8) -> ModelFearAndGreedPoint {
     ModelFearAndGreedPoint {
-        date: SmolStr::new(date),
+        date: CalendarDate { year, month, day },
         score,
     }
 }
 
-fn model_fear_snapshot() -> FearAndGreedIndex {
-    FearAndGreedIndex {
+fn model_fear_snapshot() -> ModelFearAndGreedSnapshot {
+    ModelFearAndGreedSnapshot {
         current: 22,
-        yesterday: Some(model_point("2026-10-23", 18)),
-        last_week: Some(model_point("2026-10-17", 45)),
-        last_month: Some(model_point("2026-09-24", 63)),
-        last_year: Some(model_point("2025-10-24", 84)),
-        yearly_high: Some(model_point("2025-11-20T22:00:00Z", 91)),
-        yearly_low: Some(model_point("2026-04-15", 11)),
-        timestamp: UnixMillis::new(COLLECTED_AT_UTC_0600).expect("valid timestamp"),
+        yesterday: Some(model_point(2026, 10, 23, 18)),
+        last_week: Some(model_point(2026, 10, 17, 45)),
+        last_month: Some(model_point(2026, 9, 24, 63)),
+        last_year: Some(model_point(2025, 10, 24, 84)),
+        yearly_high: Some(model_point(2025, 11, 20, 91)),
+        yearly_low: Some(model_point(2026, 4, 15, 11)),
+        updated_at_ms: UnixMillis::new(COLLECTED_AT_UTC_0600).expect("valid timestamp"),
     }
 }
 
-fn model_greed_snapshot() -> FearAndGreedIndex {
-    FearAndGreedIndex {
+fn model_greed_snapshot() -> ModelFearAndGreedSnapshot {
+    ModelFearAndGreedSnapshot {
         current: 78,
-        yesterday: Some(model_point("2026-10-23", 68)),
-        last_week: Some(model_point("2026-10-17", 52)),
-        last_month: Some(model_point("2026-09-24", 35)),
-        last_year: Some(model_point("2025-10-24", 15)),
-        yearly_high: Some(model_point("2025-11-20T22:00:00Z", 93)),
-        yearly_low: Some(model_point("2026-04-15", 12)),
-        timestamp: UnixMillis::new(COLLECTED_AT_UTC_0700).expect("valid timestamp"),
+        yesterday: Some(model_point(2026, 10, 23, 68)),
+        last_week: Some(model_point(2026, 10, 17, 52)),
+        last_month: Some(model_point(2026, 9, 24, 35)),
+        last_year: Some(model_point(2025, 10, 24, 15)),
+        yearly_high: Some(model_point(2025, 11, 20, 93)),
+        yearly_low: Some(model_point(2026, 4, 15, 12)),
+        updated_at_ms: UnixMillis::new(COLLECTED_AT_UTC_0700).expect("valid timestamp"),
     }
 }
 
@@ -100,9 +100,9 @@ struct GatedHub {
 }
 
 impl GatedHub {
-    fn new(initial: Result<FearAndGreedIndex, KytrixError>) -> Self {
+    fn new(initial: Result<ModelFearAndGreedSnapshot, KytrixError>) -> Self {
         let hub = InMemoryKytrixHub::new();
-        hub.state.write().fear_and_greed = initial;
+        hub.state.write().fear_and_greed = initial.map(Some);
         Self {
             hub,
             fetch_gate: Mutex::new(None),
@@ -128,21 +128,27 @@ impl KytrixDataSource for GatedHub {
         self.hub.subscribe_entitlements()
     }
 
-    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>> {
-        self.hub.fetch_cryptocurrency_etf()
-    }
-
-    fn fetch_financial_indices(
+    fn subscribe_crypto_etf(
         &self,
-    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>> {
-        self.hub.fetch_financial_indices()
+    ) -> BoxFuture<'_, Result<DataStream<CryptoEtfSnapshot>, KytrixError>> {
+        self.hub.subscribe_crypto_etf()
     }
 
-    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>> {
-        self.hub.fetch_financial_calendar()
+    fn subscribe_market_indices_catalog(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndicesCatalog>, KytrixError>> {
+        self.hub.subscribe_market_indices_catalog()
     }
 
-    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>> {
+    fn subscribe_economic_calendar(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>> {
+        self.hub.subscribe_economic_calendar()
+    }
+
+    fn subscribe_fear_and_greed(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<ModelFearAndGreedSnapshot>, KytrixError>> {
         let gate = self
             .fetch_gate
             .lock()
@@ -152,23 +158,25 @@ impl KytrixDataSource for GatedHub {
             if let Some(notify) = gate {
                 notify.notified().await;
             }
-            self.hub.fetch_fear_and_greed().await
+            self.hub.subscribe_fear_and_greed().await
         })
     }
 
-    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>> {
-        self.hub.fetch_pentagon_pizza()
+    fn subscribe_pentagon_pizza_index(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>> {
+        self.hub.subscribe_pentagon_pizza_index()
     }
 
-    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsItem>, KytrixError>> {
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
         self.hub.subscribe_news()
     }
 
-    fn subscribe_financial_indices(
+    fn subscribe_market_indices(
         &self,
         codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>> {
-        self.hub.subscribe_financial_indices(codes)
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexQuote>, KytrixError>> {
+        self.hub.subscribe_market_indices(codes)
     }
 
     fn subscribe_shipping_chokepoint(
@@ -181,7 +189,7 @@ impl KytrixDataSource for GatedHub {
     fn wallet_selections(
         &self,
         chain: WalletChain,
-    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>> {
+    ) -> BoxFuture<'_, Result<Vec<WalletSelection>, KytrixError>> {
         self.hub.wallet_selections(chain)
     }
 
@@ -189,7 +197,7 @@ impl KytrixDataSource for GatedHub {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         self.hub.add_wallet_selection(chain, address)
     }
 
@@ -197,7 +205,7 @@ impl KytrixDataSource for GatedHub {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<()>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         self.hub.remove_wallet_selection(chain, address)
     }
 
@@ -215,23 +223,30 @@ impl KytrixDataSource for GatedHub {
         self.hub.search_x_users(query)
     }
 
-    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>> {
+    fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
         self.hub.x_selections()
     }
 
-    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>> {
-        self.hub.add_x_selection(username)
+    fn add_x_selection(&self, x_user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
+        self.hub.add_x_selection(x_user_id)
     }
 
-    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>> {
+    fn remove_x_selection(
+        &self,
+        x_user_id: u64,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
         self.hub.remove_x_selection(x_user_id)
     }
 
-    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
-        self.hub.fetch_x_posts()
+    fn fetch_x_posts(
+        &self,
+        x_user_id: Option<u64>,
+        limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        self.hub.fetch_x_posts(x_user_id, limit)
     }
 
-    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>> {
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XFeedEvent>, KytrixError>> {
         self.hub.subscribe_x()
     }
 }
@@ -242,8 +257,32 @@ struct TestRig {
 }
 
 impl TestRig {
-    fn set_index(&self, result: Result<FearAndGreedIndex, KytrixError>) {
-        self.source.hub.state.write().fear_and_greed = result;
+    fn set_index(&self, result: Result<ModelFearAndGreedSnapshot, KytrixError>) {
+        self.source.hub.state.write().fear_and_greed = result.map(Some);
+    }
+
+    fn push_index(&self, snapshot: ModelFearAndGreedSnapshot) {
+        let mut st = self.source.hub.state.write();
+        st.fear_and_greed = Ok(Some(snapshot));
+        for prod in &st.fear_and_greed_producers {
+            let _ = prod.try_push(snapshot);
+        }
+    }
+
+    fn set_fear_and_greed_entitled(&self, allowed: bool) {
+        self.source.hub.set_entitlements(Some(SessionEntitlements {
+            revision: 1,
+            plan: if allowed {
+                PlanCode::Pro
+            } else {
+                PlanCode::Free
+            },
+            features: PlanFeatures {
+                fear_and_greed: allowed,
+                ..PlanFeatures::default()
+            },
+            next_change_at: None,
+        }));
     }
 
     fn hold_next_fetch(&self) -> Arc<Notify> {
@@ -252,7 +291,7 @@ impl TestRig {
 }
 
 fn spawn_widget_harness(
-    initial: Result<FearAndGreedIndex, KytrixError>,
+    initial: Result<ModelFearAndGreedSnapshot, KytrixError>,
     signed_in: bool,
 ) -> (WidgetHarness, TestRig) {
     let rig_slot: Arc<Mutex<Option<TestRig>>> = Arc::new(Mutex::new(None));
@@ -336,18 +375,18 @@ fn model_validation_config_roundtrip_bands_and_formatting() {
     ];
     for (score, expected) in boundaries {
         assert_eq!(SentimentLevel::from_score(score), expected);
-        assert_eq!(validate_score(u32::from(score)), Ok(score));
+        assert_eq!(validate_score(score), Ok(score));
     }
 
-    for invalid in [101_u32, 255, 1_000, (-1_i32) as u32] {
+    for invalid in [101_u8, 180, 255] {
         assert_eq!(
             validate_score(invalid),
             Err(FearAndGreedDataError::ScoreOutOfRange { value: invalid })
         );
     }
 
-    let empty =
-        FearAndGreedSnapshot::from_model(FearAndGreedIndex::default()).expect("empty parses");
+    let empty = FearAndGreedSnapshot::from_model(ModelFearAndGreedSnapshot::default())
+        .expect("empty parses");
     assert!(empty.is_empty());
 
     let parsed = FearAndGreedSnapshot::from_model(model_fear_snapshot()).expect("valid snapshot");
@@ -356,7 +395,7 @@ fn model_validation_config_roundtrip_bands_and_formatting() {
     assert_eq!(parsed.current_level(), SentimentLevel::Fear);
 
     let mut bad_point = model_fear_snapshot();
-    bad_point.yesterday = Some(model_point("2026-10-23", 150));
+    bad_point.yesterday = Some(model_point(2026, 10, 23, 150));
     assert_eq!(
         FearAndGreedSnapshot::from_model(bad_point),
         Err(FearAndGreedDataError::ScoreOutOfRange { value: 150 })
@@ -390,21 +429,21 @@ fn model_validation_config_roundtrip_bands_and_formatting() {
     );
 
     assert_eq!(
-        format_point_date("2025-11-20T22:00:00Z", UtcOffset::UTC),
+        format_point_date(CalendarDate {
+            year: 2025,
+            month: 11,
+            day: 20
+        }),
         "2025-11-20"
     );
     assert_eq!(
-        format_point_date(
-            "2025-11-20T22:00:00Z",
-            UtcOffset::from_hms(8, 0, 0).expect("utc+8")
-        ),
-        "2025-11-21"
-    );
-    assert_eq!(
-        format_point_date("2026-04-15", UtcOffset::UTC),
+        format_point_date(CalendarDate {
+            year: 2026,
+            month: 4,
+            day: 15
+        }),
         "2026-04-15"
     );
-    assert_eq!(format_point_date("", UtcOffset::UTC), MISSING_VALUE);
 
     assert_eq!(format_utc_offset(UtcOffset::UTC), "UTC");
     assert_eq!(
@@ -423,10 +462,10 @@ fn model_validation_config_roundtrip_bands_and_formatting() {
 
 proptest! {
     #[test]
-    fn prop_score_validation_and_sentiment_buckets(score in any::<u32>()) {
+    fn prop_score_validation_and_sentiment_buckets(score in any::<u8>()) {
         if score <= 100 {
             let valid = validate_score(score).expect("0..=100 must validate");
-            prop_assert_eq!(u32::from(valid), score);
+            prop_assert_eq!(valid, score);
             let level = SentimentLevel::from_score(valid);
             let expected = match valid {
                 0..=19 => SentimentLevel::ExtremeFear,
@@ -540,7 +579,6 @@ fn signed_out_loading_sign_in_live_gauge_manual_refresh_info_toggles_and_pixel_c
         .visual_style(dot_node)
         .expect("circular dot visual style");
     assert_eq!(dot_vis.corner_radius, CornerRadii::all(theme.radius.pill));
-    assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Refresh");
     assert_has_a11y_role(
         harness.window(),
         accesskit::Role::Button,
@@ -583,8 +621,7 @@ fn signed_out_loading_sign_in_live_gauge_manual_refresh_info_toggles_and_pixel_c
     assert_region_non_uniform(&img_fear, gauge_rect);
     assert_region_non_uniform(&img_fear, pane_rect);
 
-    rig.set_index(Ok(model_greed_snapshot()));
-    harness.click_a11y(accesskit::Role::Button, "Refresh");
+    rig.push_index(model_greed_snapshot());
 
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t == "78")
@@ -637,8 +674,7 @@ fn signed_out_loading_sign_in_live_gauge_manual_refresh_info_toggles_and_pixel_c
     harness.set_reduce_motion(true);
     let mut extreme_greed = model_greed_snapshot();
     extreme_greed.current = 92;
-    rig.set_index(Ok(extreme_greed));
-    harness.click_a11y(accesskit::Role::Button, "Refresh");
+    rig.push_index(extreme_greed);
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t == "92")
     });
@@ -659,11 +695,11 @@ fn signed_out_loading_sign_in_live_gauge_manual_refresh_info_toggles_and_pixel_c
 }
 
 #[test]
-fn empty_state_validation_errors_rpc_errors_missing_rows_and_retry_recovery() {
-    let empty_model = FearAndGreedIndex {
+fn empty_state_validation_errors_stream_errors_missing_rows_and_retry_recovery() {
+    let empty_model = ModelFearAndGreedSnapshot {
         current: 50,
-        timestamp: UnixMillis::ZERO,
-        ..FearAndGreedIndex::default()
+        updated_at_ms: UnixMillis::ZERO,
+        ..ModelFearAndGreedSnapshot::default()
     };
     let (mut harness, rig) = spawn_widget_harness(Ok(empty_model), true);
 
@@ -678,13 +714,12 @@ fn empty_state_validation_errors_rpc_errors_missing_rows_and_retry_recovery() {
     harness.set_language(Locale::En);
     assert_contains_text(harness.window(), "No data");
 
-    let invalid_over_100 = FearAndGreedIndex {
+    let invalid_over_100 = ModelFearAndGreedSnapshot {
         current: 101,
-        timestamp: UnixMillis::new(COLLECTED_AT_UTC_0600).expect("ts"),
-        ..FearAndGreedIndex::default()
+        updated_at_ms: UnixMillis::new(COLLECTED_AT_UTC_0600).expect("ts"),
+        ..ModelFearAndGreedSnapshot::default()
     };
-    rig.set_index(Ok(invalid_over_100));
-    harness.click_a11y(accesskit::Role::Button, "Refresh");
+    rig.push_index(invalid_over_100);
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
@@ -693,17 +728,17 @@ fn empty_state_validation_errors_rpc_errors_missing_rows_and_retry_recovery() {
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
     assert_no_visible_text_overlap(harness.window());
 
-    let invalid_negative_wrapped = FearAndGreedIndex {
-        current: (-1_i32) as u32,
-        timestamp: UnixMillis::new(COLLECTED_AT_UTC_0600).expect("ts"),
-        ..FearAndGreedIndex::default()
+    let invalid_255 = ModelFearAndGreedSnapshot {
+        current: 255,
+        updated_at_ms: UnixMillis::new(COLLECTED_AT_UTC_0600).expect("ts"),
+        ..ModelFearAndGreedSnapshot::default()
     };
-    rig.set_index(Ok(invalid_negative_wrapped));
+    rig.set_index(Ok(invalid_255));
     harness.click_a11y(accesskit::Role::Button, "Retry");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
-            .any(|t| t.contains("invalid score: 4294967295"))
+            .any(|t| t.contains("invalid score: 255"))
     });
 
     rig.set_index(Err(KytrixError::UpstreamUnavailable));
@@ -711,13 +746,13 @@ fn empty_state_validation_errors_rpc_errors_missing_rows_and_retry_recovery() {
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
-            .any(|t| t.contains("The upstream service is unavailable"))
+            .any(|t| t.contains("The upstream service is temporarily unavailable"))
     });
 
-    let current_only = FearAndGreedIndex {
+    let current_only = ModelFearAndGreedSnapshot {
         current: 46,
-        timestamp: UnixMillis::new(COLLECTED_AT_UTC_0600).expect("ts"),
-        ..FearAndGreedIndex::default()
+        updated_at_ms: UnixMillis::new(COLLECTED_AT_UTC_0600).expect("ts"),
+        ..ModelFearAndGreedSnapshot::default()
     };
     rig.set_index(Ok(current_only));
     harness.click_a11y(accesskit::Role::Button, "Retry");
@@ -731,9 +766,8 @@ fn empty_state_validation_errors_rpc_errors_missing_rows_and_retry_recovery() {
     assert_no_visible_text_overlap(harness.window());
 
     let mut invalid_point = model_fear_snapshot();
-    invalid_point.last_week = Some(model_point("2026-10-17", 180));
-    rig.set_index(Ok(invalid_point));
-    harness.click_a11y(accesskit::Role::Button, "Refresh");
+    invalid_point.last_week = Some(model_point(2026, 10, 17, 180));
+    rig.push_index(invalid_point);
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
@@ -754,14 +788,18 @@ fn empty_state_validation_errors_rpc_errors_missing_rows_and_retry_recovery() {
     });
     assert_not_contains_text(harness.window(), "invalid score: 180");
 
-    rig.set_index(Err(KytrixError::EntitlementRequired));
-    harness.click_a11y(accesskit::Role::Button, "Refresh");
+    rig.set_fear_and_greed_entitled(false);
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
-            .any(|t| t.contains("The current account is not entitled to this feature"))
+            .any(|t| t.contains("Your current plan does not include this feature"))
     });
     assert_not_contains_text(harness.window(), "Historical Values");
+
+    rig.set_fear_and_greed_entitled(true);
+    harness.pump_until(Duration::from_secs(5), |h| {
+        h.visible_texts().iter().any(|t| t == "22")
+    });
 
     let idle = harness.pump_until_idle(120);
     assert!(idle.idle);
@@ -837,7 +875,7 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
     assert_contains_text(harness.window(), "UTC");
 
     harness.set_time_zone(UtcOffset::from_hms(8, 0, 0).expect("utc+8"));
-    assert_contains_text(harness.window(), "Yearly High (2025-11-21)");
+    assert_contains_text(harness.window(), "Yearly High (2025-11-20)");
     assert_contains_text(harness.window(), "Time · 2026-10-24 14:00");
     assert_contains_text(harness.window(), "UTC+08:00");
     assert_not_contains_text(harness.window(), "2026-10-24 06:00");
@@ -860,7 +898,6 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
     assert_contains_text(harness.window(), "年度最高与最低值");
     assert_contains_text(harness.window(), "年度最高值（2025-11-20）");
     assert_contains_text(harness.window(), "年度最低值（2026-04-15）");
-    assert_has_a11y_role(harness.window(), accesskit::Role::Button, "刷新");
     assert_no_visible_text_overlap(harness.window());
 
     harness.resize(420.0, 340.0);
@@ -986,7 +1023,7 @@ fn missing_connector_reports_unavailable_and_recovers_when_injected() {
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
 
     let hub = Arc::new(InMemoryKytrixHub::new());
-    hub.state.write().fear_and_greed = Ok(model_greed_snapshot());
+    hub.state.write().fear_and_greed = Ok(Some(model_greed_snapshot()));
     harness
         .host
         .services

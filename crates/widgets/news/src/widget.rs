@@ -44,6 +44,7 @@ pub struct NewsWidget {
     feed: NewsFeed,
     has_initial_snapshot: bool,
     subscribed: bool,
+    news_entitled: Option<bool>,
     error: Option<NewsError>,
     scroll_y: f32,
     list_handle: Option<VirtualListHandle>,
@@ -115,6 +116,7 @@ impl NewsWidget {
         self.subscribed = false;
 
         if self.account_id.is_none() {
+            self.news_entitled = None;
             self.clear_feed();
             self.status_dirty = true;
             self.toolbar_dirty = true;
@@ -127,6 +129,21 @@ impl NewsWidget {
 
         if !self.ensure_service(ctx) {
             self.error = Some(NewsError::Unavailable);
+            self.status_dirty = true;
+            self.toolbar_dirty = true;
+            return;
+        }
+
+        let entitled = if let Some(service) = self.service.as_mut() {
+            service.start_entitlements_watch();
+            service.current_entitled()
+        } else {
+            None
+        };
+        self.news_entitled = entitled;
+        if entitled == Some(false) {
+            self.clear_feed();
+            self.error = Some(NewsError::EntitlementRequired);
             self.status_dirty = true;
             self.toolbar_dirty = true;
             return;
@@ -147,9 +164,9 @@ impl NewsWidget {
     }
 
     fn apply_snapshot(&mut self, snapshot: NewsSnapshot, ctx: &WidgetContext<'_>) {
-        if !self.has_initial_snapshot {
+        if snapshot.from_snapshot || !self.has_initial_snapshot {
             let _ = self.feed.replace_from_snapshot(&snapshot);
-            if !self.feed.is_empty() {
+            if snapshot.from_snapshot || !self.feed.is_empty() {
                 self.has_initial_snapshot = true;
             }
             self.body_dirty = true;
@@ -172,12 +189,37 @@ impl NewsWidget {
     }
 
     fn drain_service_events(&mut self, ctx: &WidgetContext<'_>) {
-        let (events, latest_snapshot) = {
+        let (entitlements, events, latest_snapshot) = {
             let Some(service) = self.service.as_mut() else {
                 return;
             };
-            (service.drain_events(), service.take_latest_snapshot())
+            (
+                service.drain_entitlements(),
+                service.drain_events(),
+                service.take_latest_snapshot(),
+            )
         };
+
+        for entitled in entitlements {
+            self.news_entitled = Some(entitled);
+            if !entitled {
+                if let Some(service) = self.service.as_mut() {
+                    service.stop_stream();
+                }
+                self.subscribed = false;
+                self.clear_feed();
+                self.error = Some(NewsError::EntitlementRequired);
+                self.status_dirty = true;
+                self.body_dirty = true;
+            } else if matches!(self.error, Some(NewsError::EntitlementRequired)) {
+                self.error = None;
+                let seed = self.feed.items().to_vec();
+                if let Some(service) = self.service.as_mut() {
+                    service.start(seed);
+                }
+                self.status_dirty = true;
+            }
+        }
 
         for event in events {
             match event {
@@ -368,6 +410,7 @@ impl Widget for NewsWidget {
             feed,
             has_initial_snapshot: restored,
             subscribed: false,
+            news_entitled: None,
             error: None,
             scroll_y,
             list_handle: None,

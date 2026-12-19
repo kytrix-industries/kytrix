@@ -35,14 +35,8 @@ pub enum SelectionRpcSlot {
 #[derive(Clone, Debug)]
 pub enum SelectionRpcResult {
     Fetched(Result<SelectionData, SolanaWalletError>),
-    Added {
-        requested: SmolStr,
-        outcome: MutationOutcome<WalletSelection>,
-    },
-    Deleted {
-        requested: SmolStr,
-        outcome: MutationOutcome<()>,
-    },
+    Added(MutationOutcome<Vec<WalletSelection>>),
+    Deleted(MutationOutcome<Vec<WalletSelection>>),
 }
 
 pub enum TransferStreamEvent {
@@ -115,7 +109,7 @@ impl SolanaWalletService {
                 result = source.wallet_selections(WalletChain::Solana) => result,
             };
             let mapped = result
-                .map(SelectionData::from_page)
+                .map(SelectionData::from_vec)
                 .map_err(SolanaWalletError::from_service);
             SelectionRpcResult::Fetched(mapped)
         });
@@ -123,17 +117,15 @@ impl SolanaWalletService {
 
     pub fn add_selection(&mut self, address: SmolStr) {
         let source = Arc::clone(&self.source);
-        self.rpc.call(SelectionRpcSlot::Mutate, move |token| async move {
-            let outcome = tokio::select! {
-                biased;
-                () = token.cancelled() => MutationOutcome::Rejected(KytrixError::Closed),
-                outcome = source.add_wallet_selection(WalletChain::Solana, address.clone()) => outcome,
-            };
-            SelectionRpcResult::Added {
-                requested: address,
-                outcome,
-            }
-        });
+        self.rpc
+            .call(SelectionRpcSlot::Mutate, move |token| async move {
+                let outcome = tokio::select! {
+                    biased;
+                    () = token.cancelled() => MutationOutcome::Rejected(KytrixError::Closed),
+                    outcome = source.add_wallet_selection(WalletChain::Solana, address) => outcome,
+                };
+                SelectionRpcResult::Added(outcome)
+            });
     }
 
     pub fn delete_selection(&mut self, address: SmolStr) {
@@ -142,12 +134,9 @@ impl SolanaWalletService {
             let outcome = tokio::select! {
                 biased;
                 () = token.cancelled() => MutationOutcome::Rejected(KytrixError::Closed),
-                outcome = source.remove_wallet_selection(WalletChain::Solana, address.clone()) => outcome,
+                outcome = source.remove_wallet_selection(WalletChain::Solana, address) => outcome,
             };
-            SelectionRpcResult::Deleted {
-                requested: address,
-                outcome,
-            }
+            SelectionRpcResult::Deleted(outcome)
         });
     }
 

@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -13,16 +12,16 @@ use data_core::{
 use i18n::locale::Locale;
 use kytrix_model::{
     domains::{
-        CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar,
-        FinancialIndexCategory as ModelCategory, FinancialIndexDefinition as ModelDefinition,
-        FinancialIndexTick, FinancialIndicesCatalog, LocalizedLabel, NewsItem, PentagonPizzaIndex,
-        ShippingArea, ShippingUpdate, WalletChain, WalletSelection, WalletSelectionsPage,
-        WalletTransfer, XPostsBatch, XSelection, XSelectionsPage, XStreamEvent, XUserProfile,
+        CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, LocalizedLabel,
+        MarketIndexCategory as ModelCategory, MarketIndexDefinition as ModelDefinition,
+        MarketIndexQuote as ModelMarketIndexQuote, MarketIndicesCatalog as ModelCatalog, NewsEvent,
+        PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain, WalletSelection,
+        WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     memory::InMemoryKytrixHub,
     ports::KytrixDataSource,
-    session::{EntitlementValue, PlanCode, SessionEntitlements},
+    session::{PlanCode, PlanFeatures, SessionEntitlements},
 };
 use proptest::prelude::*;
 use smol_str::{SmolStr, format_smolstr};
@@ -58,7 +57,7 @@ use widget_market_indices::{
         LocalizedMarketIndexName, MAX_CODE_CHARS, MAX_MANIFEST_CATEGORIES, MAX_NAME_CHARS,
         MAX_SELECTED_INDICES, MarketIndexDirection, MarketIndexQuote, MarketIndexTopic,
         MarketIndicesDataError, MarketIndicesInvalidReason, SelectedMarketIndex, format_percent,
-        format_price, format_signed_cents, normalize_selection, prepare_catalog,
+        format_price, format_signed_change, normalize_selection, prepare_catalog,
         reconcile_selection, strip_paragraph_markup,
     },
     ui::grid_columns,
@@ -84,8 +83,9 @@ fn selected(code: &str, en: &str, zh: &str) -> SelectedMarketIndex {
     }
 }
 
-fn sample_manifest() -> FinancialIndicesCatalog {
-    FinancialIndicesCatalog {
+fn sample_manifest() -> ModelCatalog {
+    ModelCatalog {
+        revision: 1,
         categories: vec![
             ModelCategory {
                 code: SmolStr::new_static("asia"),
@@ -101,31 +101,69 @@ fn sample_manifest() -> FinancialIndicesCatalog {
                 code: SmolStr::new_static("HSI"),
                 category: SmolStr::new_static("asia"),
                 name: label("Hang Seng Index", "恒生指数"),
-                request_code: SmolStr::new_static(".HSI"),
             },
             ModelDefinition {
                 code: SmolStr::new_static("N225"),
                 category: SmolStr::new_static("asia"),
                 name: label("Nikkei 225", "日经 225"),
-                request_code: SmolStr::new_static(".N225"),
             },
             ModelDefinition {
                 code: SmolStr::new_static("SPX"),
                 category: SmolStr::new_static("america"),
                 name: label("S&P 500", "标普 500"),
-                request_code: SmolStr::new_static(".SPX"),
             },
             ModelDefinition {
                 code: SmolStr::new_static("NDX"),
                 category: SmolStr::new_static("america"),
                 name: label("Nasdaq 100", "纳斯达克 100"),
-                request_code: SmolStr::new_static(".NDX"),
             },
         ],
     }
 }
 
-fn large_manifest(count: usize) -> FinancialIndicesCatalog {
+fn multi_asset_manifest() -> ModelCatalog {
+    ModelCatalog {
+        revision: 2,
+        categories: vec![
+            ModelCategory {
+                code: SmolStr::new_static("asia"),
+                name: label("Asia", "亚洲"),
+            },
+            ModelCategory {
+                code: SmolStr::new_static("fx"),
+                name: label("FX", "外汇"),
+            },
+            ModelCategory {
+                code: SmolStr::new_static("yields"),
+                name: label("Bond Yields", "国债收益率"),
+            },
+        ],
+        indices: vec![
+            ModelDefinition {
+                code: SmolStr::new_static("HSI"),
+                category: SmolStr::new_static("asia"),
+                name: label("Hang Seng Index Live", "恒生指数实时"),
+            },
+            ModelDefinition {
+                code: SmolStr::new_static("EURUSD"),
+                category: SmolStr::new_static("fx"),
+                name: label("EUR/USD", "欧元/美元"),
+            },
+            ModelDefinition {
+                code: SmolStr::new_static("USDJPY"),
+                category: SmolStr::new_static("fx"),
+                name: label("USD/JPY", "美元/日元"),
+            },
+            ModelDefinition {
+                code: SmolStr::new_static("US10Y"),
+                category: SmolStr::new_static("yields"),
+                name: label("US 10Y Yield", "美债10年期收益率"),
+            },
+        ],
+    }
+}
+
+fn large_manifest(count: usize) -> ModelCatalog {
     let mut indices = Vec::with_capacity(count);
     for idx in 0..count {
         indices.push(ModelDefinition {
@@ -135,10 +173,10 @@ fn large_manifest(count: usize) -> FinancialIndicesCatalog {
                 en: format_smolstr!("Global Index {idx:02}"),
                 zh: format_smolstr!("全球指数 {idx:02}"),
             },
-            request_code: format_smolstr!(".IDX{idx:02}"),
         });
     }
-    FinancialIndicesCatalog {
+    ModelCatalog {
+        revision: 1,
         categories: vec![ModelCategory {
             code: SmolStr::new_static("global"),
             name: label("Global", "全球"),
@@ -148,16 +186,13 @@ fn large_manifest(count: usize) -> FinancialIndicesCatalog {
 }
 
 fn entitlements_with_limit(limit: u32) -> SessionEntitlements {
-    let mut values = BTreeMap::new();
-    values.insert(
-        SmolStr::new_static("financial_indices"),
-        EntitlementValue::Limit(limit),
-    );
     SessionEntitlements {
         revision: 1,
         plan: PlanCode::Pro,
-        values,
-        catalog: Vec::new(),
+        features: PlanFeatures {
+            market_indices: limit,
+            ..PlanFeatures::default()
+        },
         next_change_at: None,
     }
 }
@@ -170,13 +205,13 @@ struct TestSource {
 
 impl TestSource {
     fn new(
-        manifest: Result<FinancialIndicesCatalog, KytrixError>,
+        manifest: Result<ModelCatalog, KytrixError>,
         limit: u32,
         subscribe_error: Option<KytrixError>,
     ) -> Self {
         let hub = InMemoryKytrixHub::new();
         let entitlements_guard = hub.subscribe_entitlements();
-        hub.state.write().indices = manifest;
+        hub.state.write().market_indices_catalog = manifest.map(Some);
         hub.set_entitlements(Some(entitlements_with_limit(limit)));
         Self {
             hub,
@@ -185,8 +220,18 @@ impl TestSource {
         }
     }
 
-    fn set_manifest(&self, result: Result<FinancialIndicesCatalog, KytrixError>) {
-        self.hub.state.write().indices = result;
+    fn set_manifest(&self, result: Result<ModelCatalog, KytrixError>) {
+        self.hub.state.write().market_indices_catalog = result.map(Some);
+    }
+
+    fn push_manifest(&self, catalog: ModelCatalog) {
+        let mut state = self.hub.state.write();
+        state.market_indices_catalog = Ok(Some(catalog.clone()));
+        for producer in &state.market_indices_catalog_producers {
+            if !producer.is_closed() {
+                let _ = producer.try_push(catalog.clone());
+            }
+        }
     }
 
     fn set_subscribe_error(&self, error: Option<KytrixError>) {
@@ -199,20 +244,22 @@ impl TestSource {
     fn push_quote(
         &self,
         code: &str,
-        last_cents: u32,
-        open_cents: u32,
+        last_price: f64,
+        prev_close_price: f64,
+        change_pct: f64,
         is_trading: bool,
         timestamp: i64,
     ) {
-        let tick = FinancialIndexTick {
+        let tick = ModelMarketIndexQuote {
             code: SmolStr::new(code),
-            last_cents,
-            open_cents,
-            high_cents: last_cents.max(open_cents),
-            low_cents: last_cents.min(open_cents),
-            close_cents: open_cents,
+            last_price,
+            open_price: prev_close_price,
+            high_price: last_price.max(prev_close_price),
+            low_price: last_price.min(prev_close_price),
+            prev_close_price,
+            change_pct,
             is_trading,
-            timestamp: UnixMillis::new(timestamp).expect("non-negative timestamp"),
+            timestamp_ms: UnixMillis::new(timestamp).expect("non-negative timestamp"),
         };
         let state = self.hub.state.read();
         for producer in &state.index_producers {
@@ -232,36 +279,54 @@ impl KytrixDataSource for TestSource {
         self.hub.subscribe_entitlements()
     }
 
-    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>> {
-        self.hub.fetch_cryptocurrency_etf()
-    }
-
-    fn fetch_financial_indices(
+    fn subscribe_crypto_etf(
         &self,
-    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>> {
-        self.hub.fetch_financial_indices()
+    ) -> BoxFuture<'_, Result<DataStream<CryptoEtfSnapshot>, KytrixError>> {
+        self.hub.subscribe_crypto_etf()
     }
 
-    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>> {
-        self.hub.fetch_financial_calendar()
+    fn subscribe_market_indices_catalog(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<ModelCatalog>, KytrixError>> {
+        let fut = self.hub.subscribe_market_indices_catalog();
+        if let Some(producer) = self
+            .hub
+            .state
+            .read()
+            .market_indices_catalog_producers
+            .last()
+        {
+            producer.set_state(StreamState::Live);
+        }
+        fut
     }
 
-    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>> {
-        self.hub.fetch_fear_and_greed()
+    fn subscribe_economic_calendar(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>> {
+        self.hub.subscribe_economic_calendar()
     }
 
-    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>> {
-        self.hub.fetch_pentagon_pizza()
+    fn subscribe_fear_and_greed(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>> {
+        self.hub.subscribe_fear_and_greed()
     }
 
-    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsItem>, KytrixError>> {
+    fn subscribe_pentagon_pizza_index(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>> {
+        self.hub.subscribe_pentagon_pizza_index()
+    }
+
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
         self.hub.subscribe_news()
     }
 
-    fn subscribe_financial_indices(
+    fn subscribe_market_indices(
         &self,
         codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>> {
+    ) -> BoxFuture<'_, Result<DataStream<ModelMarketIndexQuote>, KytrixError>> {
         if let Some(error) = self
             .subscribe_error
             .lock()
@@ -270,7 +335,7 @@ impl KytrixDataSource for TestSource {
         {
             return Box::pin(async move { Err(error) });
         }
-        let fut = self.hub.subscribe_financial_indices(codes);
+        let fut = self.hub.subscribe_market_indices(codes);
         if let Some(producer) = self.hub.state.read().index_producers.last() {
             producer.set_state(StreamState::Live);
         }
@@ -287,7 +352,7 @@ impl KytrixDataSource for TestSource {
     fn wallet_selections(
         &self,
         chain: WalletChain,
-    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>> {
+    ) -> BoxFuture<'_, Result<Vec<WalletSelection>, KytrixError>> {
         self.hub.wallet_selections(chain)
     }
 
@@ -295,7 +360,7 @@ impl KytrixDataSource for TestSource {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         self.hub.add_wallet_selection(chain, address)
     }
 
@@ -303,7 +368,7 @@ impl KytrixDataSource for TestSource {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<()>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         self.hub.remove_wallet_selection(chain, address)
     }
 
@@ -321,23 +386,30 @@ impl KytrixDataSource for TestSource {
         self.hub.search_x_users(query)
     }
 
-    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>> {
+    fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
         self.hub.x_selections()
     }
 
-    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>> {
-        self.hub.add_x_selection(username)
+    fn add_x_selection(&self, x_user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
+        self.hub.add_x_selection(x_user_id)
     }
 
-    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>> {
+    fn remove_x_selection(
+        &self,
+        x_user_id: u64,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
         self.hub.remove_x_selection(x_user_id)
     }
 
-    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
-        self.hub.fetch_x_posts()
+    fn fetch_x_posts(
+        &self,
+        x_user_id: Option<u64>,
+        limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        self.hub.fetch_x_posts(x_user_id, limit)
     }
 
-    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>> {
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XFeedEvent>, KytrixError>> {
         self.hub.subscribe_x()
     }
 }
@@ -348,30 +420,47 @@ struct TestRig {
 }
 
 impl TestRig {
-    fn set_manifest(&self, result: Result<FinancialIndicesCatalog, KytrixError>) {
+    fn set_manifest(&self, result: Result<ModelCatalog, KytrixError>) {
         self.source.set_manifest(result);
+    }
+
+    fn push_manifest(&self, catalog: ModelCatalog) {
+        self.source.push_manifest(catalog);
     }
 
     fn set_subscribe_error(&self, error: Option<KytrixError>) {
         self.source.set_subscribe_error(error);
     }
 
+    fn set_limit(&self, limit: u32) {
+        self.source
+            .hub
+            .set_entitlements(Some(entitlements_with_limit(limit)));
+    }
+
     fn push_quote(
         &self,
         code: &str,
-        last_price: u32,
-        open_price: u32,
+        last_price: f64,
+        prev_close_price: f64,
+        change_pct: f64,
         is_trading: bool,
         timestamp: i64,
     ) {
-        self.source
-            .push_quote(code, last_price, open_price, is_trading, timestamp);
+        self.source.push_quote(
+            code,
+            last_price,
+            prev_close_price,
+            change_pct,
+            is_trading,
+            timestamp,
+        );
     }
 }
 
 fn spawn_harness(
     config: MarketIndicesConfig,
-    manifest: Result<FinancialIndicesCatalog, KytrixError>,
+    manifest: Result<ModelCatalog, KytrixError>,
     limit: u32,
     signed_in: bool,
 ) -> (WidgetHarness, TestRig) {
@@ -555,7 +644,8 @@ fn config_validation_descriptor_catalog_and_formatting() {
         ))
     ));
 
-    let too_many_cats = FinancialIndicesCatalog {
+    let too_many_cats = ModelCatalog {
+        revision: 1,
         categories: (0..=MAX_MANIFEST_CATEGORIES)
             .map(|i| ModelCategory {
                 code: format_smolstr!("c{i}"),
@@ -571,23 +661,60 @@ fn config_validation_descriptor_catalog_and_formatting() {
         })
     );
 
-    let tick = FinancialIndexTick {
+    let tick = ModelMarketIndexQuote {
         code: SmolStr::new_static("HSI"),
-        last_cents: 21_050,
-        open_cents: 20_000,
-        high_cents: 21_200,
-        low_cents: 19_900,
-        close_cents: 20_000,
+        last_price: 210.50,
+        open_price: 200.00,
+        high_price: 212.00,
+        low_price: 199.00,
+        prev_close_price: 200.00,
+        change_pct: 5.25,
         is_trading: true,
-        timestamp: UnixMillis::new(100).expect("valid ts"),
+        timestamp_ms: UnixMillis::new(100).expect("valid ts"),
     };
-    let quote = MarketIndexQuote::from_tick(&tick);
-    assert_eq!(quote.change(), 1_050);
+    let quote = MarketIndexQuote::from_wire(&tick).expect("valid wire quote");
+    assert!((quote.change() - 10.50).abs() < 1e-6);
     assert_eq!(quote.direction(), MarketIndexDirection::Up);
-    assert_eq!(format_price(quote.latest), "210.50");
-    assert_eq!(format_signed_cents(quote.change()), "+10.50");
-    assert_eq!(format_signed_cents(-250), "-2.50");
-    assert_eq!(format_signed_cents(0), "0.00");
+    assert_eq!(
+        format_price("HSI", Some("asia"), quote.last_price),
+        "210.50"
+    );
+    assert_eq!(format_signed_change("HSI", Some("asia"), quote), "+10.50");
+    assert_eq!(format_price("EURUSD", Some("fx"), 1.0842), "1.0842");
+    let fx_quote = MarketIndexQuote::from_wire(&ModelMarketIndexQuote {
+        code: SmolStr::new_static("EURUSD"),
+        last_price: 1.0842,
+        open_price: 1.0827,
+        high_price: 1.0850,
+        low_price: 1.0820,
+        prev_close_price: 1.0827,
+        change_pct: 0.14,
+        is_trading: true,
+        timestamp_ms: UnixMillis::new(100).expect("valid ts"),
+    })
+    .expect("valid fx quote");
+    assert_eq!(
+        format_signed_change("EURUSD", Some("fx"), fx_quote),
+        "+0.0015"
+    );
+    assert_eq!(format_price("USDJPY", Some("fx"), 152.345), "152.345");
+    assert_eq!(format_price("US10Y", Some("yields"), 4.235), "4.235");
+    let flat_quote = MarketIndexQuote::from_wire(&ModelMarketIndexQuote {
+        code: SmolStr::new_static("HSI"),
+        last_price: 200.0,
+        open_price: 200.0,
+        high_price: 200.0,
+        low_price: 200.0,
+        prev_close_price: 200.0,
+        change_pct: 0.0,
+        is_trading: true,
+        timestamp_ms: UnixMillis::new(100).expect("valid ts"),
+    })
+    .expect("flat");
+    assert_eq!(
+        format_signed_change("HSI", Some("asia"), flat_quote),
+        "0.00"
+    );
     assert_eq!(format_percent(quote.change_percent()), "+5.25%");
     assert_eq!(format_percent(None), "--");
     assert_eq!(
@@ -603,8 +730,8 @@ proptest! {
     fn prop_topic_config_codec_and_quote_formatting(
         code in "[A-Z0-9]{1,16}",
         count in 0usize..=12,
-        last_cents in 0_u32..=10_000_000,
-        open_cents in 0_u32..=10_000_000,
+        last_cents in 1_u32..=10_000_000,
+        open_cents in 1_u32..=10_000_000,
         table_mode in any::<bool>(),
     ) {
         let parsed_topic = MarketIndexTopic::from_code(&code);
@@ -627,17 +754,21 @@ proptest! {
         let encoded = VersionedWidgetConfig::encode(&cfg).expect("encode config");
         prop_assert_eq!(encoded.decode::<MarketIndicesConfig>(), Some(cfg));
 
-        let tick = FinancialIndexTick {
+        let last_price = f64::from(last_cents) / 100.0;
+        let prev_close_price = f64::from(open_cents) / 100.0;
+        let change_pct = (last_price - prev_close_price) * 100.0 / prev_close_price;
+        let tick = ModelMarketIndexQuote {
             code: SmolStr::new(&code),
-            last_cents,
-            open_cents,
-            high_cents: last_cents.max(open_cents),
-            low_cents: last_cents.min(open_cents),
-            close_cents: open_cents,
+            last_price,
+            open_price: prev_close_price,
+            high_price: last_price.max(prev_close_price),
+            low_price: last_price.min(prev_close_price),
+            prev_close_price,
+            change_pct,
             is_trading: true,
-            timestamp: UnixMillis::new(1).expect("ts"),
+            timestamp_ms: UnixMillis::new(1).expect("ts"),
         };
-        let quote = MarketIndexQuote::from_tick(&tick);
+        let quote = MarketIndexQuote::from_wire(&tick).expect("finite");
         let expected_dir = if last_cents < open_cents {
             MarketIndexDirection::Down
         } else if last_cents > open_cents {
@@ -646,9 +777,9 @@ proptest! {
             MarketIndexDirection::Flat
         };
         prop_assert_eq!(quote.direction(), expected_dir);
-        prop_assert_eq!(quote.change(), last_cents as i64 - open_cents as i64);
-        prop_assert_eq!(quote.change_percent().is_some(), open_cents != 0);
-        prop_assert!(format_price(last_cents).contains('.'));
+        prop_assert!((quote.change() - (last_price - prev_close_price)).abs() < 1e-6);
+        prop_assert!(quote.change_percent().is_some());
+        prop_assert!(format_price(&code, None, last_price).contains('.'));
     }
 }
 
@@ -693,7 +824,7 @@ fn signed_out_to_sign_in_reconciles_manifest_and_prunes_delisted_indices() {
     assert_eq!(saved_cfg.selection().len(), 1);
     assert_eq!(saved_cfg.selection()[0].topic.code(), "HSI");
 
-    rig.push_quote("HSI", 210_550, 208_000, true, 1_000);
+    rig.push_quote("HSI", 2105.50, 2080.00, 1.23, true, 1_000);
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("2105.50"))
     });
@@ -701,6 +832,14 @@ fn signed_out_to_sign_in_reconciles_manifest_and_prunes_delisted_indices() {
     assert_contains_text(harness.window(), "+1.23%");
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(120).idle);
+
+    rig.push_manifest(multi_asset_manifest());
+    harness.pump_until(Duration::from_secs(5), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains("Hang Seng Index Live"))
+    });
+    assert_contains_text(harness.window(), "2105.50");
 
     harness.set_account(None);
     harness.pump_until(Duration::from_secs(2), |h| {
@@ -827,8 +966,8 @@ fn interactive_selector_modal_category_search_quota_and_live_quote_pixels() {
     let img_before_quotes = harness.readback();
     assert_not_blank(&img_before_quotes);
 
-    rig.push_quote("HSI", 215_000, 210_000, true, 10);
-    rig.push_quote("NDX", 190_000, 195_000, false, 10);
+    rig.push_quote("HSI", 2150.00, 2100.00, 2.38, true, 10);
+    rig.push_quote("NDX", 1900.00, 1950.00, -2.56, false, 10);
     harness.pump_until(Duration::from_secs(5), |h| {
         let texts = h.visible_texts();
         texts.iter().any(|t| t.contains("2150.00")) && texts.iter().any(|t| t.contains("1900.00"))
@@ -846,11 +985,11 @@ fn interactive_selector_modal_category_search_quota_and_live_quote_pixels() {
     assert_region_non_uniform(&img_after_quotes, pane_rect);
     assert_region_changed(&img_before_quotes, &img_after_quotes, pane_rect, 0.003);
 
-    rig.push_quote("HSI", 216_000, 210_000, true, 20);
+    rig.push_quote("HSI", 2160.00, 2100.00, 2.86, true, 20);
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("2160.00"))
     });
-    rig.push_quote("HSI", 200_000, 210_000, true, 15);
+    rig.push_quote("HSI", 2000.00, 2100.00, -4.76, true, 15);
     harness.pump_frames(4, 16.6);
     assert_contains_text(harness.window(), "2160.00");
     assert!(harness.pump_until_idle(120).idle);
@@ -863,11 +1002,42 @@ fn interactive_selector_modal_category_search_quota_and_live_quote_pixels() {
     harness.set_market_scheme(MarketColorScheme::International);
 
     harness.set_reduce_motion(true);
-    rig.push_quote("HSI", 217_000, 210_000, true, 30);
+    rig.push_quote("HSI", 2170.00, 2100.00, 3.33, true, 30);
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("2170.00"))
     });
     assert!(harness.pump_until_idle(12).idle);
+
+    rig.push_manifest(multi_asset_manifest());
+    harness.click_a11y(accesskit::Role::Button, "Choose indices");
+    harness.pump_until(Duration::from_secs(5), |h| {
+        find_node_by_a11y(h.window(), accesskit::Role::Dialog, "Choose indices").is_some()
+            && h.visible_texts().iter().any(|t| t.contains("FX"))
+    });
+    rig.set_limit(5);
+    harness.pump_until(Duration::from_secs(5), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains("Added/Limit: 1/5"))
+    });
+    harness.click_a11y(accesskit::Role::TreeItem, "FX");
+    harness.click_a11y(accesskit::Role::CheckBox, "EUR/USD");
+    harness.click_a11y(accesskit::Role::TreeItem, "Bond Yields");
+    harness.click_a11y(accesskit::Role::CheckBox, "US 10Y Yield");
+    harness.click_a11y(accesskit::Role::Button, "OK");
+    harness.pump_until(Duration::from_secs(5), |h| {
+        find_node_by_a11y(h.window(), accesskit::Role::Dialog, "Choose indices").is_none()
+            && h.visible_texts().iter().any(|t| t.contains("EUR/USD"))
+    });
+    rig.push_quote("EURUSD", 1.0842, 1.0827, 0.14, true, 40);
+    rig.push_quote("US10Y", 4.235, 4.220, 0.36, true, 40);
+    harness.pump_until(Duration::from_secs(5), |h| {
+        let texts = h.visible_texts();
+        texts.iter().any(|t| t.contains("1.0842")) && texts.iter().any(|t| t.contains("4.235"))
+    });
+    assert_contains_text(harness.window(), "+0.0015");
+    assert_contains_text(harness.window(), "+0.015");
+    assert_no_visible_text_overlap(harness.window());
 
     harness.click_a11y(accesskit::Role::Button, "Choose indices");
     harness.pump_until(Duration::from_secs(5), |h| {
@@ -904,9 +1074,10 @@ fn grid_table_mode_toggle_config_dirty_and_table_virtual_wheel_scroll() {
             .any(|t| t.contains("Global Index 00"))
     });
     for i in 0..24 {
-        let open = 10_000 + (i as u32) * 100;
-        let last = if i % 2 == 0 { open + 150 } else { open - 120 };
-        rig.push_quote(&format!("IDX{i:02}"), last, open, true, 100 + i as i64);
+        let open = 100.0 + i as f64;
+        let last = if i % 2 == 0 { open + 1.50 } else { open - 1.20 };
+        let pct = (last - open) * 100.0 / open;
+        rig.push_quote(&format!("IDX{i:02}"), last, open, pct, true, 100 + i as i64);
     }
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("101.50"))
@@ -1098,7 +1269,7 @@ fn rpc_error_stream_error_entitlement_selector_error_and_retry_recovery() {
     assert_not_contains_text(harness.window(), "Hang Seng Index");
 
     rig.set_manifest(Ok(sample_manifest()));
-    rig.set_subscribe_error(Some(KytrixError::TopicLimitExceeded));
+    rig.set_subscribe_error(Some(KytrixError::QuotaExceeded));
     harness.click_a11y(accesskit::Role::Button, "Retry");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -1122,14 +1293,24 @@ fn rpc_error_stream_error_entitlement_selector_error_and_retry_recovery() {
             .iter()
             .any(|t| t.contains("Hang Seng Index"))
     });
-    rig.push_quote("HSI", 210_000, 209_000, true, 50);
+    rig.push_quote("HSI", 2100.00, 2090.00, 0.48, true, 50);
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("2100.00"))
     });
     assert_not_contains_text(harness.window(), "not entitled");
     assert_no_visible_text_overlap(harness.window());
+    assert!(harness.pump_until_idle(120).idle);
+}
 
-    rig.set_manifest(Err(KytrixError::UpstreamUnavailable));
+#[test]
+fn selector_catalog_stream_error_and_retry_recovery() {
+    let (mut harness, rig) = spawn_harness(
+        MarketIndicesConfig::default(),
+        Err(KytrixError::UpstreamUnavailable),
+        2,
+        true,
+    );
+
     harness.click_a11y(accesskit::Role::Button, "Choose indices");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -1226,8 +1407,8 @@ fn locale_warm_cache_resize_and_standard_ui_gates() {
             .iter()
             .any(|t| t.contains("Hang Seng Index"))
     });
-    rig.push_quote("HSI", 215_500, 210_000, true, 100);
-    rig.push_quote("SPX", 542_000, 545_000, true, 100);
+    rig.push_quote("HSI", 2155.00, 2100.00, 2.62, true, 100);
+    rig.push_quote("SPX", 5420.00, 5450.00, -0.55, true, 100);
     harness.pump_until(Duration::from_secs(5), |h| {
         let texts = h.visible_texts();
         texts.iter().any(|t| t.contains("2155.00")) && texts.iter().any(|t| t.contains("5420.00"))
@@ -1339,7 +1520,7 @@ fn missing_connector_reports_unavailable_and_recovers_when_injected() {
             .iter()
             .any(|t| t.contains("Hang Seng Index"))
     });
-    source.push_quote("HSI", 220_000, 218_000, true, 100);
+    source.push_quote("HSI", 2200.00, 2180.00, 0.92, true, 100);
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("2200.00"))
     });

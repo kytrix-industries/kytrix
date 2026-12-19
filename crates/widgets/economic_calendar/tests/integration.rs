@@ -7,16 +7,15 @@ use data_core::{download::BoxFuture, stream::DataStream, time::UnixMillis};
 use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::{
     domains::{
-        CalendarEvent as ModelCalendarEvent, CalendarImportance, CryptocurrencyEtf,
-        FearAndGreedIndex, FinancialCalendar, FinancialIndexTick, FinancialIndicesCatalog,
-        NewsItem, PentagonPizzaIndex, ShippingArea, ShippingUpdate, WalletChain, WalletSelection,
-        WalletSelectionsPage, WalletTransfer, XPostsBatch, XSelection, XSelectionsPage,
-        XStreamEvent, XUserProfile,
+        CalendarDate, CalendarEvent as ModelCalendarEvent, CalendarImportance, CryptoEtfSnapshot,
+        EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote, MarketIndicesCatalog,
+        NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain,
+        WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     memory::InMemoryKytrixHub,
     ports::KytrixDataSource,
-    session::SessionEntitlements,
+    session::{PlanCode, PlanFeatures, SessionEntitlements},
 };
 use proptest::prelude::*;
 use smol_str::SmolStr;
@@ -51,14 +50,13 @@ use widget_economic_calendar::{
     config::EconomicCalendarConfig,
     model::{
         CalendarEvent, CalendarParseError, CalendarRow, CalendarSnapshot, CalendarTable,
-        Importance, REFRESH_INTERVAL, day_label_text, format_countdown, format_time,
-        strip_paragraph_markup,
+        Importance, day_label_text, format_time, strip_paragraph_markup,
     },
     widget::EconomicCalendarWidget,
 };
 
 fn model_timed(
-    ymd: (u32, u32, u32),
+    ymd: (i16, u8, u8),
     hm: (u32, u32),
     country: &str,
     name: &str,
@@ -66,41 +64,75 @@ fn model_timed(
     reference: Option<&str>,
 ) -> ModelCalendarEvent {
     ModelCalendarEvent {
-        year: ymd.0,
-        month: ymd.1,
-        day: ymd.2,
+        date: CalendarDate {
+            year: ymd.0,
+            month: ymd.1,
+            day: ymd.2,
+        },
         seconds_of_day: Some(hm.0 * 3_600 + hm.1 * 60),
         country_code: SmolStr::new(country),
         name: SmolStr::new(name),
         importance,
         reference: reference.map(SmolStr::new),
+        actual: None,
+        forecast: None,
+        previous: None,
+    }
+}
+
+fn model_timed_with_values(
+    ymd: (i16, u8, u8),
+    hm: (u32, u32),
+    country: &str,
+    name: &str,
+    importance: CalendarImportance,
+    reference: Option<&str>,
+    actual: Option<&str>,
+    forecast: Option<&str>,
+    previous: Option<&str>,
+) -> ModelCalendarEvent {
+    ModelCalendarEvent {
+        date: CalendarDate {
+            year: ymd.0,
+            month: ymd.1,
+            day: ymd.2,
+        },
+        seconds_of_day: Some(hm.0 * 3_600 + hm.1 * 60),
+        country_code: SmolStr::new(country),
+        name: SmolStr::new(name),
+        importance,
+        reference: reference.map(SmolStr::new),
+        actual: actual.map(SmolStr::new),
+        forecast: forecast.map(SmolStr::new),
+        previous: previous.map(SmolStr::new),
     }
 }
 
 fn model_all_day(
-    year: u32,
-    month: u32,
-    day: u32,
+    year: i16,
+    month: u8,
+    day: u8,
     country: &str,
     name: &str,
     importance: CalendarImportance,
 ) -> ModelCalendarEvent {
     ModelCalendarEvent {
-        year,
-        month,
-        day,
+        date: CalendarDate { year, month, day },
         seconds_of_day: None,
         country_code: SmolStr::new(country),
         name: SmolStr::new(name),
         importance,
         reference: None,
+        actual: None,
+        forecast: None,
+        previous: None,
     }
 }
 
-fn model_calendar(events: Vec<ModelCalendarEvent>) -> FinancialCalendar {
-    FinancialCalendar {
+fn model_calendar(events: Vec<ModelCalendarEvent>) -> EconomicCalendarSnapshot {
+    EconomicCalendarSnapshot {
         events,
-        timestamp: UnixMillis::new(1_792_900_000_000).expect("valid ts"),
+        updated_at_ms: UnixMillis::new(1_792_900_000_000).expect("valid ts"),
     }
 }
 
@@ -110,9 +142,9 @@ struct GatedHub {
 }
 
 impl GatedHub {
-    fn new(initial: Result<FinancialCalendar, KytrixError>) -> Self {
+    fn new(initial: Result<EconomicCalendarSnapshot, KytrixError>) -> Self {
         let hub = InMemoryKytrixHub::new();
-        hub.state.write().calendar = initial;
+        hub.state.write().calendar = initial.map(Some);
         Self {
             hub,
             fetch_gate: Mutex::new(None),
@@ -138,17 +170,21 @@ impl KytrixDataSource for GatedHub {
         self.hub.subscribe_entitlements()
     }
 
-    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>> {
-        self.hub.fetch_cryptocurrency_etf()
-    }
-
-    fn fetch_financial_indices(
+    fn subscribe_crypto_etf(
         &self,
-    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>> {
-        self.hub.fetch_financial_indices()
+    ) -> BoxFuture<'_, Result<DataStream<CryptoEtfSnapshot>, KytrixError>> {
+        self.hub.subscribe_crypto_etf()
     }
 
-    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>> {
+    fn subscribe_market_indices_catalog(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndicesCatalog>, KytrixError>> {
+        self.hub.subscribe_market_indices_catalog()
+    }
+
+    fn subscribe_economic_calendar(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>> {
         let gate = self
             .fetch_gate
             .lock()
@@ -158,27 +194,31 @@ impl KytrixDataSource for GatedHub {
             if let Some(notify) = gate {
                 notify.notified().await;
             }
-            self.hub.fetch_financial_calendar().await
+            self.hub.subscribe_economic_calendar().await
         })
     }
 
-    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>> {
-        self.hub.fetch_fear_and_greed()
+    fn subscribe_fear_and_greed(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>> {
+        self.hub.subscribe_fear_and_greed()
     }
 
-    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>> {
-        self.hub.fetch_pentagon_pizza()
+    fn subscribe_pentagon_pizza_index(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>> {
+        self.hub.subscribe_pentagon_pizza_index()
     }
 
-    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsItem>, KytrixError>> {
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
         self.hub.subscribe_news()
     }
 
-    fn subscribe_financial_indices(
+    fn subscribe_market_indices(
         &self,
         codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>> {
-        self.hub.subscribe_financial_indices(codes)
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexQuote>, KytrixError>> {
+        self.hub.subscribe_market_indices(codes)
     }
 
     fn subscribe_shipping_chokepoint(
@@ -191,7 +231,7 @@ impl KytrixDataSource for GatedHub {
     fn wallet_selections(
         &self,
         chain: WalletChain,
-    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>> {
+    ) -> BoxFuture<'_, Result<Vec<WalletSelection>, KytrixError>> {
         self.hub.wallet_selections(chain)
     }
 
@@ -199,7 +239,7 @@ impl KytrixDataSource for GatedHub {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         self.hub.add_wallet_selection(chain, address)
     }
 
@@ -207,7 +247,7 @@ impl KytrixDataSource for GatedHub {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<()>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         self.hub.remove_wallet_selection(chain, address)
     }
 
@@ -225,23 +265,30 @@ impl KytrixDataSource for GatedHub {
         self.hub.search_x_users(query)
     }
 
-    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>> {
+    fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
         self.hub.x_selections()
     }
 
-    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>> {
-        self.hub.add_x_selection(username)
+    fn add_x_selection(&self, x_user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
+        self.hub.add_x_selection(x_user_id)
     }
 
-    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>> {
+    fn remove_x_selection(
+        &self,
+        x_user_id: u64,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
         self.hub.remove_x_selection(x_user_id)
     }
 
-    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
-        self.hub.fetch_x_posts()
+    fn fetch_x_posts(
+        &self,
+        x_user_id: Option<u64>,
+        limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        self.hub.fetch_x_posts(x_user_id, limit)
     }
 
-    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>> {
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XFeedEvent>, KytrixError>> {
         self.hub.subscribe_x()
     }
 }
@@ -252,8 +299,32 @@ struct TestRig {
 }
 
 impl TestRig {
-    fn set_calendar(&self, result: Result<FinancialCalendar, KytrixError>) {
-        self.source.hub.state.write().calendar = result;
+    fn set_calendar(&self, result: Result<EconomicCalendarSnapshot, KytrixError>) {
+        self.source.hub.state.write().calendar = result.map(Some);
+    }
+
+    fn push_calendar(&self, snapshot: EconomicCalendarSnapshot) {
+        let mut st = self.source.hub.state.write();
+        st.calendar = Ok(Some(snapshot.clone()));
+        for prod in &st.calendar_producers {
+            let _ = prod.try_push(snapshot.clone());
+        }
+    }
+
+    fn set_economic_calendar_entitled(&self, allowed: bool) {
+        self.source.hub.set_entitlements(Some(SessionEntitlements {
+            revision: 1,
+            plan: if allowed {
+                PlanCode::Pro
+            } else {
+                PlanCode::Free
+            },
+            features: PlanFeatures {
+                economic_calendar: allowed,
+                ..PlanFeatures::default()
+            },
+            next_change_at: None,
+        }));
     }
 
     fn hold_next_fetch(&self) -> Arc<Notify> {
@@ -262,7 +333,7 @@ impl TestRig {
 }
 
 fn spawn_widget_harness(
-    initial: Result<FinancialCalendar, KytrixError>,
+    initial: Result<EconomicCalendarSnapshot, KytrixError>,
     signed_in: bool,
 ) -> (WidgetHarness, TestRig) {
     let rig_slot: Arc<Mutex<Option<TestRig>>> = Arc::new(Mutex::new(None));
@@ -307,13 +378,16 @@ fn sample_diverse_events() -> Vec<ModelCalendarEvent> {
             CalendarImportance::Low,
             Some("Oct"),
         ),
-        model_timed(
+        model_timed_with_values(
             (2026, 10, 25),
             (13, 30),
             "US",
             "US Core CPI YoY",
             CalendarImportance::High,
             Some("Sep"),
+            Some(" 3.2% "),
+            Some("3.1%"),
+            Some("3.0%"),
         ),
         model_timed(
             (2026, 10, 25),
@@ -394,7 +468,6 @@ fn model_metadata_config_validation_grouping_and_cascading_filters() {
         EconomicCalendarWidget::DESCRIPTOR.instrument_role,
         InstrumentRole::None
     );
-    assert_eq!(REFRESH_INTERVAL, Duration::from_secs(600));
 
     let encoded = VersionedWidgetConfig::encode(&EconomicCalendarConfig).expect("encode config");
     assert_eq!(
@@ -425,7 +498,7 @@ fn model_metadata_config_validation_grouping_and_cascading_filters() {
     assert_eq!(Importance::from(CalendarImportance::High).marks(), 3);
 
     let mut invalid_date = model_all_day(2026, 13, 25, "US", "Bad Date", CalendarImportance::Low);
-    invalid_date.month = 13;
+    invalid_date.date.month = 13;
     assert_eq!(
         CalendarSnapshot::from_model(model_calendar(vec![invalid_date])),
         Err(CalendarParseError::InvalidDate {
@@ -552,6 +625,9 @@ fn model_metadata_config_validation_grouping_and_cascading_filters() {
         country: SmolStr::new_static("US"),
         name: SmolStr::new_static("Overflow"),
         reference: None,
+        actual: None,
+        forecast: None,
+        previous: None,
         importance: Importance::Low,
         all_day: false,
     };
@@ -566,11 +642,6 @@ fn model_metadata_config_validation_grouping_and_cascading_filters() {
     );
     assert_eq!(day_label_text(day25, &zh).as_str(), "2026年10月25日 星期日");
 
-    assert_eq!(format_countdown(3_661), "01:01:01");
-    assert_eq!(format_countdown(600), "10:00");
-    assert_eq!(format_countdown(599), "09:59");
-    assert_eq!(format_countdown(5), "00:05");
-    assert_eq!(format_countdown(0), "00:00");
     assert_eq!(
         strip_paragraph_markup("<p align=\"center\">Sign in required.</p>"),
         "Sign in required."
@@ -580,7 +651,7 @@ fn model_metadata_config_validation_grouping_and_cascading_filters() {
 proptest! {
     #[test]
     fn prop_invalid_calendar_time_and_date_boundaries(
-        bad_month in 13u32..50,
+        bad_month in 13u8..50,
         bad_seconds in 86_400u32..200_000,
     ) {
         let invalid_month_ev = model_all_day(2026, bad_month, 1, "US", "Invalid Month", CalendarImportance::Low);
@@ -631,17 +702,6 @@ proptest! {
         prop_assert!(table.filter().is_all());
         prop_assert_eq!(table.matched_events(), table.total_events());
     }
-
-    #[test]
-    fn prop_countdown_formatting_shape(secs in 0u64..360_000) {
-        let formatted = format_countdown(secs);
-        if secs >= 3_600 {
-            prop_assert_eq!(formatted.matches(':').count(), 2);
-        } else {
-            prop_assert_eq!(formatted.len(), 5);
-            prop_assert_eq!(formatted.matches(':').count(), 1);
-        }
-    }
 }
 
 #[test]
@@ -677,6 +737,9 @@ fn signed_out_loading_sign_in_grouped_grid_ordering_and_importance_dots() {
     assert_contains_text(harness.window(), "Time");
     assert_contains_text(harness.window(), "Country");
     assert_contains_text(harness.window(), "Name");
+    assert_contains_text(harness.window(), "Actual");
+    assert_contains_text(harness.window(), "Forecast");
+    assert_contains_text(harness.window(), "Previous");
     assert_contains_text(harness.window(), "Sunday, October 25, 2026");
     assert_contains_text(harness.window(), "Monday, October 26, 2026");
     assert_contains_text(harness.window(), "09:00");
@@ -685,6 +748,10 @@ fn signed_out_loading_sign_in_grouped_grid_ordering_and_importance_dots() {
     assert_contains_text(harness.window(), "01:00");
     assert_contains_text(harness.window(), "DE Ifo Business Climate");
     assert_contains_text(harness.window(), "US Core CPI YoY");
+    assert_contains_text(harness.window(), "3.2%");
+    assert_contains_text(harness.window(), "3.1%");
+    assert_contains_text(harness.window(), "3.0%");
+    assert_contains_text(harness.window(), "--");
     assert_contains_text(harness.window(), "GB BoE Governor Speech");
     assert_contains_text(harness.window(), "US Bank Holiday");
     assert_contains_text(harness.window(), "JP BoJ Rate Decision");
@@ -719,9 +786,7 @@ fn signed_out_loading_sign_in_grouped_grid_ordering_and_importance_dots() {
     assert_has_a11y_role(harness.window(), accesskit::Role::ComboBox, "Importance");
     assert_has_a11y_role(harness.window(), accesskit::Role::ComboBox, "Time");
     assert_has_a11y_role(harness.window(), accesskit::Role::ComboBox, "Country");
-    assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Refresh");
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Reset");
-    assert_has_a11y_role(harness.window(), accesskit::Role::Status, "Next refresh");
 
     for (label, expected_dots) in [
         ("High", 3_usize),
@@ -856,10 +921,10 @@ fn interactive_cascading_filters_reset_and_escape_dismiss() {
 #[test]
 fn virtualized_grid_wheel_scroll() {
     let mut events = Vec::with_capacity(60);
-    for idx in 0..60_u32 {
-        let day = 25 + (idx / 20);
-        let minute = (idx % 20) * 3;
-        let hour = 8 + (idx % 10);
+    for idx in 0..60_i16 {
+        let day = (25 + (idx / 20)) as u8;
+        let minute = ((idx % 20) * 3) as u32;
+        let hour = (8 + (idx % 10)) as u32;
         events.push(model_timed(
             (2026, 10, day),
             (hour, minute),
@@ -992,7 +1057,7 @@ fn time_zone_switch_rebuckets_midnight_event_and_updates_times() {
 }
 
 #[test]
-fn empty_state_rpc_error_entitlement_retry_and_manual_refresh() {
+fn empty_state_stream_error_entitlement_push_and_retry() {
     let (mut harness, rig) = spawn_widget_harness(Ok(model_calendar(Vec::new())), true);
 
     harness.pump_until(Duration::from_secs(5), |h| {
@@ -1001,39 +1066,41 @@ fn empty_state_rpc_error_entitlement_retry_and_manual_refresh() {
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(120).idle);
 
-    rig.set_calendar(Err(KytrixError::UpstreamUnavailable));
-    harness.click_a11y(accesskit::Role::Button, "Refresh");
-    harness.pump_until(Duration::from_secs(5), |h| {
-        h.visible_texts()
-            .iter()
-            .any(|t| t.contains("The upstream service is unavailable"))
-    });
-    assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
-
-    rig.set_calendar(Ok(model_calendar(vec![model_timed(
+    rig.push_calendar(model_calendar(vec![model_timed_with_values(
         (2026, 10, 25),
         (12, 15),
         "EU",
         "EU ECB Rate Decision",
         CalendarImportance::High,
         None,
-    )])));
-    harness.click_a11y(accesskit::Role::Button, "Retry");
+        Some("3.50%"),
+        Some("3.50%"),
+        Some("3.75%"),
+    )]));
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
             .any(|t| t.contains("EU ECB Rate Decision"))
     });
-    assert_not_contains_text(harness.window(), "The upstream service is unavailable");
+    assert_contains_text(harness.window(), "3.50%");
+    assert_contains_text(harness.window(), "3.75%");
 
-    rig.set_calendar(Err(KytrixError::EntitlementRequired));
-    harness.click_a11y(accesskit::Role::Button, "Refresh");
+    rig.set_economic_calendar_entitled(false);
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
-            .any(|t| t.contains("The current account is not entitled to this feature"))
+            .any(|t| t.contains("Your current plan does not include this feature"))
     });
     assert_not_contains_text(harness.window(), "EU ECB Rate Decision");
+
+    rig.set_calendar(Err(KytrixError::UpstreamUnavailable));
+    rig.set_economic_calendar_entitled(true);
+    harness.pump_until(Duration::from_secs(5), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains("The upstream service is temporarily unavailable"))
+    });
+    assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
 
     rig.set_calendar(Ok(model_calendar(vec![model_timed(
         (2026, 10, 25),
@@ -1049,6 +1116,10 @@ fn empty_state_rpc_error_entitlement_retry_and_manual_refresh() {
             .iter()
             .any(|t| t.contains("US Nonfarm Payrolls"))
     });
+    assert_not_contains_text(
+        harness.window(),
+        "The upstream service is temporarily unavailable",
+    );
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(120).idle);
 }
@@ -1070,14 +1141,14 @@ fn missing_connector_reports_unavailable_and_recovers_when_injected() {
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
 
     let hub = Arc::new(InMemoryKytrixHub::new());
-    hub.state.write().calendar = Ok(model_calendar(vec![model_timed(
+    hub.state.write().calendar = Ok(Some(model_calendar(vec![model_timed(
         (2026, 10, 25),
         (11, 0),
         "US",
         "US Retail Sales",
         CalendarImportance::High,
         None,
-    )]));
+    )])));
     harness
         .host
         .services
@@ -1173,7 +1244,6 @@ fn locale_dark_light_resize_standard_gates_and_warm_cache_workspace_switch() {
     assert_contains_text(harness.window(), "国家");
     assert_contains_text(harness.window(), "名称");
     assert_contains_text(harness.window(), "2026年10月25日 星期日");
-    assert_has_a11y_role(harness.window(), accesskit::Role::Button, "刷新");
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "重置");
     assert_no_visible_text_overlap(harness.window());
 
@@ -1216,13 +1286,20 @@ fn locale_dark_light_resize_standard_gates_and_warm_cache_workspace_switch() {
             &harness.host,
         ));
     }
-    harness.pump_frame(16.6);
+    harness.pump_until(Duration::from_secs(5), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains("The upstream service is temporarily unavailable"))
+    });
     assert_contains_text(harness.window(), "US Core CPI YoY");
     assert_contains_text(harness.window(), "JP BoJ Rate Decision");
     assert_not_contains_text(harness.window(), "DE Ifo Business Climate");
-    assert_not_contains_text(harness.window(), "The upstream service is unavailable");
 
     rig.set_calendar(Ok(model_calendar(sample_diverse_events())));
+    harness.click_a11y(accesskit::Role::Button, "Retry");
+    harness.pump_until(Duration::from_secs(5), |h| {
+        find_node_by_a11y(h.window(), accesskit::Role::Button, "Retry").is_none()
+    });
     harness.run_standard_ui_gates();
 
     harness.resize(420.0, 340.0);

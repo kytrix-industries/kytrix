@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use bitcode::Buffer as BitcodeBuffer;
 use bytes::{BufMut, Bytes, BytesMut};
 use config::{
     hub::ConfigHub,
@@ -41,22 +42,21 @@ use kytrix::app::services::{ROUTE_BINANCE, ROUTE_OKX, build_proxy_table};
 use kytrix_client::{
     auth::service::AuthClient,
     endpoints::{KytrixEndpoints, ROUTE_KEY_ACCOUNT, ROUTE_KEY_KYTRIX},
+    wire::schema::{
+        AccountIdentity as WireAccountIdentity, ClientFrame, ClientRequest,
+        LinkedIdentity as WireLinkedIdentity, NewsEvent as WireNewsEvent, NewsItem as WireNewsItem,
+        NewsKind as WireNewsKind, NewsSource as WireNewsSource, OAuthProvider as WireOAuthProvider,
+        PlanCode as WirePlanCode, PlanFeatures as WirePlanFeatures, PushEvent, ResponsePayload,
+        ServerFrame, SessionState as WireSessionState, XPostsBatch,
+    },
     ws::client::KytrixClient,
 };
 use kytrix_model::{
+    domains::NewsEvent,
     ports::{KytrixAuthService, KytrixDataSource},
-    session::{PlanCode, WalletKind},
+    session::{OAuthProvider, PlanCode},
 };
-use kytrix_proto as proto;
-use longbridge_proto::{
-    control::{AuthRequest, AuthResponse, Command as ControlCommand, Heartbeat},
-    quote::{
-        Command as QuoteCommand, MultiSecurityRequest, PushQuote, SecurityQuote,
-        SecurityQuoteResponse, SubscribeRequest, UserQuoteLevelDetail, UserQuoteProfileRequest,
-        UserQuoteProfileResponse,
-        user_quote_level_detail::{MarketPackageDetail, PackageDetail},
-    },
-};
+use longbridge_proto::{control::Command as ControlCommand, quote::Command as QuoteCommand};
 use market_model::{
     error::{MarketError, VenueLoadState},
     instrument::{InstrumentKind, InstrumentSelection, ListingKey},
@@ -81,7 +81,6 @@ use market_runtime::{
     ws_pool::{ReconnectPolicy, WsConnKey},
 };
 use parking_lot::Mutex;
-use prost::Message as _;
 use smol_str::{SmolStr, format_smolstr};
 use tempfile::TempDir;
 use tokio::{
@@ -1778,7 +1777,7 @@ struct LoopbackKytrixServer {
     http_addr: SocketAddr,
     ws_addr: SocketAddr,
     ws_connections: Arc<AtomicUsize>,
-    push_tx: broadcast::Sender<proto::ServerMessage>,
+    push_tx: broadcast::Sender<ServerFrame>,
     shutdown: CancellationToken,
 }
 
@@ -1789,7 +1788,7 @@ impl LoopbackKytrixServer {
         let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind kws");
         let ws_addr = ws_listener.local_addr().expect("kws addr");
         let ws_connections = Arc::new(AtomicUsize::new(0));
-        let (push_tx, _) = broadcast::channel::<proto::ServerMessage>(64);
+        let (push_tx, _) = broadcast::channel::<ServerFrame>(64);
         let token_seq = Arc::new(AtomicU64::new(1));
         let shutdown = CancellationToken::new();
 
@@ -1827,9 +1826,14 @@ impl LoopbackKytrixServer {
                                                             "refresh_token": format!("ref_{seq}"),
                                                             "scope": "realtime",
                                                             "kytrix_user_id": "11111111-2222-3333-4444-555555555555",
-                                                            "kytrix_wallet_kind": WalletKind::Ethereum,
-                                                            "kytrix_wallet_address": "0x0123456789abcdef0123456789abcdef01234567",
+                                                            "kytrix_display_name": "Loopback User",
                                                             "kytrix_plan_code": PlanCode::Pro,
+                                                            "kytrix_identities": [
+                                                                {
+                                                                    "provider": OAuthProvider::Google,
+                                                                    "display_handle": "loopback@example.com",
+                                                                }
+                                                            ],
                                                         });
                                                         let json = serde_json::to_vec(&payload).expect("token json");
                                                         Response::builder()
@@ -1888,7 +1892,12 @@ impl LoopbackKytrixServer {
                                             let shutdown = shutdown.clone();
                                             let inner_rt = inner_rt.clone();
                                             async move {
-                                                let Ok((resp, fut)) = yawc::WebSocket::upgrade(&mut req) else {
+                                                let has_v1 = req
+                                                    .headers()
+                                                    .get("sec-websocket-protocol")
+                                                    .and_then(|v| v.to_str().ok())
+                                                    .is_some_and(|v| v.split(',').any(|p| p.trim() == "kytrix.v1"));
+                                                let Ok((mut resp, fut)) = yawc::WebSocket::upgrade(&mut req) else {
                                                     return Ok::<_, hyper::Error>(
                                                         Response::builder()
                                                             .status(StatusCode::OK)
@@ -1896,6 +1905,12 @@ impl LoopbackKytrixServer {
                                                             .expect("kytrix ws probe ok"),
                                                     );
                                                 };
+                                                if has_v1 {
+                                                    resp.headers_mut().insert(
+                                                        "sec-websocket-protocol",
+                                                        http::HeaderValue::from_static("kytrix.v1"),
+                                                    );
+                                                }
                                                 ws_connections.fetch_add(1, Ordering::AcqRel);
                                                 let mut push_rx = push_tx.subscribe();
                                                 inner_rt.spawn(async move {
@@ -1903,14 +1918,46 @@ impl LoopbackKytrixServer {
                                                         return;
                                                     };
                                                     let mut stream = ws.into_streaming();
+                                                    let mut enc_buf = BitcodeBuffer::new();
+                                                    let mut dec_buf = BitcodeBuffer::new();
+                                                    let initial_session = ServerFrame::SessionState(WireSessionState {
+                                                        identity: WireAccountIdentity {
+                                                            user_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+                                                            display_name: "Loopback User".to_owned(),
+                                                            plan: WirePlanCode::Pro,
+                                                            identities: vec![WireLinkedIdentity {
+                                                                provider: WireOAuthProvider::Google,
+                                                                display_handle: Some("loopback@example.com".to_owned()),
+                                                            }],
+                                                        },
+                                                        features: WirePlanFeatures {
+                                                            news: true,
+                                                            crypto_etf: true,
+                                                            economic_calendar: true,
+                                                            fear_and_greed: true,
+                                                            pentagon_pizza_index: true,
+                                                            shipping_chokepoints: true,
+                                                            market_indices: 50,
+                                                            ethereum_wallet: 50,
+                                                            solana_wallet: 50,
+                                                            x_feed: 50,
+                                                        },
+                                                        next_change_at_ms: None,
+                                                        revision: 1,
+                                                    });
+                                                    let init_bytes = enc_buf.encode(&initial_session).to_vec();
+                                                    if stream.send(Frame::binary(init_bytes)).await.is_err() {
+                                                        return;
+                                                    }
                                                     loop {
                                                         tokio::select! {
                                                             biased;
                                                             _ = shutdown.cancelled() => break,
                                                             pushed = push_rx.recv() => {
                                                                 match pushed {
-                                                                    Ok(msg) => {
-                                                                        if stream.send(Frame::binary(msg.encode_to_vec())).await.is_err() {
+                                                                    Ok(frame) => {
+                                                                        let bytes = enc_buf.encode(&frame).to_vec();
+                                                                        if stream.send(Frame::binary(bytes)).await.is_err() {
                                                                             break;
                                                                         }
                                                                     }
@@ -1925,39 +1972,45 @@ impl LoopbackKytrixServer {
                                                                 match frame.opcode() {
                                                                     OpCode::Close => break,
                                                                     OpCode::Binary => {
-                                                                        let Ok(req) = proto::Request::decode(frame.into_payload().as_ref()) else {
+                                                                        let Ok(req) = dec_buf.decode::<ClientFrame>(frame.into_payload().as_ref()) else {
                                                                             break;
                                                                         };
                                                                         let payload = match req.request {
-                                                                            Some(proto::request::Request::SetSubscriptionsRequest(sub)) => {
-                                                                                proto::response::Response::SetSubscriptionsResponse(
-                                                                                    proto::SetSubscriptionsResponse { topics: sub.topics },
-                                                                                )
+                                                                            ClientRequest::SetSubscriptions { topics } => {
+                                                                                ResponsePayload::SubscriptionsAck {
+                                                                                    accepted: topics,
+                                                                                    rejected: Vec::new(),
+                                                                                }
                                                                             }
-                                                                            Some(proto::request::Request::ReauthenticateRequest(_)) => {
-                                                                                proto::response::Response::ReauthenticateResponse(
-                                                                                    proto::ReauthenticateResponse {},
-                                                                                )
+                                                                            ClientRequest::SearchXUsers { .. } => {
+                                                                                ResponsePayload::XUsers(Vec::new())
                                                                             }
-                                                                            _ => proto::response::Response::GetPentagonPizzaIndex(
-                                                                                proto::GetPentagonPizzaIndexResponse {
-                                                                                    pentagon_pizza_index: Some(proto::types::v1::PentagonPizzaIndex {
-                                                                                        defcon_level: 3,
-                                                                                        observed_at: 1_700_000_000_000,
-                                                                                        timestamp: 1_700_000_001_000,
-                                                                                    }),
-                                                                                },
-                                                                            ),
+                                                                            ClientRequest::GetXPosts { .. } => {
+                                                                                ResponsePayload::XPosts(XPostsBatch {
+                                                                                    posts: Vec::new(),
+                                                                                    profiles: Vec::new(),
+                                                                                })
+                                                                            }
+                                                                            ClientRequest::ListXSelections
+                                                                            | ClientRequest::AddXSelection { .. }
+                                                                            | ClientRequest::RemoveXSelection { .. } => {
+                                                                                ResponsePayload::XSelections(Vec::new())
+                                                                            }
+                                                                            ClientRequest::ListWalletSelections { .. }
+                                                                            | ClientRequest::AddWalletSelection { .. }
+                                                                            | ClientRequest::RemoveWalletSelection { .. } => {
+                                                                                ResponsePayload::WalletSelections(Vec::new())
+                                                                            }
+                                                                            ClientRequest::Reauthenticate { .. } => {
+                                                                                ResponsePayload::Ack
+                                                                            }
                                                                         };
-                                                                        let msg = proto::ServerMessage {
-                                                                            message: Some(proto::server_message::Message::Response(
-                                                                                proto::Response {
-                                                                                    id: req.id,
-                                                                                    response: Some(payload),
-                                                                                },
-                                                                            )),
+                                                                        let msg = ServerFrame::Response {
+                                                                            id: req.id,
+                                                                            result: Ok(payload),
                                                                         };
-                                                                        if stream.send(Frame::binary(msg.encode_to_vec())).await.is_err() {
+                                                                        let bytes = enc_buf.encode(&msg).to_vec();
+                                                                        if stream.send(Frame::binary(bytes)).await.is_err() {
                                                                             break;
                                                                         }
                                                                     }
@@ -1992,7 +2045,7 @@ impl LoopbackKytrixServer {
     fn endpoints(&self) -> KytrixEndpoints {
         KytrixEndpoints {
             account_origin: Url::parse(&format!("http://{}", self.http_addr)).expect("url"),
-            api_resource: Url::parse(&format!("http://{}/", self.http_addr)).expect("url"),
+            api_origin: Url::parse(&format!("http://{}/", self.http_addr)).expect("url"),
             ws_url: Url::parse(&format!("ws://{}/ws", self.ws_addr)).expect("url"),
         }
     }
@@ -2002,16 +2055,20 @@ impl LoopbackKytrixServer {
     }
 
     fn push_news(&self, content: &str) {
-        let _ = self.push_tx.send(proto::ServerMessage {
-            message: Some(proto::server_message::Message::Event(proto::Event {
-                event: Some(proto::event::Event::News(proto::types::v1::News {
-                    kind: proto::types::v1::NewsKind::Crypto as i32,
+        let _ = self
+            .push_tx
+            .send(ServerFrame::Push(PushEvent::News(WireNewsEvent::Item(
+                WireNewsItem {
+                    id: format!("news-{content}"),
+                    kind: WireNewsKind::Crypto,
+                    source: WireNewsSource::Telegram,
+                    channel: Some("loopback".to_owned()),
                     title: None,
                     content: content.to_owned(),
-                    timestamp: 1_700_000_000,
-                })),
-            })),
-        });
+                    url: None,
+                    published_at_ms: 1_700_000_000_000,
+                },
+            ))));
     }
 
     fn shutdown(&self) {
@@ -2045,13 +2102,160 @@ fn encode_lb_push(cmd: u8, body: &[u8]) -> Bytes {
     buf.freeze()
 }
 
+fn pb_varint(buf: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        buf.push(((v as u8) & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    buf.push(v as u8);
+}
+
+fn pb_varint_field(buf: &mut Vec<u8>, field: u32, v: u64) {
+    if v != 0 {
+        pb_varint(buf, u64::from(field << 3));
+        pb_varint(buf, v);
+    }
+}
+
+fn pb_bytes_field(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+    if !data.is_empty() {
+        pb_varint(buf, u64::from((field << 3) | 2));
+        pb_varint(buf, data.len() as u64);
+        buf.extend_from_slice(data);
+    }
+}
+
+fn pb_read_varint(bytes: &mut &[u8]) -> Option<u64> {
+    let mut out = 0u64;
+    let mut shift = 0u32;
+    while let Some((&b, rest)) = bytes.split_first() {
+        *bytes = rest;
+        out |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Some(out);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    None
+}
+
+fn pb_decode_repeated_strings(mut bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    while !bytes.is_empty() {
+        let Some(tag) = pb_read_varint(&mut bytes) else {
+            break;
+        };
+        match tag & 0x07 {
+            0 => {
+                if pb_read_varint(&mut bytes).is_none() {
+                    break;
+                }
+            }
+            2 => {
+                let Some(len) = pb_read_varint(&mut bytes) else {
+                    break;
+                };
+                let len = len as usize;
+                if bytes.len() < len {
+                    break;
+                }
+                let (chunk, rest) = bytes.split_at(len);
+                bytes = rest;
+                if (tag >> 3) == 1
+                    && let Ok(s) = std::str::from_utf8(chunk)
+                {
+                    out.push(s.to_owned());
+                }
+            }
+            1 => {
+                if bytes.len() < 8 {
+                    break;
+                }
+                bytes = &bytes[8..];
+            }
+            5 => {
+                if bytes.len() < 4 {
+                    break;
+                }
+                bytes = &bytes[4..];
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn encode_lb_auth_response() -> Vec<u8> {
+    let mut out = Vec::new();
+    pb_bytes_field(&mut out, 1, b"sess-lb");
+    pb_varint_field(&mut out, 2, 2_000_000_000);
+    pb_varint_field(&mut out, 3, 2);
+    pb_varint_field(&mut out, 4, 1);
+    out
+}
+
+fn encode_lb_quote_profile() -> Vec<u8> {
+    let mut pkg = Vec::new();
+    pb_bytes_field(&mut pkg, 1, b"US_BASIC");
+    pb_bytes_field(&mut pkg, 2, b"US Basic");
+    pb_bytes_field(&mut pkg, 4, b"US real-time");
+    pb_varint_field(&mut pkg, 5, 1_700_000_000);
+
+    let mut mkt_detail = Vec::new();
+    pb_bytes_field(&mut mkt_detail, 1, &pkg);
+
+    let mut map_entry = Vec::new();
+    pb_bytes_field(&mut map_entry, 1, b"US");
+    pb_bytes_field(&mut map_entry, 2, &mkt_detail);
+
+    let mut level_detail = Vec::new();
+    pb_bytes_field(&mut level_detail, 2, &map_entry);
+
+    let mut resp = Vec::new();
+    pb_varint_field(&mut resp, 1, 42);
+    pb_bytes_field(&mut resp, 2, b"US_LV1");
+    pb_varint_field(&mut resp, 3, 50);
+    pb_varint_field(&mut resp, 4, 500);
+    pb_bytes_field(&mut resp, 6, &level_detail);
+    resp
+}
+
+fn encode_lb_security_quote_response(symbols: &[String]) -> Vec<u8> {
+    let mut resp = Vec::new();
+    for symbol in symbols {
+        let mut q = Vec::new();
+        pb_bytes_field(&mut q, 1, symbol.as_bytes());
+        pb_bytes_field(&mut q, 2, b"150.00");
+        pb_bytes_field(&mut q, 3, b"149.00");
+        pb_bytes_field(&mut q, 4, b"149.50");
+        pb_bytes_field(&mut q, 5, b"151.00");
+        pb_bytes_field(&mut q, 6, b"149.00");
+        pb_varint_field(&mut q, 7, 1_784_125_800);
+        pb_varint_field(&mut q, 8, 1_000);
+        pb_bytes_field(&mut q, 9, b"150000");
+        pb_bytes_field(&mut resp, 1, &q);
+    }
+    resp
+}
+
+fn encode_lb_push_quote(symbol: &str, last_done: &str, timestamp: u64) -> Vec<u8> {
+    let mut q = Vec::new();
+    pb_bytes_field(&mut q, 1, symbol.as_bytes());
+    pb_bytes_field(&mut q, 3, last_done.as_bytes());
+    pb_varint_field(&mut q, 7, timestamp);
+    q
+}
+
 async fn spawn_longbridge_loopback(
     rt: Handle,
     cancel: CancellationToken,
 ) -> (
     LongbridgeEndpoints,
     Arc<AtomicU32>,
-    broadcast::Sender<PushQuote>,
+    broadcast::Sender<Vec<u8>>,
 ) {
     let http_listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -2060,7 +2264,7 @@ async fn spawn_longbridge_loopback(
     let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind lb ws");
     let ws_addr = ws_listener.local_addr().expect("lb ws addr");
     let connect_count = Arc::new(AtomicU32::new(0));
-    let (push_tx, _) = broadcast::channel::<PushQuote>(32);
+    let (push_tx, _) = broadcast::channel::<Vec<u8>>(32);
 
     {
         let cancel = cancel.clone();
@@ -2162,7 +2366,7 @@ async fn spawn_longbridge_loopback(
                                                     if let Ok(pq) = pushed {
                                                         let frame = encode_lb_push(
                                                             QuoteCommand::PushQuoteData as u8,
-                                                            &pq.encode_to_vec(),
+                                                            &pq,
                                                         );
                                                         if ws.send(Frame::binary(frame)).await.is_err() {
                                                             break;
@@ -2186,90 +2390,38 @@ async fn spawn_longbridge_loopback(
                                                     };
                                                     match cmd {
                                                         x if x == ControlCommand::CmdHeartbeat as u8 => {
-                                                            let _ = Heartbeat::decode(body);
                                                             let ack = encode_lb_response(cmd, req_id, 0, &[]);
                                                             let _ = ws.send(Frame::binary(ack)).await;
                                                         }
                                                         x if x == ControlCommand::CmdAuth as u8 => {
-                                                            let _ = AuthRequest::decode(body);
-                                                            let out = AuthResponse {
-                                                                session_id: "sess-lb".to_owned(),
-                                                                expires: 2_000_000_000,
-                                                                limit: 2,
-                                                                online: 1,
-                                                            };
                                                             let resp = encode_lb_response(
                                                                 cmd,
                                                                 req_id,
                                                                 0,
-                                                                &out.encode_to_vec(),
+                                                                &encode_lb_auth_response(),
                                                             );
                                                             let _ = ws.send(Frame::binary(resp)).await;
                                                         }
                                                         x if x == QuoteCommand::QueryUserQuoteProfile as u8 => {
-                                                            let _ = UserQuoteProfileRequest::decode(body);
-                                                            let mut by_market_code = std::collections::HashMap::new();
-                                                            by_market_code.insert(
-                                                                "US".to_owned(),
-                                                                MarketPackageDetail {
-                                                                    packages: vec![PackageDetail {
-                                                                        key: "US_BASIC".to_owned(),
-                                                                        name: "US Basic".to_owned(),
-                                                                        description: "US real-time".to_owned(),
-                                                                        start: 1_700_000_000,
-                                                                        end: 0,
-                                                                    }],
-                                                                    warning_msg: String::new(),
-                                                                },
-                                                            );
-                                                            let prof = UserQuoteProfileResponse {
-                                                                member_id: 42,
-                                                                quote_level: "US_LV1".to_owned(),
-                                                                subscribe_limit: 50,
-                                                                history_candlestick_limit: 500,
-                                                                rate_limit: Vec::new(),
-                                                                quote_level_detail: Some(UserQuoteLevelDetail {
-                                                                    by_package_key: std::collections::HashMap::new(),
-                                                                    by_market_code,
-                                                                }),
-                                                            };
                                                             let resp = encode_lb_response(
                                                                 cmd,
                                                                 req_id,
                                                                 0,
-                                                                &prof.encode_to_vec(),
+                                                                &encode_lb_quote_profile(),
                                                             );
                                                             let _ = ws.send(Frame::binary(resp)).await;
                                                         }
                                                         x if x == QuoteCommand::QuerySecurityQuote as u8 => {
-                                                            let req = MultiSecurityRequest::decode(body).expect("sec req");
-                                                            let quotes = req
-                                                                .symbol
-                                                                .into_iter()
-                                                                .map(|symbol| SecurityQuote {
-                                                                    symbol,
-                                                                    last_done: "150.00".to_owned(),
-                                                                    prev_close: "149.00".to_owned(),
-                                                                    open: "149.50".to_owned(),
-                                                                    high: "151.00".to_owned(),
-                                                                    low: "149.00".to_owned(),
-                                                                    timestamp: 1_784_125_800,
-                                                                    volume: 1000,
-                                                                    turnover: "150000".to_owned(),
-                                                                    ..SecurityQuote::default()
-                                                                })
-                                                                .collect();
-                                                            let out = SecurityQuoteResponse { secu_quote: quotes };
+                                                            let symbols = pb_decode_repeated_strings(&body);
                                                             let resp = encode_lb_response(
                                                                 cmd,
                                                                 req_id,
                                                                 0,
-                                                                &out.encode_to_vec(),
+                                                                &encode_lb_security_quote_response(&symbols),
                                                             );
                                                             let _ = ws.send(Frame::binary(resp)).await;
                                                         }
                                                         x if x == QuoteCommand::Subscribe as u8 => {
-                                                            let _ = SubscribeRequest::decode(body);
                                                             let resp = encode_lb_response(cmd, req_id, 0, &[]);
                                                             let _ = ws.send(Frame::binary(resp)).await;
                                                         }
@@ -2785,13 +2937,11 @@ fn kytrix_proxy_and_venue_isolation_zero_collateral_invariants() {
             "okx:alive:1"
         );
         kytrix_srv.push_news("kytrix:alive:1");
-        assert_eq!(next_stream_item(&mut kytrix_news).await.content.as_str(), "kytrix:alive:1");
-        let _ = lb_push_tx.send(PushQuote {
-            symbol: "AAPL.US".to_owned(),
-            last_done: "155.00".to_owned(),
-            timestamp: 1_784_125_810,
-            ..PushQuote::default()
-        });
+        match next_stream_item(&mut kytrix_news).await {
+            NewsEvent::Item(item) => assert_eq!(item.content.as_str(), "kytrix:alive:1"),
+            other => panic!("expected NewsEvent::Item, got {other:?}"),
+        }
+        let _ = lb_push_tx.send(encode_lb_push_quote("AAPL.US", "155.00", 1_784_125_810));
         assert_eq!(
             next_stream_item(&mut lb_ticker).await.last,
             parse_decimal("155.00").expect("dec")
@@ -2999,10 +3149,10 @@ fn kytrix_proxy_and_venue_isolation_zero_collateral_invariants() {
         assert!(!bn_perp_ws_3.is_closed());
         assert_eq!(kytrix_srv.ws_connection_count(), 1);
         kytrix_srv.push_news("kytrix:alive:final");
-        assert_eq!(
-            next_stream_item(&mut kytrix_news).await.content.as_str(),
-            "kytrix:alive:final"
-        );
+        match next_stream_item(&mut kytrix_news).await {
+            NewsEvent::Item(item) => assert_eq!(item.content.as_str(), "kytrix:alive:final"),
+            other => panic!("expected NewsEvent::Item, got {other:?}"),
+        }
 
         kytrix_client.shutdown();
         market_hub.disconnect(VenueId::Binance).await;

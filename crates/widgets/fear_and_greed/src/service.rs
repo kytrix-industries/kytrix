@@ -1,41 +1,31 @@
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
-use kytrix_model::ports::KytrixDataSource;
-use tokio::{runtime::Handle, sync::mpsc, time::Instant as TokioInstant};
+use data_core::stream::{StreamCloseReason, StreamEvent, StreamState};
+use kytrix_model::{ports::KytrixDataSource, session::SessionEntitlements};
+use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::CancellationToken;
 use ui::runtime::types::Dispatcher;
 use widget::async_bridge::{ChannelSender, StreamScope, WidgetChannel};
 
-use crate::model::{FearAndGreedError, FearAndGreedSnapshot, REFRESH_INTERVAL};
+use crate::model::{FearAndGreedError, FearAndGreedSnapshot};
 
 const STREAM_EVENT_CAPACITY: usize = 32;
-const COMMAND_CAPACITY: usize = 4;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FearAndGreedStreamEvent {
-    Fetching,
-    Loaded {
-        snapshot: Arc<FearAndGreedSnapshot>,
-        next_refresh_at: Instant,
-    },
-    Failed {
-        error: FearAndGreedError,
-    },
+    Connecting,
+    Active,
+    Loaded(Arc<FearAndGreedSnapshot>),
+    Failed(FearAndGreedError),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StreamCommand {
-    Refresh,
-}
-
-pub struct FearAndGreedPollService {
+pub struct FearAndGreedStreamService {
     data_source: Arc<dyn KytrixDataSource>,
     scope: StreamScope<()>,
-    channel: WidgetChannel<FearAndGreedStreamEvent>,
-    commands: Option<mpsc::Sender<StreamCommand>>,
+    channel: WidgetChannel<FearAndGreedStreamEvent, (), ()>,
 }
 
-impl FearAndGreedPollService {
+impl FearAndGreedStreamService {
     pub fn new(
         data_source: Arc<dyn KytrixDataSource>,
         runtime: Handle,
@@ -45,38 +35,21 @@ impl FearAndGreedPollService {
             data_source,
             scope: StreamScope::new(runtime),
             channel: WidgetChannel::new(STREAM_EVENT_CAPACITY, dispatcher),
-            commands: None,
         }
     }
 
-    pub fn start(&mut self, initial_deadline: Option<Instant>) {
+    pub fn start(&mut self) {
         self.stop();
         let epoch = self.channel.advance_epoch();
         let sender = self.channel.sender_for_epoch(epoch);
-        let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CAPACITY);
-        self.commands = Some(cmd_tx);
         let data_source = Arc::clone(&self.data_source);
         self.scope
             .start_or_replace((), move |_epoch, token| async move {
-                run_poll_loop(data_source, cmd_rx, sender, token, initial_deadline).await;
+                run_stream_loop(data_source, sender, token).await;
             });
     }
 
-    pub fn request_refresh(&mut self) -> bool {
-        if let Some(tx) = &self.commands
-            && tx.try_send(StreamCommand::Refresh).is_ok()
-        {
-            return true;
-        }
-        false
-    }
-
-    pub fn is_running(&mut self) -> bool {
-        self.scope.is_active(&())
-    }
-
     pub fn stop(&mut self) {
-        self.commands = None;
         self.scope.stop_all();
         let _ = self.channel.advance_epoch();
     }
@@ -90,125 +63,175 @@ impl FearAndGreedPollService {
     }
 }
 
-async fn run_poll_loop(
-    data_source: Arc<dyn KytrixDataSource>,
-    mut commands: mpsc::Receiver<StreamCommand>,
-    sender: ChannelSender<FearAndGreedStreamEvent>,
-    token: CancellationToken,
-    initial_deadline: Option<Instant>,
-) {
-    let mut next_refresh: Option<Instant> = initial_deadline.filter(|&d| d > Instant::now());
+fn entitlement_allowed(rx: &watch::Receiver<Option<SessionEntitlements>>) -> bool {
+    rx.borrow()
+        .as_ref()
+        .is_none_or(|ent| ent.features.fear_and_greed)
+}
 
-    if next_refresh.is_none() {
-        match run_fetch_round(data_source.as_ref(), &sender, &token).await {
-            FetchRoundOutcome::Scheduled(deadline) => next_refresh = Some(deadline),
-            FetchRoundOutcome::WaitingForRetry => next_refresh = None,
-            FetchRoundOutcome::Cancelled => return,
-        }
-    }
+async fn run_stream_loop(
+    data_source: Arc<dyn KytrixDataSource>,
+    sender: ChannelSender<FearAndGreedStreamEvent, (), ()>,
+    token: CancellationToken,
+) {
+    let mut ent_rx = data_source.subscribe_entitlements();
 
     loop {
-        let should_fetch = if let Some(deadline) = next_refresh {
-            let now = Instant::now();
-            if now >= deadline {
-                true
-            } else {
-                let refresh_at = TokioInstant::now() + deadline.saturating_duration_since(now);
+        if !entitlement_allowed(&ent_rx) {
+            if sender
+                .send_event(FearAndGreedStreamEvent::Failed(
+                    FearAndGreedError::EntitlementRequired,
+                ))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            loop {
                 tokio::select! {
                     biased;
                     () = token.cancelled() => return,
-                    command = commands.recv() => match command {
-                        Some(StreamCommand::Refresh) => {
-                            while commands.try_recv().is_ok() {}
-                            true
+                    changed = ent_rx.changed() => {
+                        if changed.is_err() {
+                            return;
                         }
-                        None => return,
-                    },
-                    () = tokio::time::sleep_until(refresh_at) => true,
+                        if entitlement_allowed(&ent_rx) {
+                            break;
+                        }
+                    }
                 }
             }
-        } else {
-            tokio::select! {
-                biased;
-                () = token.cancelled() => return,
-                command = commands.recv() => match command {
-                    Some(StreamCommand::Refresh) => {
-                        while commands.try_recv().is_ok() {}
-                        true
-                    }
-                    None => return,
-                },
+        }
+
+        if sender
+            .send_event(FearAndGreedStreamEvent::Connecting)
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        let setup = tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            result = data_source.subscribe_fear_and_greed() => result,
+        };
+
+        let mut stream = match setup {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = sender
+                    .send_event(FearAndGreedStreamEvent::Failed(FearAndGreedError::from(
+                        error,
+                    )))
+                    .await;
+                return;
             }
         };
 
-        if should_fetch {
-            match run_fetch_round(data_source.as_ref(), &sender, &token).await {
-                FetchRoundOutcome::Scheduled(deadline) => next_refresh = Some(deadline),
-                FetchRoundOutcome::WaitingForRetry => next_refresh = None,
-                FetchRoundOutcome::Cancelled => return,
+        if !entitlement_allowed(&ent_rx) {
+            continue;
+        }
+
+        let mut published_active = false;
+        if !handle_stream_state(stream.state(), &sender, &mut published_active).await {
+            return;
+        }
+
+        loop {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => return,
+                changed = ent_rx.changed() => {
+                    if changed.is_ok() && !entitlement_allowed(&ent_rx) {
+                        break;
+                    }
+                }
+                event = stream.recv() => {
+                    match event {
+                        None => {
+                            let reason = match stream.state() {
+                                StreamState::Closed(reason) => reason,
+                                _ => StreamCloseReason::Disconnected,
+                            };
+                            let _ = sender
+                                .send_event(FearAndGreedStreamEvent::Failed(
+                                    FearAndGreedError::from(reason),
+                                ))
+                                .await;
+                            return;
+                        }
+                        Some(StreamEvent::Status(state)) => {
+                            if !handle_stream_state(state, &sender, &mut published_active).await {
+                                return;
+                            }
+                        }
+                        Some(StreamEvent::GapDetected) => {
+                            break;
+                        }
+                        Some(StreamEvent::Item(raw)) => {
+                            match FearAndGreedSnapshot::from_model(raw) {
+                                Ok(parsed) => {
+                                    if sender
+                                        .send_event(FearAndGreedStreamEvent::Loaded(Arc::new(
+                                            parsed,
+                                        )))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                Err(err) => {
+                                    if sender
+                                        .send_event(FearAndGreedStreamEvent::Failed(
+                                            FearAndGreedError::Data(err),
+                                        ))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-enum FetchRoundOutcome {
-    Scheduled(Instant),
-    WaitingForRetry,
-    Cancelled,
-}
-
-async fn run_fetch_round(
-    data_source: &dyn KytrixDataSource,
-    sender: &ChannelSender<FearAndGreedStreamEvent>,
-    token: &CancellationToken,
-) -> FetchRoundOutcome {
-    if sender
-        .send_event(FearAndGreedStreamEvent::Fetching)
-        .await
-        .is_err()
-    {
-        return FetchRoundOutcome::Cancelled;
-    }
-
-    let response = tokio::select! {
-        biased;
-        () = token.cancelled() => return FetchRoundOutcome::Cancelled,
-        response = data_source.fetch_fear_and_greed() => response,
-    };
-
-    let snapshot = match response {
-        Ok(index) => match FearAndGreedSnapshot::from_model(index) {
-            Ok(snapshot) => Arc::new(snapshot),
-            Err(error) => {
-                let _ = sender
-                    .send_event(FearAndGreedStreamEvent::Failed {
-                        error: FearAndGreedError::Data(error),
-                    })
-                    .await;
-                return FetchRoundOutcome::WaitingForRetry;
+async fn handle_stream_state(
+    state: StreamState,
+    sender: &ChannelSender<FearAndGreedStreamEvent, (), ()>,
+    published_active: &mut bool,
+) -> bool {
+    match state {
+        StreamState::Connecting | StreamState::Reconnecting { .. } | StreamState::Resyncing => {
+            *published_active = false;
+            sender
+                .send_event(FearAndGreedStreamEvent::Connecting)
+                .await
+                .is_ok()
+        }
+        StreamState::Live => {
+            if !*published_active {
+                *published_active = true;
+                return sender
+                    .send_event(FearAndGreedStreamEvent::Active)
+                    .await
+                    .is_ok();
             }
-        },
-        Err(error) => {
+            true
+        }
+        StreamState::Closed(reason) => {
             let _ = sender
-                .send_event(FearAndGreedStreamEvent::Failed {
-                    error: FearAndGreedError::from(error),
-                })
+                .send_event(FearAndGreedStreamEvent::Failed(FearAndGreedError::from(
+                    reason,
+                )))
                 .await;
-            return FetchRoundOutcome::WaitingForRetry;
+            false
         }
-    };
-
-    let next_refresh_at = Instant::now() + REFRESH_INTERVAL;
-    if sender
-        .send_event(FearAndGreedStreamEvent::Loaded {
-            snapshot,
-            next_refresh_at,
-        })
-        .await
-        .is_err()
-    {
-        return FetchRoundOutcome::Cancelled;
     }
-
-    FetchRoundOutcome::Scheduled(next_refresh_at)
 }

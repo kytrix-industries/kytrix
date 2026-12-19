@@ -60,6 +60,7 @@ pub struct ShippingChokepointsWidget {
     hover_card: Option<NodeId>,
     dragging: bool,
     last_pointer: Option<LogicalPoint>,
+    shipping_entitled: Option<bool>,
     error: Option<ChokepointError>,
     subscribed: bool,
     status_dirty: bool,
@@ -164,6 +165,7 @@ impl ShippingChokepointsWidget {
         self.subscribed = false;
 
         if self.account_id.is_none() {
+            self.shipping_entitled = None;
             self.clear_vessels();
             self.status_dirty = true;
             self.toolbar_dirty = true;
@@ -191,6 +193,18 @@ impl ShippingChokepointsWidget {
 
         let has_initial_state = self.store.has_state();
         if let Some(service) = self.service.as_mut() {
+            service.start_entitlements_watch();
+            self.shipping_entitled = service.current_entitled();
+            if self.shipping_entitled == Some(false) {
+                service.stop_stream();
+                self.clear_vessels();
+                self.error = Some(ChokepointError::EntitlementRequired);
+                self.status_dirty = true;
+                self.toolbar_dirty = true;
+                self.labels_dirty = true;
+                self.hud_dirty = true;
+                return;
+            }
             service.start(has_initial_state);
         }
 
@@ -202,10 +216,31 @@ impl ShippingChokepointsWidget {
     }
 
     fn drain_service_events(&mut self) {
-        let Some(service) = self.service.as_mut() else {
+        let Some(mut service) = self.service.take() else {
             return;
         };
+        let entitlement_updates = service.drain_entitlements();
+        for entitled in entitlement_updates {
+            let prev = self.shipping_entitled.replace(entitled);
+            if !entitled {
+                service.stop_stream();
+                self.subscribed = false;
+                self.clear_vessels();
+                self.error = Some(ChokepointError::EntitlementRequired);
+                self.status_dirty = true;
+                self.toolbar_dirty = true;
+            } else if prev == Some(false) {
+                self.error = None;
+                self.subscribed = false;
+                let has_initial_state = self.store.has_state();
+                service.start(has_initial_state);
+                self.status_dirty = true;
+                self.toolbar_dirty = true;
+            }
+        }
+
         let events = service.drain_events();
+        self.service = Some(service);
         for event in events {
             match event {
                 ChokepointStreamEvent::Subscribed => {
@@ -607,6 +642,7 @@ impl Widget for ShippingChokepointsWidget {
             hover_card: None,
             dragging: false,
             last_pointer: None,
+            shipping_entitled: None,
             error: None,
             subscribed: false,
             status_dirty: true,

@@ -23,7 +23,7 @@ use crate::{
         MarketIndicesError, MarketIndicesWarm, SelectedMarketIndex, empty_selection_notice,
         logged_out_notice, normalize_selection, reconcile_selection,
     },
-    service::{ManifestSlot, MarketIndicesService, QuoteStreamEvent},
+    service::{CatalogStreamEvent, MarketIndicesService, QuoteStreamEvent},
     ui::{
         BodyHandle, BodyRenderState, UiAction, UiActionQueue, clear_children_and_layout_cache,
         render_body, render_toolbar,
@@ -43,6 +43,7 @@ pub struct MarketIndicesWidget {
     last_language: Locale,
     last_viewport_size: (u32, u32),
     catalog: Option<MarketIndicesCatalog>,
+    catalog_error: Option<MarketIndicesError>,
     session_limit: Option<u32>,
     quotes: AHashMap<MarketIndexTopic, MarketIndexQuote>,
     pending_flashes: AHashMap<MarketIndexTopic, MarketIndexDirection>,
@@ -113,9 +114,10 @@ impl MarketIndicesWidget {
     fn start_for_current_state(&mut self, ctx: &mut WidgetContext<'_>, preserve_quotes: bool) {
         if let Some(service) = self.service.as_mut() {
             service.stop_quotes();
-            service.cancel_manifest(ManifestSlot::Reconcile);
+            service.stop_catalog();
         }
         self.error = None;
+        self.catalog_error = None;
         self.stream_active = false;
         self.pending_flashes.clear();
         if !preserve_quotes {
@@ -153,8 +155,8 @@ impl MarketIndicesWidget {
             if let Some(limit) = service.current_session_limit() {
                 self.session_limit = Some(limit);
             }
-            if !self.config.selection().is_empty() {
-                service.fetch_manifest(ManifestSlot::Reconcile);
+            if !self.config.selection().is_empty() || self.selector.is_some() {
+                service.start_catalog();
             }
         }
 
@@ -200,7 +202,7 @@ impl MarketIndicesWidget {
         };
 
         let limits = service.drain_session_limits();
-        let manifest_results = service.drain_manifest_results();
+        let catalog_events = service.drain_catalog_events();
         let quote_events = service.drain_quote_events();
         let latest_quotes = service.take_latest_quotes();
 
@@ -213,13 +215,17 @@ impl MarketIndicesWidget {
             }
         }
 
-        for completion in manifest_results {
-            match completion.slot {
-                ManifestSlot::Reconcile => {
-                    self.handle_reconcile_manifest(completion.result, ctx);
+        for event in catalog_events {
+            match event {
+                CatalogStreamEvent::Connecting => {}
+                CatalogStreamEvent::Active => {
+                    self.catalog_error = None;
                 }
-                ManifestSlot::Selector => {
-                    self.handle_selector_manifest(completion.result);
+                CatalogStreamEvent::Catalog { catalog, limit } => {
+                    self.handle_catalog_update(catalog, limit, ctx);
+                }
+                CatalogStreamEvent::Failed(error) => {
+                    self.handle_catalog_error(error);
                 }
             }
         }
@@ -263,8 +269,8 @@ impl MarketIndicesWidget {
                     if previous.timestamp > quote.timestamp || *previous == quote {
                         continue;
                     }
-                    if quote.latest != previous.latest {
-                        let direction = if quote.latest > previous.latest {
+                    if quote.last_price != previous.last_price {
+                        let direction = if quote.last_price > previous.last_price {
                             MarketIndexDirection::Up
                         } else {
                             MarketIndexDirection::Down
@@ -282,81 +288,82 @@ impl MarketIndicesWidget {
         }
     }
 
-    fn handle_reconcile_manifest(
+    fn handle_catalog_update(
         &mut self,
-        result: Result<crate::service::ManifestPayload, MarketIndicesError>,
+        catalog: MarketIndicesCatalog,
+        limit: Option<u32>,
         ctx: &mut WidgetContext<'_>,
     ) {
         if self.account_id.is_none() {
             return;
         }
-        match result {
-            Ok(payload) => {
-                if payload.limit.is_some() {
-                    self.session_limit = payload.limit;
-                    if let Some(selector) = self.selector.as_mut() {
-                        selector.update_limit(payload.limit);
-                    }
-                }
-                let (reconciled, changed) =
-                    reconcile_selection(self.config.selection(), &payload.catalog);
-                self.catalog = Some(payload.catalog);
-                if changed {
-                    self.config.set_selection(reconciled);
-                    self.quotes.retain(|topic, _| {
-                        self.config
-                            .selection()
-                            .iter()
-                            .any(|selected| &selected.topic == topic)
-                    });
-                    ctx.mark_config_dirty();
-                    self.scroll_y = 0.0;
-                    self.body_dirty = true;
-                }
-                if self.config.selection().is_empty() {
-                    if let Some(service) = self.service.as_mut() {
-                        service.stop_quotes();
-                    }
-                    self.stream_active = false;
-                    self.error = None;
-                    self.status_dirty = true;
-                } else {
-                    self.start_quote_stream_only(ctx);
-                }
+        self.catalog_error = None;
+        if limit.is_some() {
+            self.session_limit = limit;
+            if let Some(selector) = self.selector.as_mut() {
+                selector.update_limit(limit);
             }
-            Err(error) => {
-                if error.is_entitlement_required() {
-                    self.quotes.clear();
-                    self.catalog = None;
-                    self.stream_active = false;
-                    self.body_dirty = true;
-                }
-                self.error = Some(error);
-                self.status_dirty = true;
+        }
+        let catalog_changed = self.catalog.as_ref() != Some(&catalog);
+        let (reconciled, selection_changed) =
+            reconcile_selection(self.config.selection(), &catalog);
+        self.catalog = Some(catalog.clone());
+
+        if let Some(selector) = self.selector.as_mut()
+            && (!selector.is_ready() || catalog_changed)
+        {
+            selector.accept_catalog(catalog, self.session_limit);
+        }
+
+        if selection_changed {
+            self.config.set_selection(reconciled);
+            self.quotes.retain(|topic, _| {
+                self.config
+                    .selection()
+                    .iter()
+                    .any(|selected| &selected.topic == topic)
+            });
+            ctx.mark_config_dirty();
+            self.scroll_y = 0.0;
+            self.body_dirty = true;
+        } else if catalog_changed && !self.config.selection().is_empty() {
+            self.body_dirty = true;
+        }
+
+        if self.config.selection().is_empty() {
+            if let Some(service) = self.service.as_mut() {
+                service.stop_quotes();
+            }
+            self.stream_active = false;
+            self.error = None;
+            self.status_dirty = true;
+        } else {
+            let quotes_running = self
+                .service
+                .as_mut()
+                .is_some_and(MarketIndicesService::is_quotes_active);
+            if selection_changed || !quotes_running {
+                self.start_quote_stream_only(ctx);
             }
         }
     }
 
-    fn handle_selector_manifest(
-        &mut self,
-        result: Result<crate::service::ManifestPayload, MarketIndicesError>,
-    ) {
-        match result {
-            Ok(payload) => {
-                if payload.limit.is_some() {
-                    self.session_limit = payload.limit;
-                }
-                self.catalog = Some(payload.catalog.clone());
-                if let Some(selector) = self.selector.as_mut() {
-                    selector.accept_catalog(payload.catalog, self.session_limit);
-                }
-            }
-            Err(error) => {
-                if let Some(selector) = self.selector.as_mut() {
-                    selector.fail(error);
-                }
-            }
+    fn handle_catalog_error(&mut self, error: MarketIndicesError) {
+        self.catalog_error = Some(error.clone());
+        if let Some(selector) = self.selector.as_mut() {
+            selector.fail(error.clone());
         }
+        if self.config.selection().is_empty() {
+            return;
+        }
+        if error.is_entitlement_required() {
+            self.quotes.clear();
+            self.catalog = None;
+            self.stream_active = false;
+            self.body_dirty = true;
+        }
+        self.error = Some(error);
+        self.status_dirty = true;
     }
 
     fn process_actions(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -435,18 +442,37 @@ impl MarketIndicesWidget {
             if let Some(limit) = service.current_session_limit() {
                 self.session_limit = Some(limit);
             }
-            service.fetch_manifest(ManifestSlot::Selector);
         }
-        self.selector = Some(IndexSelector::new(
+        let mut selector = IndexSelector::new(
             self.config.selection(),
             self.session_limit,
             service_available,
-        ));
+        );
+        if service_available {
+            let catalog_active = self
+                .service
+                .as_mut()
+                .is_some_and(MarketIndicesService::is_catalog_active);
+            if catalog_active
+                && self.catalog_error.is_none()
+                && let Some(catalog) = self.catalog.clone()
+            {
+                selector.accept_catalog(catalog, self.session_limit);
+            } else {
+                self.catalog_error = None;
+                if let Some(service) = self.service.as_mut() {
+                    service.start_catalog();
+                }
+            }
+        }
+        self.selector = Some(selector);
     }
 
     fn close_selector(&mut self, ctx: &mut WidgetContext<'_>) {
-        if let Some(service) = self.service.as_mut() {
-            service.cancel_manifest(ManifestSlot::Selector);
+        if self.config.selection().is_empty()
+            && let Some(service) = self.service.as_mut()
+        {
+            service.stop_catalog();
         }
         if let Some(mut selector) = self.selector.take() {
             selector.close(&mut ctx.ui);
@@ -475,6 +501,7 @@ impl MarketIndicesWidget {
             }
             return;
         }
+        self.catalog_error = None;
         if let Some(selector) = self.selector.as_mut() {
             selector.begin_reload();
         }
@@ -483,7 +510,7 @@ impl MarketIndicesWidget {
             if let Some(limit) = service.current_session_limit() {
                 self.session_limit = Some(limit);
             }
-            service.fetch_manifest(ManifestSlot::Selector);
+            service.start_catalog();
         }
     }
 
@@ -508,6 +535,13 @@ impl MarketIndicesWidget {
         });
         self.scroll_y = 0.0;
         ctx.mark_config_dirty();
+        if !self.config.selection().is_empty()
+            && self.ensure_service(ctx)
+            && let Some(service) = self.service.as_mut()
+            && !service.is_catalog_active()
+        {
+            service.start_catalog();
+        }
         self.start_quote_stream_only(ctx);
     }
 
@@ -557,6 +591,7 @@ impl MarketIndicesWidget {
         if self.body_dirty {
             let mut body_state = BodyRenderState {
                 selection: self.config.selection(),
+                catalog: self.catalog.as_ref(),
                 quotes: &self.quotes,
                 mode: self.config.mode(),
                 scroll_y: &mut self.scroll_y,
@@ -632,6 +667,7 @@ impl Widget for MarketIndicesWidget {
             last_language,
             last_viewport_size: (0, 0),
             catalog,
+            catalog_error: None,
             session_limit,
             quotes,
             pending_flashes: AHashMap::new(),

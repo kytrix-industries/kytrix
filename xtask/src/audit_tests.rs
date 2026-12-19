@@ -35,7 +35,7 @@ fn minimal_clean_workspace() -> TempDir {
 }
 
 #[test]
-fn clean_workspace_passes_all_fourteen_checks() {
+fn clean_workspace_passes_all_fifteen_checks() {
     let dir = minimal_clean_workspace();
     audit::run(dir.path()).expect("clean workspace passes audit");
 }
@@ -744,4 +744,181 @@ fn font_pipeline_invariants_rejects_all_four_sub_rules() {
 
     let err = audit::run(dir.path()).expect_err("all 4 font pipeline sub-rules must fail");
     assert!(matches!(err, AuditError::Violations { violations: 13 }));
+}
+
+#[test]
+fn kytrix_protocol_alignment_allows_longbridge_prost_and_skips_tests() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/ui\", \"crates/widget\"]\n[workspace.dependencies]\nbitcode = \"0.6.9\"\nprost = \"0.14.5\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/venues/longbridge/Cargo.toml",
+        "[package]\nname = \"venue_longbridge\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nprost = { workspace = true }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/venues/longbridge/src/lib.rs",
+        "use prost::Message;\npub fn ok() { let _ = Message::encoded_len; }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_client/Cargo.toml",
+        "[package]\nname = \"kytrix_client\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nbitcode = \"0.6.9\"\nproptest = \"1.0\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_client/src/endpoints.rs",
+        concat!(
+            "pub fn dashboard_url(code: &str) -> String {\n",
+            "    format!(\"https://account.kytrix.xyz/account#{code}\")\n",
+            "}\n",
+            "pub fn authorize_url() -> &'static str { \"https://account.kytrix.xyz/oauth/authorize?client_id=desktop\" }\n",
+            "pub fn note() -> &'static str { \"missing resource\" }\n",
+            "#[cfg(test)]\n",
+            "fn test_only_legacy() {\n",
+            "    let _ = \"/dashboard#abc\";\n",
+            "    let _ = (\"resource\", \"x\");\n",
+            "    let _ = WalletKind;\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_client/src/endpoints_tests.rs",
+        "pub fn test_helper() { let _ = \"/dashboard#\"; let _ = (\"resource\", \"x\"); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_model/Cargo.toml",
+        "[package]\nname = \"kytrix_model\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_model/src/lib.rs",
+        "pub fn ok() {}\n#[cfg(test)]\nmod kytrix_model_tests;\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_model/src/kytrix_model_tests.rs",
+        "pub fn legacy_in_test() { let _ = \"error.kytrix.financial_index_topic_limit\"; }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/foundation/i18n_locales/Cargo.toml",
+        "[package]\nname = \"i18n_locales\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/foundation/i18n_locales/tests/locale_parity.rs",
+        "#[test]\nfn parity() { let _ = \"error.kytrix.financial_index_topic_limit\"; }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widgets/perpetual_metrics/src/sync.rs",
+        "pub const REFRESH_INTERVAL: u64 = 60;\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widgets/crypto_etf/src/crypto_etf_tests.rs",
+        "pub const REFRESH_INTERVAL: u64 = 1;\n",
+    );
+
+    audit::run(dir.path()).expect("longbridge prost, non-push widget, and test code pass");
+}
+
+#[test]
+fn kytrix_protocol_alignment_rejects_legacy_crates_symbols_endpoints_and_polling() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/ui\", \"crates/widget\"]\n[workspace.dependencies]\nkytrix_proto = { path = \"crates/kytrix_proto\" }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widget/Cargo.toml",
+        "[package]\nname = \"widget\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nkytrix_proto = { workspace = true }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_client/Cargo.toml",
+        "[package]\nname = \"kytrix_client\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nprost = { workspace = true }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_client/src/endpoints.rs",
+        concat!(
+            "pub fn bad() {\n",
+            "    let _ = \"https://account.kytrix.xyz/dashboard#code\";\n",
+            "    let _ = (\"resource\", \"api\");\n",
+            "    q.append_pair(\"resource\", \"api\");\n",
+            "    let _ = format!(\"resource={}\", \"api\");\n",
+            "    let _ = \"grant_type=refresh_token&resource=api\";\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_model/Cargo.toml",
+        "[package]\nname = \"kytrix_model\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_model/src/lib.rs",
+        concat!(
+            "use prost::Message;\n",
+            "pub enum WalletKind { Eth }\n",
+            "pub enum AccountWalletKind { Eth }\n",
+            "pub enum ShellAction { CopyWalletAddress }\n",
+            "pub enum KytrixError { TopicLimitExceeded }\n",
+            "pub fn err_key() -> &'static str { \"error.kytrix.financial_index_topic_limit\" }\n",
+            "pub fn legacy_names() -> [&'static str; 8] {\n",
+            "    [\n",
+            "        \"entitlement_catalog\",\n",
+            "        \"financial_indices\",\n",
+            "        \"cryptocurrency_etf\",\n",
+            "        \"financial_calendar\",\n",
+            "        \"global_shipping_chokepoint\",\n",
+            "        \"ethereum_wallet_monitoring\",\n",
+            "        \"solana_wallet_monitoring\",\n",
+            "        \"coin_market_cap_fear_and_greed_index\",\n",
+            "    ]\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/kytrix/Cargo.toml",
+        "[package]\nname = \"kytrix\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dev-dependencies]\nprost = { workspace = true }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/kytrix/src/lib.rs",
+        "#[cfg(test)]\nmod kytrix_tests;\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/kytrix/src/kytrix_tests.rs",
+        "use prost::Message;\n#[test]\nfn t() { let _ = Message::encoded_len; }\n",
+    );
+    for widget in [
+        "crypto_etf",
+        "economic_calendar",
+        "fear_and_greed",
+        "pentagon_pizza_index",
+        "market_indices",
+    ] {
+        write_file(
+            dir.path(),
+            &format!("crates/widgets/{widget}/src/service.rs"),
+            "pub const REFRESH_INTERVAL: u64 = 30;\n",
+        );
+    }
+
+    let err = audit::run(dir.path()).expect_err("all protocol alignment violations must fail");
+    assert!(matches!(err, AuditError::Violations { violations: 29 }));
 }

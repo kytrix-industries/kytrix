@@ -6,10 +6,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     domains::{
-        CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar, FinancialIndexTick,
-        FinancialIndicesCatalog, NewsItem, PentagonPizzaIndex, ShippingArea, ShippingUpdate,
-        WalletChain, WalletSelection, WalletSelectionsPage, WalletTransfer, XPostsBatch,
-        XSelection, XSelectionsPage, XStreamEvent, XUserProfile,
+        CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote,
+        MarketIndicesCatalog, NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate,
+        WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection,
+        XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     session::{AccountIdentity, AuthSessionState, LoginFlowStarted, SessionEntitlements},
@@ -34,19 +34,27 @@ pub trait KytrixDataSource: Send + Sync {
     fn account_portal_url(&self) -> &str;
     fn subscribe_entitlements(&self) -> watch::Receiver<Option<SessionEntitlements>>;
 
-    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>>;
-    fn fetch_financial_indices(
+    fn subscribe_crypto_etf(
         &self,
-    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>>;
-    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>>;
-    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>>;
-    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>>;
+    ) -> BoxFuture<'_, Result<DataStream<CryptoEtfSnapshot>, KytrixError>>;
+    fn subscribe_market_indices_catalog(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndicesCatalog>, KytrixError>>;
+    fn subscribe_economic_calendar(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>>;
+    fn subscribe_fear_and_greed(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>>;
+    fn subscribe_pentagon_pizza_index(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>>;
 
-    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsItem>, KytrixError>>;
-    fn subscribe_financial_indices(
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>>;
+    fn subscribe_market_indices(
         &self,
         codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>>;
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexQuote>, KytrixError>>;
     fn subscribe_shipping_chokepoint(
         &self,
         area: ShippingArea,
@@ -55,17 +63,17 @@ pub trait KytrixDataSource: Send + Sync {
     fn wallet_selections(
         &self,
         chain: WalletChain,
-    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>>;
+    ) -> BoxFuture<'_, Result<Vec<WalletSelection>, KytrixError>>;
     fn add_wallet_selection(
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>>;
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>>;
     fn remove_wallet_selection(
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<()>>;
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>>;
     fn subscribe_wallet_transfers(
         &self,
         chain: WalletChain,
@@ -75,11 +83,16 @@ pub trait KytrixDataSource: Send + Sync {
         &self,
         query: SmolStr,
     ) -> BoxFuture<'_, Result<Vec<XUserProfile>, KytrixError>>;
-    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>>;
-    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>>;
-    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>>;
-    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>>;
-    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>>;
+    fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>>;
+    fn add_x_selection(&self, x_user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>>;
+    fn remove_x_selection(&self, x_user_id: u64)
+    -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>>;
+    fn fetch_x_posts(
+        &self,
+        x_user_id: Option<u64>,
+        limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>>;
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XFeedEvent>, KytrixError>>;
 }
 
 pub trait MediaStore: Send + Sync {

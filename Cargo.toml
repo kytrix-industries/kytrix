@@ -67,6 +67,7 @@ ahash = { version = "0.8.12", features = ["serde"] }
 arc-swap = "1.9.5"
 base64 = "0.23.1"
 bindgen = "0.73.2"
+bitcode = "0.6.9"
 bitflags = "2.13.2"
 block2 = "0.6.2"
 bs58 = "0.5.1"
@@ -100,7 +101,6 @@ image = { version = "0.25.10", default-features = false, features = [
 ] }
 jiff = "0.2.42"
 keyring = "4.2.0"
-kytrix_proto = { git = "https://github.com/kytrix-industries/kytrix_proto", rev = "fdb7d2b533c7737773aa5e0e7cb254dcc190f64b" }
 llama_sys = { path = "crates/ai/llama_sys", default-features = false }
 local_ai = { path = "crates/ai/local_ai" }
 log = "0.4.35"

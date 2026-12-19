@@ -11,14 +11,14 @@ use data_core::{
 use http::{HeaderMap, HeaderName, HeaderValue, header::AUTHORIZATION};
 use kytrix_model::{
     domains::{
-        FinancialIndexTick, NewsItem, ShippingArea, ShippingUpdate, WalletChain, WalletTransfer,
-        XStreamEvent,
+        CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote,
+        MarketIndicesCatalog, NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate,
+        WalletChain, WalletTransfer, XFeedEvent,
     },
     error::{KytrixError, MutationUnknown},
     ports::KytrixAuthService,
     session::{AuthSessionState, SessionEntitlements},
 };
-use kytrix_proto as proto;
 use rand::Rng;
 use smol_str::SmolStr;
 use tokio::{
@@ -42,25 +42,31 @@ use crate::{
         map_transport_error,
     },
     endpoints::{KytrixEndpoints, ROUTE_KEY_KYTRIX},
+    wire::schema::{self as wire, WS_SUBPROTOCOL_V1},
     ws::{
         codec::{
-            DecodedAuthChallenge, DecodedEvent, DecodedServerMessage, decode_server_message,
-            protocol_err,
+            DecodedAuthChallenge, DecodedPushEvent, decode_auth_challenge, decode_push_event,
+            decode_server_frame, decode_session_state, protocol_err,
         },
         protocol::{
             ExternalRpc, ExternalWaiter, KytrixClientConfig, RequestIdGen, RpcFailure,
             SubscriptionTopic, decode_reauthenticate_response, decode_set_subscriptions_response,
             encode_reauthenticate, encode_set_subscriptions,
         },
-        replay_cache::{FinancialIndexCache, ShippingAreaState, ShippingSyncError},
+        replay_cache::{ReplayCache, ShippingSyncError},
     },
 };
 
 pub(crate) enum SubscribeRequest {
-    News(StreamProducer<NewsItem>),
-    FinancialIndices {
+    CryptoEtf(StreamProducer<CryptoEtfSnapshot>),
+    MarketIndicesCatalog(StreamProducer<MarketIndicesCatalog>),
+    EconomicCalendar(StreamProducer<EconomicCalendarSnapshot>),
+    FearAndGreed(StreamProducer<FearAndGreedSnapshot>),
+    PentagonPizzaIndex(StreamProducer<PentagonPizzaIndexSnapshot>),
+    News(StreamProducer<NewsEvent>),
+    MarketIndices {
         codes: Vec<SmolStr>,
-        producer: StreamProducer<FinancialIndexTick>,
+        producer: StreamProducer<MarketIndexQuote>,
     },
     Shipping {
         area: ShippingArea,
@@ -70,21 +76,24 @@ pub(crate) enum SubscribeRequest {
         chain: WalletChain,
         producer: StreamProducer<WalletTransfer>,
     },
-    X(StreamProducer<XStreamEvent>),
+    X(StreamProducer<XFeedEvent>),
 }
 
 impl SubscribeRequest {
     fn topics(&self) -> Vec<SubscriptionTopic> {
         match self {
+            Self::CryptoEtf(_) => vec![SubscriptionTopic::CryptoEtf],
+            Self::MarketIndicesCatalog(_) => vec![SubscriptionTopic::MarketIndicesCatalog],
+            Self::EconomicCalendar(_) => vec![SubscriptionTopic::EconomicCalendar],
+            Self::FearAndGreed(_) => vec![SubscriptionTopic::FearAndGreed],
+            Self::PentagonPizzaIndex(_) => vec![SubscriptionTopic::PentagonPizzaIndex],
             Self::News(_) => vec![SubscriptionTopic::News],
-            Self::FinancialIndices { codes, .. } => codes
+            Self::MarketIndices { codes, .. } => codes
                 .iter()
                 .cloned()
-                .map(SubscriptionTopic::FinancialIndex)
+                .map(SubscriptionTopic::MarketIndex)
                 .collect(),
-            Self::Shipping { area, .. } => {
-                vec![SubscriptionTopic::GlobalShippingChokepoint(*area)]
-            }
+            Self::Shipping { area, .. } => vec![SubscriptionTopic::ShippingChokepoints(*area)],
             Self::Wallet {
                 chain: WalletChain::Ethereum,
                 ..
@@ -93,7 +102,7 @@ impl SubscribeRequest {
                 chain: WalletChain::Solana,
                 ..
             } => vec![SubscriptionTopic::SolanaWallet],
-            Self::X(_) => vec![SubscriptionTopic::X],
+            Self::X(_) => vec![SubscriptionTopic::XFeed],
         }
     }
 }
@@ -230,18 +239,28 @@ struct LiveConnection {
 
 #[derive(Default)]
 struct Subscribers {
-    news: AHashMap<u64, StreamProducer<NewsItem>>,
-    indices: AHashMap<u64, (AHashSet<SmolStr>, StreamProducer<FinancialIndexTick>)>,
+    crypto_etf: AHashMap<u64, StreamProducer<CryptoEtfSnapshot>>,
+    market_indices_catalog: AHashMap<u64, StreamProducer<MarketIndicesCatalog>>,
+    economic_calendar: AHashMap<u64, StreamProducer<EconomicCalendarSnapshot>>,
+    fear_and_greed: AHashMap<u64, StreamProducer<FearAndGreedSnapshot>>,
+    pentagon_pizza_index: AHashMap<u64, StreamProducer<PentagonPizzaIndexSnapshot>>,
+    news: AHashMap<u64, StreamProducer<NewsEvent>>,
+    market_indices: AHashMap<u64, (AHashSet<SmolStr>, StreamProducer<MarketIndexQuote>)>,
     shipping: AHashMap<ShippingArea, AHashMap<u64, StreamProducer<ShippingUpdate>>>,
     eth_wallet: AHashMap<u64, StreamProducer<WalletTransfer>>,
     sol_wallet: AHashMap<u64, StreamProducer<WalletTransfer>>,
-    x: AHashMap<u64, StreamProducer<XStreamEvent>>,
+    x: AHashMap<u64, StreamProducer<XFeedEvent>>,
 }
 
 impl Subscribers {
     fn is_empty(&self) -> bool {
-        self.news.is_empty()
-            && self.indices.is_empty()
+        self.crypto_etf.is_empty()
+            && self.market_indices_catalog.is_empty()
+            && self.economic_calendar.is_empty()
+            && self.fear_and_greed.is_empty()
+            && self.pentagon_pizza_index.is_empty()
+            && self.news.is_empty()
+            && self.market_indices.is_empty()
             && self.shipping.is_empty()
             && self.eth_wallet.is_empty()
             && self.sol_wallet.is_empty()
@@ -250,15 +269,40 @@ impl Subscribers {
 
     fn insert(&mut self, id: u64, request: SubscribeRequest) -> CancellationToken {
         match request {
+            SubscribeRequest::CryptoEtf(producer) => {
+                let token = producer.cancel_token();
+                self.crypto_etf.insert(id, producer);
+                token
+            }
+            SubscribeRequest::MarketIndicesCatalog(producer) => {
+                let token = producer.cancel_token();
+                self.market_indices_catalog.insert(id, producer);
+                token
+            }
+            SubscribeRequest::EconomicCalendar(producer) => {
+                let token = producer.cancel_token();
+                self.economic_calendar.insert(id, producer);
+                token
+            }
+            SubscribeRequest::FearAndGreed(producer) => {
+                let token = producer.cancel_token();
+                self.fear_and_greed.insert(id, producer);
+                token
+            }
+            SubscribeRequest::PentagonPizzaIndex(producer) => {
+                let token = producer.cancel_token();
+                self.pentagon_pizza_index.insert(id, producer);
+                token
+            }
             SubscribeRequest::News(producer) => {
                 let token = producer.cancel_token();
                 self.news.insert(id, producer);
                 token
             }
-            SubscribeRequest::FinancialIndices { codes, producer } => {
+            SubscribeRequest::MarketIndices { codes, producer } => {
                 let token = producer.cancel_token();
                 let set: AHashSet<SmolStr> = codes.into_iter().collect();
-                self.indices.insert(id, (set, producer));
+                self.market_indices.insert(id, (set, producer));
                 token
             }
             SubscribeRequest::Shipping { area, producer } => {
@@ -291,8 +335,13 @@ impl Subscribers {
     }
 
     fn remove(&mut self, id: u64) -> bool {
-        if self.news.remove(&id).is_some()
-            || self.indices.remove(&id).is_some()
+        if self.crypto_etf.remove(&id).is_some()
+            || self.market_indices_catalog.remove(&id).is_some()
+            || self.economic_calendar.remove(&id).is_some()
+            || self.fear_and_greed.remove(&id).is_some()
+            || self.pentagon_pizza_index.remove(&id).is_some()
+            || self.news.remove(&id).is_some()
+            || self.market_indices.remove(&id).is_some()
             || self.eth_wallet.remove(&id).is_some()
             || self.sol_wallet.remove(&id).is_some()
             || self.x.remove(&id).is_some()
@@ -308,10 +357,25 @@ impl Subscribers {
     }
 
     fn set_live(&self, id: u64) {
+        if let Some(p) = self.crypto_etf.get(&id) {
+            p.set_state(StreamState::Live);
+        }
+        if let Some(p) = self.market_indices_catalog.get(&id) {
+            p.set_state(StreamState::Live);
+        }
+        if let Some(p) = self.economic_calendar.get(&id) {
+            p.set_state(StreamState::Live);
+        }
+        if let Some(p) = self.fear_and_greed.get(&id) {
+            p.set_state(StreamState::Live);
+        }
+        if let Some(p) = self.pentagon_pizza_index.get(&id) {
+            p.set_state(StreamState::Live);
+        }
         if let Some(p) = self.news.get(&id) {
             p.set_state(StreamState::Live);
         }
-        if let Some((_, p)) = self.indices.get(&id) {
+        if let Some((_, p)) = self.market_indices.get(&id) {
             p.set_state(StreamState::Live);
         }
         for subs in self.shipping.values() {
@@ -330,23 +394,110 @@ impl Subscribers {
         }
     }
 
-    fn replay_for_subscriber(
-        &self,
-        id: u64,
-        index_cache: &FinancialIndexCache,
-        shipping_states: &AHashMap<ShippingArea, ShippingAreaState>,
-    ) {
-        if let Some((codes, producer)) = self.indices.get(&id) {
+    fn set_live_for_active(&self, active: &AHashSet<SubscriptionTopic>) {
+        if active.contains(&SubscriptionTopic::CryptoEtf) {
+            for p in self.crypto_etf.values() {
+                p.set_state(StreamState::Live);
+            }
+        }
+        if active.contains(&SubscriptionTopic::MarketIndicesCatalog) {
+            for p in self.market_indices_catalog.values() {
+                p.set_state(StreamState::Live);
+            }
+        }
+        if active.contains(&SubscriptionTopic::EconomicCalendar) {
+            for p in self.economic_calendar.values() {
+                p.set_state(StreamState::Live);
+            }
+        }
+        if active.contains(&SubscriptionTopic::FearAndGreed) {
+            for p in self.fear_and_greed.values() {
+                p.set_state(StreamState::Live);
+            }
+        }
+        if active.contains(&SubscriptionTopic::PentagonPizzaIndex) {
+            for p in self.pentagon_pizza_index.values() {
+                p.set_state(StreamState::Live);
+            }
+        }
+        if active.contains(&SubscriptionTopic::News) {
+            for p in self.news.values() {
+                p.set_state(StreamState::Live);
+            }
+        }
+        for (codes, p) in self.market_indices.values() {
+            if codes
+                .iter()
+                .all(|c| active.contains(&SubscriptionTopic::MarketIndex(c.clone())))
+            {
+                p.set_state(StreamState::Live);
+            }
+        }
+        for (area, subs) in &self.shipping {
+            if active.contains(&SubscriptionTopic::ShippingChokepoints(*area)) {
+                for p in subs.values() {
+                    p.set_state(StreamState::Live);
+                }
+            }
+        }
+        if active.contains(&SubscriptionTopic::EthereumWallet) {
+            for p in self.eth_wallet.values() {
+                p.set_state(StreamState::Live);
+            }
+        }
+        if active.contains(&SubscriptionTopic::SolanaWallet) {
+            for p in self.sol_wallet.values() {
+                p.set_state(StreamState::Live);
+            }
+        }
+        if active.contains(&SubscriptionTopic::XFeed) {
+            for p in self.x.values() {
+                p.set_state(StreamState::Live);
+            }
+        }
+    }
+
+    fn replay_for_subscriber(&self, id: u64, cache: &ReplayCache) {
+        if let Some(producer) = self.crypto_etf.get(&id)
+            && let Some(snapshot) = cache.crypto_etf()
+        {
+            let _ = producer.try_push(snapshot.clone());
+        }
+        if let Some(producer) = self.market_indices_catalog.get(&id)
+            && let Some(catalog) = cache.market_indices_catalog()
+        {
+            let _ = producer.try_push(catalog.clone());
+        }
+        if let Some(producer) = self.economic_calendar.get(&id)
+            && let Some(snapshot) = cache.economic_calendar()
+        {
+            let _ = producer.try_push(snapshot.clone());
+        }
+        if let Some(producer) = self.fear_and_greed.get(&id)
+            && let Some(snapshot) = cache.fear_and_greed()
+        {
+            let _ = producer.try_push(*snapshot);
+        }
+        if let Some(producer) = self.pentagon_pizza_index.get(&id)
+            && let Some(snapshot) = cache.pentagon_pizza_index()
+        {
+            let _ = producer.try_push(*snapshot);
+        }
+        if let Some(producer) = self.news.get(&id)
+            && let Some(snapshot) = cache.replay_news()
+        {
+            let _ = producer.try_push(snapshot);
+        }
+        if let Some((codes, producer)) = self.market_indices.get(&id) {
             for code in codes {
-                if let Some(tick) = index_cache.get(code.as_str()) {
-                    let _ = producer.try_push(tick);
+                if let Some(quote) = cache.market_index_quote(code.as_str()) {
+                    let _ = producer.try_push(quote.clone());
                 }
             }
         }
         for (area, subs) in &self.shipping {
             if let Some(producer) = subs.get(&id)
-                && let Some(state) = shipping_states.get(area)
-                && let Some(keyframe) = state.synthesize_keyframe()
+                && let Some(keyframe) = cache.shipping_keyframe(*area)
             {
                 let _ = producer.try_push(keyframe);
             }
@@ -354,17 +505,39 @@ impl Subscribers {
     }
 
     fn desired_topics(&self) -> Vec<SubscriptionTopic> {
+        let set = self.desired_topic_set();
+        let mut out: Vec<SubscriptionTopic> = set.into_iter().collect();
+        out.sort();
+        out
+    }
+
+    fn desired_topic_set(&self) -> AHashSet<SubscriptionTopic> {
         let mut set = AHashSet::new();
+        if !self.crypto_etf.is_empty() {
+            set.insert(SubscriptionTopic::CryptoEtf);
+        }
+        if !self.market_indices_catalog.is_empty() {
+            set.insert(SubscriptionTopic::MarketIndicesCatalog);
+        }
+        if !self.economic_calendar.is_empty() {
+            set.insert(SubscriptionTopic::EconomicCalendar);
+        }
+        if !self.fear_and_greed.is_empty() {
+            set.insert(SubscriptionTopic::FearAndGreed);
+        }
+        if !self.pentagon_pizza_index.is_empty() {
+            set.insert(SubscriptionTopic::PentagonPizzaIndex);
+        }
         if !self.news.is_empty() {
             set.insert(SubscriptionTopic::News);
         }
-        for (codes, _) in self.indices.values() {
+        for (codes, _) in self.market_indices.values() {
             for code in codes {
-                set.insert(SubscriptionTopic::FinancialIndex(code.clone()));
+                set.insert(SubscriptionTopic::MarketIndex(code.clone()));
             }
         }
         for &area in self.shipping.keys() {
-            set.insert(SubscriptionTopic::GlobalShippingChokepoint(area));
+            set.insert(SubscriptionTopic::ShippingChokepoints(area));
         }
         if !self.eth_wallet.is_empty() {
             set.insert(SubscriptionTopic::EthereumWallet);
@@ -373,30 +546,31 @@ impl Subscribers {
             set.insert(SubscriptionTopic::SolanaWallet);
         }
         if !self.x.is_empty() {
-            set.insert(SubscriptionTopic::X);
+            set.insert(SubscriptionTopic::XFeed);
         }
-        let mut out: Vec<SubscriptionTopic> = set.into_iter().collect();
-        out.sort();
-        out
-    }
-
-    fn active_index_codes(&self) -> AHashSet<SmolStr> {
-        let mut out = AHashSet::new();
-        for (codes, _) in self.indices.values() {
-            out.extend(codes.iter().cloned());
-        }
-        out
-    }
-
-    fn active_shipping_areas(&self) -> AHashSet<ShippingArea> {
-        self.shipping.keys().copied().collect()
+        set
     }
 
     fn set_all_state(&self, state: StreamState) {
+        for p in self.crypto_etf.values() {
+            p.set_state(state);
+        }
+        for p in self.market_indices_catalog.values() {
+            p.set_state(state);
+        }
+        for p in self.economic_calendar.values() {
+            p.set_state(state);
+        }
+        for p in self.fear_and_greed.values() {
+            p.set_state(state);
+        }
+        for p in self.pentagon_pizza_index.values() {
+            p.set_state(state);
+        }
         for p in self.news.values() {
             p.set_state(state);
         }
-        for (_, p) in self.indices.values() {
+        for (_, p) in self.market_indices.values() {
             p.set_state(state);
         }
         for subs in self.shipping.values() {
@@ -416,10 +590,25 @@ impl Subscribers {
     }
 
     fn close_all(&mut self, reason: StreamCloseReason) {
+        for (_, p) in self.crypto_etf.drain() {
+            p.close(reason);
+        }
+        for (_, p) in self.market_indices_catalog.drain() {
+            p.close(reason);
+        }
+        for (_, p) in self.economic_calendar.drain() {
+            p.close(reason);
+        }
+        for (_, p) in self.fear_and_greed.drain() {
+            p.close(reason);
+        }
+        for (_, p) in self.pentagon_pizza_index.drain() {
+            p.close(reason);
+        }
         for (_, p) in self.news.drain() {
             p.close(reason);
         }
-        for (_, (_, p)) in self.indices.drain() {
+        for (_, (_, p)) in self.market_indices.drain() {
             p.close(reason);
         }
         for (_, mut subs) in self.shipping.drain() {
@@ -438,6 +627,71 @@ impl Subscribers {
         }
     }
 
+    fn close_for_topic(&mut self, topic: &SubscriptionTopic, reason: StreamCloseReason) {
+        match topic {
+            SubscriptionTopic::CryptoEtf => {
+                for (_, p) in self.crypto_etf.drain() {
+                    p.close(reason);
+                }
+            }
+            SubscriptionTopic::MarketIndicesCatalog => {
+                for (_, p) in self.market_indices_catalog.drain() {
+                    p.close(reason);
+                }
+            }
+            SubscriptionTopic::EconomicCalendar => {
+                for (_, p) in self.economic_calendar.drain() {
+                    p.close(reason);
+                }
+            }
+            SubscriptionTopic::FearAndGreed => {
+                for (_, p) in self.fear_and_greed.drain() {
+                    p.close(reason);
+                }
+            }
+            SubscriptionTopic::PentagonPizzaIndex => {
+                for (_, p) in self.pentagon_pizza_index.drain() {
+                    p.close(reason);
+                }
+            }
+            SubscriptionTopic::News => {
+                for (_, p) in self.news.drain() {
+                    p.close(reason);
+                }
+            }
+            SubscriptionTopic::MarketIndex(code) => {
+                let matching_ids: Vec<u64> = self
+                    .market_indices
+                    .iter()
+                    .filter_map(|(&id, (codes, _))| codes.contains(code).then_some(id))
+                    .collect();
+                for id in matching_ids {
+                    if let Some((_, p)) = self.market_indices.remove(&id) {
+                        p.close(reason);
+                    }
+                }
+            }
+            SubscriptionTopic::ShippingChokepoints(area) => {
+                self.close_shipping_area(*area, reason);
+            }
+            SubscriptionTopic::EthereumWallet => {
+                for (_, p) in self.eth_wallet.drain() {
+                    p.close(reason);
+                }
+            }
+            SubscriptionTopic::SolanaWallet => {
+                for (_, p) in self.sol_wallet.drain() {
+                    p.close(reason);
+                }
+            }
+            SubscriptionTopic::XFeed => {
+                for (_, p) in self.x.drain() {
+                    p.close(reason);
+                }
+            }
+        }
+    }
+
     fn close_shipping_area(&mut self, area: ShippingArea, reason: StreamCloseReason) {
         if let Some(mut subs) = self.shipping.remove(&area) {
             for (_, producer) in subs.drain() {
@@ -448,25 +702,61 @@ impl Subscribers {
 
     fn dispatch_event(
         &self,
-        event: DecodedEvent,
-        index_cache: &mut FinancialIndexCache,
-        shipping_states: &mut AHashMap<ShippingArea, ShippingAreaState>,
+        event: DecodedPushEvent,
+        replay_cache: &mut ReplayCache,
     ) -> Option<ShippingArea> {
+        if let Err(ShippingSyncError::SequenceGap) = replay_cache.apply_push(&event)
+            && let DecodedPushEvent::ShippingChokepoints(update) = event
+        {
+            return Some(update.area);
+        }
+
         match event {
-            DecodedEvent::News(item) => {
+            DecodedPushEvent::News(ev) => {
                 for producer in self.news.values() {
-                    let _ = producer.try_push(item.clone());
+                    let _ = producer.try_push(ev.clone());
                 }
             }
-            DecodedEvent::FinancialIndex(tick) => {
-                index_cache.record(tick.clone());
-                for (codes, producer) in self.indices.values() {
-                    if codes.contains(&tick.code) {
-                        let _ = producer.try_push(tick.clone());
+            DecodedPushEvent::MarketIndicesCatalog(catalog) => {
+                for producer in self.market_indices_catalog.values() {
+                    let _ = producer.try_push(catalog.clone());
+                }
+            }
+            DecodedPushEvent::MarketIndexQuote(quote) => {
+                for (codes, producer) in self.market_indices.values() {
+                    if codes.contains(&quote.code) {
+                        let _ = producer.try_push(quote.clone());
                     }
                 }
             }
-            DecodedEvent::WalletTransfer(transfer) => {
+            DecodedPushEvent::CryptoEtf(snapshot) => {
+                for producer in self.crypto_etf.values() {
+                    let _ = producer.try_push(snapshot.clone());
+                }
+            }
+            DecodedPushEvent::EconomicCalendar(snapshot) => {
+                for producer in self.economic_calendar.values() {
+                    let _ = producer.try_push(snapshot.clone());
+                }
+            }
+            DecodedPushEvent::FearAndGreed(snapshot) => {
+                for producer in self.fear_and_greed.values() {
+                    let _ = producer.try_push(snapshot);
+                }
+            }
+            DecodedPushEvent::PentagonPizzaIndex(snapshot) => {
+                for producer in self.pentagon_pizza_index.values() {
+                    let _ = producer.try_push(snapshot);
+                }
+            }
+            DecodedPushEvent::ShippingChokepoints(update) => {
+                if let Some(subs) = self.shipping.get(&update.area) {
+                    for producer in subs.values() {
+                        let _ = producer.try_push(update.clone());
+                    }
+                }
+            }
+            DecodedPushEvent::WalletTransfer(transfer) => {
                 let targets = match transfer.chain {
                     WalletChain::Ethereum => &self.eth_wallet,
                     WalletChain::Solana => &self.sol_wallet,
@@ -475,30 +765,9 @@ impl Subscribers {
                     let _ = producer.try_push(transfer.clone());
                 }
             }
-            DecodedEvent::XPost(post) => {
-                let item = XStreamEvent::Post(post);
+            DecodedPushEvent::XFeed(ev) => {
                 for producer in self.x.values() {
-                    let _ = producer.try_push(item.clone());
-                }
-            }
-            DecodedEvent::XUserProfile(profile) => {
-                let item = XStreamEvent::Profile(profile);
-                for producer in self.x.values() {
-                    let _ = producer.try_push(item.clone());
-                }
-            }
-            DecodedEvent::Shipping(update) => {
-                let area = update.area;
-                let state = shipping_states
-                    .entry(area)
-                    .or_insert_with(|| ShippingAreaState::new(area));
-                if let Err(ShippingSyncError::SequenceGap) = state.apply(&update) {
-                    return Some(area);
-                }
-                if let Some(subs) = self.shipping.get(&area) {
-                    for producer in subs.values() {
-                        let _ = producer.try_push(update.clone());
-                    }
+                    let _ = producer.try_push(ev.clone());
                 }
             }
         }
@@ -535,12 +804,12 @@ pub(crate) struct SessionActor {
     cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
     shutdown: CancellationToken,
     ws: Option<LiveConnection>,
+    wire_buf: bitcode::Buffer,
     id_gen: RequestIdGen,
     pending_rpcs: AHashMap<u32, PendingRpc>,
     next_sub_id: u64,
     subscribers: Subscribers,
-    index_cache: FinancialIndexCache,
-    shipping_states: AHashMap<ShippingArea, ShippingAreaState>,
+    replay_cache: ReplayCache,
     reconnect_at: Option<Instant>,
     reconnect_attempt: u32,
 }
@@ -567,12 +836,12 @@ impl SessionActor {
             cmd_rx,
             shutdown: args.shutdown,
             ws: None,
+            wire_buf: bitcode::Buffer::new(),
             id_gen: RequestIdGen::new(),
             pending_rpcs: AHashMap::new(),
             next_sub_id: 1,
             subscribers: Subscribers::default(),
-            index_cache: FinancialIndexCache::new(),
-            shipping_states: AHashMap::new(),
+            replay_cache: ReplayCache::new(),
             reconnect_at: None,
             reconnect_attempt: 0,
         };
@@ -674,6 +943,10 @@ impl SessionActor {
         headers.insert(
             HeaderName::from_static("dpop"),
             HeaderValue::from_str(&proof).expect("valid ascii dpop header"),
+        );
+        headers.insert(
+            HeaderName::from_static("sec-websocket-protocol"),
+            HeaderValue::from_static(WS_SUBPROTOCOL_V1),
         );
 
         let _ = self.proxy_rx.borrow_and_update();
@@ -795,9 +1068,15 @@ impl SessionActor {
             return;
         }
         let id = self.id_gen.next_id();
-        let (frame, waiter) = rpc.into_wire_and_waiter(id);
-        self.send_pending_rpc(id, frame, PendingWaiter::External(waiter))
-            .await;
+        match rpc.into_wire_and_waiter(id, &mut self.wire_buf) {
+            Ok((frame, waiter)) => {
+                self.send_pending_rpc(id, frame, PendingWaiter::External(waiter))
+                    .await;
+            }
+            Err(err) => {
+                let _ = err;
+            }
+        }
     }
 
     async fn handle_subscribe(
@@ -822,11 +1101,8 @@ impl SessionActor {
         };
 
         if already_covered {
-            self.subscribers.replay_for_subscriber(
-                sub_id,
-                &self.index_cache,
-                &self.shipping_states,
-            );
+            self.subscribers
+                .replay_for_subscriber(sub_id, &self.replay_cache);
             self.subscribers.set_live(sub_id);
             self.spawn_cancel_watcher(sub_id, cancel_token);
             self.update_idle_deadline();
@@ -843,17 +1119,24 @@ impl SessionActor {
         self.spawn_cancel_watcher(sub_id, cancel_token);
         let desired = self.subscribers.desired_topics();
         let id = self.id_gen.next_id();
-        let frame = encode_set_subscriptions(id, &desired);
-        self.send_pending_rpc(
-            id,
-            frame,
-            PendingWaiter::Subscribe {
-                sub_id,
-                requested,
-                reply,
-            },
-        )
-        .await;
+        match encode_set_subscriptions(id, &desired, &mut self.wire_buf) {
+            Ok(frame) => {
+                self.send_pending_rpc(
+                    id,
+                    frame,
+                    PendingWaiter::Subscribe {
+                        sub_id,
+                        requested,
+                        reply,
+                    },
+                )
+                .await;
+            }
+            Err(err) => {
+                self.subscribers.remove(sub_id);
+                let _ = reply.send(Err(err));
+            }
+        }
     }
 
     fn spawn_cancel_watcher(&self, sub_id: u64, token: CancellationToken) {
@@ -880,11 +1163,8 @@ impl SessionActor {
     }
 
     fn prune_caches(&mut self) {
-        let active_codes = self.subscribers.active_index_codes();
-        self.index_cache.retain_codes(&active_codes);
-        let active_areas = self.subscribers.active_shipping_areas();
-        self.shipping_states
-            .retain(|area, _| active_areas.contains(area));
+        let active = self.subscribers.desired_topic_set();
+        self.replay_cache.retain_topics(&active);
     }
 
     async fn sync_subscriptions_if_needed(&mut self) {
@@ -897,9 +1177,10 @@ impl SessionActor {
             return;
         }
         let id = self.id_gen.next_id();
-        let frame = encode_set_subscriptions(id, &desired);
-        self.send_pending_rpc(id, frame, PendingWaiter::InternalSync)
-            .await;
+        if let Ok(frame) = encode_set_subscriptions(id, &desired, &mut self.wire_buf) {
+            self.send_pending_rpc(id, frame, PendingWaiter::InternalSync)
+                .await;
+        }
     }
 
     async fn handle_ws_recv(&mut self, frame: Result<Option<WsMessage>, TransportError>) {
@@ -941,8 +1222,8 @@ impl SessionActor {
 
     async fn handle_binary_frame(&mut self, raw: &[u8]) {
         let now_secs = (self.clock)();
-        let decoded = match decode_server_message(raw, now_secs) {
-            Ok(msg) => msg,
+        let decoded = match decode_server_frame(raw, &mut self.wire_buf) {
+            Ok(frame) => frame,
             Err(_) => {
                 self.handle_transient_disconnect(MutationUnknown::Protocol)
                     .await;
@@ -951,60 +1232,144 @@ impl SessionActor {
         };
 
         match decoded {
-            DecodedServerMessage::Response { id, payload } => {
-                self.handle_response(id, payload).await;
+            wire::ServerFrame::Response { id, result } => {
+                self.handle_response(id, result).await;
             }
-            DecodedServerMessage::Event(event) => {
-                if let Some(gap_area) = self.subscribers.dispatch_event(
-                    event,
-                    &mut self.index_cache,
-                    &mut self.shipping_states,
-                ) {
+            wire::ServerFrame::Push(event) => {
+                let decoded_event = match decode_push_event(event) {
+                    Ok(ev) => ev,
+                    Err(_) => {
+                        self.handle_transient_disconnect(MutationUnknown::Protocol)
+                            .await;
+                        return;
+                    }
+                };
+                if let Some(gap_area) = self
+                    .subscribers
+                    .dispatch_event(decoded_event, &mut self.replay_cache)
+                {
                     self.subscribers
                         .close_shipping_area(gap_area, StreamCloseReason::ResyncFailed);
-                    self.shipping_states.remove(&gap_area);
+                    self.prune_caches();
                     self.sync_subscriptions_if_needed().await;
                     self.update_idle_deadline();
                 }
             }
-            DecodedServerMessage::SessionState(entitlements) => {
-                let _ = self.entitlements_tx.send_replace(Some(entitlements));
-            }
-            DecodedServerMessage::AuthChallenge(challenge) => {
-                self.handle_auth_challenge(challenge, now_secs);
+            wire::ServerFrame::SessionState(state) => match decode_session_state(state) {
+                Ok((identity, entitlements)) => {
+                    self.auth.apply_live_identity(identity);
+                    let _ = self.entitlements_tx.send_replace(Some(entitlements));
+                }
+                Err(_) => {
+                    self.handle_transient_disconnect(MutationUnknown::Protocol)
+                        .await;
+                }
+            },
+            wire::ServerFrame::AuthChallenge {
+                nonce,
+                expires_at_ms,
+            } => match decode_auth_challenge(nonce, expires_at_ms, now_secs) {
+                Ok(challenge) => {
+                    self.handle_auth_challenge(challenge, now_secs);
+                }
+                Err(_) => {
+                    self.handle_transient_disconnect(MutationUnknown::Protocol)
+                        .await;
+                }
+            },
+            wire::ServerFrame::Disconnected(reason) => {
+                self.handle_server_disconnected(reason).await;
             }
         }
     }
 
-    async fn handle_response(&mut self, id: u32, payload: proto::response::Response) {
+    async fn handle_server_disconnected(&mut self, reason: wire::DisconnectReason) {
+        match reason {
+            wire::DisconnectReason::DeviceReplaced
+            | wire::DisconnectReason::RefreshTokenReuse
+            | wire::DisconnectReason::UserRevoked
+            | wire::DisconnectReason::UserDisabled => {
+                let _ = self.entitlements_tx.send_replace(None);
+                self.auth.invalidate_session().await;
+                let _ = self.session_rx.borrow_and_update();
+                self.disconnect_fatal(
+                    RpcFailure::Unknown(MutationUnknown::Authentication),
+                    StreamCloseReason::Authentication,
+                )
+                .await;
+            }
+            wire::DisconnectReason::TokenExpired => {
+                self.auth.clear_cached_access_token();
+                if let Some(ws) = self.ws.take() {
+                    ws.stream.close().await;
+                }
+                self.handle_transient_disconnect(MutationUnknown::Authentication)
+                    .await;
+            }
+            wire::DisconnectReason::SlowClient | wire::DisconnectReason::ServerShutdown => {
+                if let Some(ws) = self.ws.take() {
+                    ws.stream.close().await;
+                }
+                self.handle_transient_disconnect(MutationUnknown::Disconnected)
+                    .await;
+            }
+            wire::DisconnectReason::ProtocolError => {
+                if let Some(ws) = self.ws.take() {
+                    ws.stream.close().await;
+                }
+                self.handle_transient_disconnect(MutationUnknown::Protocol)
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_response(
+        &mut self,
+        id: u32,
+        result: Result<wire::ResponsePayload, wire::ErrorCode>,
+    ) {
         let Some(pending) = self.pending_rpcs.remove(&id) else {
             return;
         };
         match pending.waiter {
             PendingWaiter::External(waiter) => {
-                waiter.resolve(payload);
+                waiter.resolve(result);
             }
             PendingWaiter::Subscribe {
                 sub_id,
                 requested,
                 reply,
-            } => match decode_set_subscriptions_response(payload) {
-                Ok(confirmed) => {
-                    let active: AHashSet<SubscriptionTopic> = confirmed.into_iter().collect();
+            } => match decode_set_subscriptions_response(result) {
+                Ok(ack) => {
+                    let active: AHashSet<SubscriptionTopic> = ack.accepted.into_iter().collect();
                     self.ws
                         .as_mut()
                         .expect("ws active during response")
                         .active_topics = active.clone();
-                    if requested.iter().all(|t| active.contains(t)) {
-                        self.subscribers.replay_for_subscriber(
-                            sub_id,
-                            &self.index_cache,
-                            &self.shipping_states,
-                        );
+                    let rejected_match = ack
+                        .rejected
+                        .iter()
+                        .find(|(topic, _)| requested.contains(topic))
+                        .map(|(_, err)| err.clone());
+                    for (rej_topic, rej_err) in ack.rejected {
+                        if !requested.contains(&rej_topic) {
+                            self.subscribers
+                                .close_for_topic(&rej_topic, map_error_to_close_reason(&rej_err));
+                        }
+                    }
+                    if let Some(err) = rejected_match {
+                        self.subscribers.remove(sub_id);
+                        self.replay_cache.retain_topics(&active);
+                        let _ = reply.send(Err(err));
+                    } else if requested.iter().all(|t| active.contains(t)) {
+                        self.subscribers
+                            .replay_for_subscriber(sub_id, &self.replay_cache);
+                        self.replay_cache.retain_topics(&active);
                         self.subscribers.set_live(sub_id);
                         let _ = reply.send(Ok(()));
                     } else {
                         self.subscribers.remove(sub_id);
+                        self.replay_cache.retain_topics(&active);
                         let _ = reply.send(Err(protocol_err("subscription topic not confirmed")));
                     }
                 }
@@ -1013,15 +1378,21 @@ impl SessionActor {
                     let _ = reply.send(Err(err));
                 }
             },
-            PendingWaiter::InternalSync => match decode_set_subscriptions_response(payload) {
-                Ok(confirmed) => {
+            PendingWaiter::InternalSync => match decode_set_subscriptions_response(result) {
+                Ok(ack) => {
+                    let active: AHashSet<SubscriptionTopic> = ack.accepted.into_iter().collect();
                     self.ws
                         .as_mut()
                         .expect("ws active during response")
-                        .active_topics = confirmed.into_iter().collect();
-                    self.subscribers.set_all_state(StreamState::Live);
+                        .active_topics = active.clone();
+                    for (rej_topic, rej_err) in ack.rejected {
+                        self.subscribers
+                            .close_for_topic(&rej_topic, map_error_to_close_reason(&rej_err));
+                    }
+                    self.replay_cache.retain_topics(&active);
+                    self.subscribers.set_live_for_active(&active);
                 }
-                Err(KytrixError::EntitlementRequired) => {
+                Err(KytrixError::EntitlementRequired | KytrixError::QuotaExceeded) => {
                     self.subscribers
                         .close_all(StreamCloseReason::EntitlementRequired);
                 }
@@ -1030,27 +1401,27 @@ impl SessionActor {
                         .await;
                 }
             },
-            PendingWaiter::Reauthenticate { nonce } => {
-                match decode_reauthenticate_response(payload) {
-                    Ok(()) => {
-                        let ws = self.ws.as_mut().expect("ws active during response");
-                        if ws.pending_reauth.as_ref().is_some_and(|r| r.nonce == nonce) {
-                            ws.pending_reauth = None;
-                        }
-                    }
-                    Err(_) => {
-                        self.schedule_reauth_retry(nonce);
+            PendingWaiter::Reauthenticate { nonce } => match decode_reauthenticate_response(result)
+            {
+                Ok(()) => {
+                    let ws = self.ws.as_mut().expect("ws active during response");
+                    if ws.pending_reauth.as_ref().is_some_and(|r| r.nonce == nonce) {
+                        ws.pending_reauth = None;
                     }
                 }
-            }
+                Err(_) => {
+                    self.schedule_reauth_retry(nonce);
+                }
+            },
         }
         self.update_idle_deadline();
     }
 
     fn handle_auth_challenge(&mut self, challenge: DecodedAuthChallenge, now_secs: i64) {
-        let remaining_secs = (challenge.expires_at - now_secs).max(0) as u64;
+        let now_ms = now_secs.saturating_mul(1_000);
+        let remaining_ms = (challenge.expires_at_ms - now_ms).max(0) as u64;
         let deadline =
-            Instant::now() + Duration::from_secs(remaining_secs) + self.config.auth_grace_period;
+            Instant::now() + Duration::from_millis(remaining_ms) + self.config.auth_grace_period;
         let nonce = challenge.nonce;
         self.ws
             .as_mut()
@@ -1105,9 +1476,15 @@ impl SessionActor {
         match outcome {
             Ok((token, proof)) => {
                 let id = self.id_gen.next_id();
-                let frame = encode_reauthenticate(id, &token, proof);
-                self.send_pending_rpc(id, frame, PendingWaiter::Reauthenticate { nonce })
-                    .await;
+                match encode_reauthenticate(id, &token, proof, &mut self.wire_buf) {
+                    Ok(frame) => {
+                        self.send_pending_rpc(id, frame, PendingWaiter::Reauthenticate { nonce })
+                            .await;
+                    }
+                    Err(_) => {
+                        self.schedule_reauth_retry(nonce);
+                    }
+                }
             }
             Err(KytrixError::NotSignedIn | KytrixError::Authentication) => {
                 self.disconnect_fatal(
@@ -1192,8 +1569,7 @@ impl SessionActor {
 
     async fn handle_transient_disconnect(&mut self, reason: MutationUnknown) {
         self.ws = None;
-        self.index_cache.clear();
-        self.shipping_states.clear();
+        self.replay_cache.clear();
         self.fail_all_pending(RpcFailure::Unknown(reason));
 
         if !self.subscribers.is_empty() {
@@ -1218,8 +1594,7 @@ impl SessionActor {
             ws.stream.close().await;
         }
         self.publish_ws_metrics(None);
-        self.index_cache.clear();
-        self.shipping_states.clear();
+        self.replay_cache.clear();
         self.reconnect_at = None;
         self.reconnect_attempt = 0;
         self.fail_all_pending(rpc_failure);
@@ -1329,8 +1704,7 @@ impl SessionActor {
                 .close()
                 .await;
             self.publish_ws_metrics(None);
-            self.index_cache.clear();
-            self.shipping_states.clear();
+            self.replay_cache.clear();
             return;
         }
 
@@ -1419,6 +1793,16 @@ impl SessionActor {
                 }
             }
         }
+    }
+}
+
+fn map_error_to_close_reason(err: &KytrixError) -> StreamCloseReason {
+    match err {
+        KytrixError::EntitlementRequired | KytrixError::QuotaExceeded => {
+            StreamCloseReason::EntitlementRequired
+        }
+        KytrixError::Authentication | KytrixError::NotSignedIn => StreamCloseReason::Authentication,
+        _ => StreamCloseReason::Protocol,
     }
 }
 

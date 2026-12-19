@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -12,9 +11,10 @@ use data_core::{
 use i18n::locale::Locale;
 use kytrix_model::{
     domains::{
-        BtcEtfRow, CalendarEvent, CalendarImportance, CryptocurrencyEtf, FearAndGreedIndex,
-        FearAndGreedPoint, FinancialCalendar, NewsItem, NewsKind, PentagonPizzaIndex, ShippingArea,
-        ShippingPosition, ShippingShip, ShippingUpdate,
+        CalendarDate, CalendarEvent, CalendarImportance, CryptoEtfSnapshot,
+        EconomicCalendarSnapshot, EtfAsset, EtfAssetTable, EtfFlowRow, FearAndGreedPoint,
+        FearAndGreedSnapshot, NewsEvent, NewsItem, NewsKind, NewsSource,
+        PentagonPizzaIndexSnapshot, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
     },
     memory::InMemoryKytrixHub,
     ports::{KytrixDataSource, MediaStore},
@@ -516,333 +516,363 @@ fn render_market_page(out_dir: &Path) {
 }
 
 fn configure_intel_hub(hub: &InMemoryKytrixHub) {
-    let mut btc = BTreeMap::new();
+    let mut rows = Vec::with_capacity(38);
     let start = Date::from_calendar_date(2026, Month::February, 10)
         .expect("date")
         .to_julian_day();
     for i in 0..38_i32 {
         let d = Date::from_julian_day(start + i).expect("day");
-        let key = format_smolstr!("{:04}-{:02}-{:02}", d.year(), d.month() as u8, d.day());
         let (ibit, fbtc) = if i % 4 == 0 {
-            (SmolStr::new_static("(84.2)"), SmolStr::new_static("(36.5)"))
+            (-84.2, -36.5)
         } else if i % 5 == 0 {
-            (SmolStr::new_static("312.6"), SmolStr::new_static("148.4"))
+            (312.6, 148.4)
         } else {
-            (
-                format_smolstr!("{:.1}", 95.0 + (i as f64) * 4.5),
-                format_smolstr!("{:.1}", 38.0 + ((i * 7) % 45) as f64),
-            )
+            (95.0 + (i as f64) * 4.5, 38.0 + ((i * 7) % 45) as f64)
         };
-        btc.insert(
-            key,
-            BtcEtfRow {
-                ibit,
-                fbtc,
-                ..Default::default()
+        rows.push(EtfFlowRow {
+            date: CalendarDate {
+                year: d.year() as i16,
+                month: d.month() as u8,
+                day: d.day(),
             },
-        );
+            values: vec![Some(ibit), Some(fbtc)],
+            total: Some(ibit + fbtc),
+        });
     }
 
     let cal_events = vec![
         CalendarEvent {
-            year: 2026,
-            month: 3,
-            day: 19,
+            date: CalendarDate {
+                year: 2026,
+                month: 3,
+                day: 19,
+            },
             seconds_of_day: Some(12 * 3600 + 30 * 60),
             country_code: SmolStr::new_static("US"),
             name: SmolStr::new_static("Initial Jobless Claims"),
             importance: CalendarImportance::High,
             reference: Some(SmolStr::new_static("W/E Mar 14")),
+            actual: Some(SmolStr::new_static("215K")),
+            forecast: Some(SmolStr::new_static("220K")),
+            previous: Some(SmolStr::new_static("222K")),
         },
         CalendarEvent {
-            year: 2026,
-            month: 3,
-            day: 19,
+            date: CalendarDate {
+                year: 2026,
+                month: 3,
+                day: 19,
+            },
             seconds_of_day: Some(14 * 3600),
             country_code: SmolStr::new_static("US"),
             name: SmolStr::new_static("Philadelphia Fed Manufacturing Index"),
             importance: CalendarImportance::Medium,
             reference: Some(SmolStr::new_static("Mar")),
+            actual: Some(SmolStr::new_static("12.5")),
+            forecast: Some(SmolStr::new_static("8.5")),
+            previous: Some(SmolStr::new_static("18.1")),
         },
         CalendarEvent {
-            year: 2026,
-            month: 3,
-            day: 19,
+            date: CalendarDate {
+                year: 2026,
+                month: 3,
+                day: 19,
+            },
             seconds_of_day: Some(18 * 3600),
             country_code: SmolStr::new_static("US"),
             name: SmolStr::new_static("FOMC Rate Decision"),
             importance: CalendarImportance::High,
             reference: Some(SmolStr::new_static("Q1")),
+            actual: Some(SmolStr::new_static("4.50%")),
+            forecast: Some(SmolStr::new_static("4.50%")),
+            previous: Some(SmolStr::new_static("4.50%")),
         },
         CalendarEvent {
-            year: 2026,
-            month: 3,
-            day: 20,
+            date: CalendarDate {
+                year: 2026,
+                month: 3,
+                day: 20,
+            },
             seconds_of_day: Some(7 * 3600),
             country_code: SmolStr::new_static("UK"),
             name: SmolStr::new_static("Retail Sales YoY"),
             importance: CalendarImportance::Medium,
             reference: Some(SmolStr::new_static("Feb")),
+            actual: None,
+            forecast: Some(SmolStr::new_static("0.5%")),
+            previous: Some(SmolStr::new_static("1.0%")),
         },
         CalendarEvent {
-            year: 2026,
-            month: 3,
-            day: 20,
+            date: CalendarDate {
+                year: 2026,
+                month: 3,
+                day: 20,
+            },
             seconds_of_day: Some(10 * 3600),
             country_code: SmolStr::new_static("EU"),
             name: SmolStr::new_static("Eurozone CPI Final YoY"),
             importance: CalendarImportance::High,
             reference: Some(SmolStr::new_static("Feb")),
+            actual: None,
+            forecast: Some(SmolStr::new_static("2.3%")),
+            previous: Some(SmolStr::new_static("2.3%")),
         },
     ];
 
     let mut st = hub.state.write();
-    st.etf = Ok(CryptocurrencyEtf {
-        btc,
-        timestamp: ts(1_773_900_000_000),
-        ..Default::default()
-    });
-    st.fear_and_greed = Ok(FearAndGreedIndex {
+    st.etf = Ok(Some(CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: EtfAsset::Btc,
+            tickers: vec![SmolStr::new_static("IBIT"), SmolStr::new_static("FBTC")],
+            rows,
+        }],
+        updated_at_ms: ts(1_773_900_000_000),
+    }));
+    st.fear_and_greed = Ok(Some(FearAndGreedSnapshot {
         current: 72,
         yesterday: Some(FearAndGreedPoint {
-            date: SmolStr::new_static("2026-03-18"),
+            date: CalendarDate {
+                year: 2026,
+                month: 3,
+                day: 18,
+            },
             score: 68,
         }),
         last_week: Some(FearAndGreedPoint {
-            date: SmolStr::new_static("2026-03-12"),
+            date: CalendarDate {
+                year: 2026,
+                month: 3,
+                day: 12,
+            },
             score: 61,
         }),
         last_month: Some(FearAndGreedPoint {
-            date: SmolStr::new_static("2026-02-19"),
+            date: CalendarDate {
+                year: 2026,
+                month: 2,
+                day: 19,
+            },
             score: 54,
         }),
         last_year: Some(FearAndGreedPoint {
-            date: SmolStr::new_static("2025-03-19"),
+            date: CalendarDate {
+                year: 2025,
+                month: 3,
+                day: 19,
+            },
             score: 48,
         }),
         yearly_high: Some(FearAndGreedPoint {
-            date: SmolStr::new_static("2026-01-18"),
+            date: CalendarDate {
+                year: 2026,
+                month: 1,
+                day: 18,
+            },
             score: 84,
         }),
         yearly_low: Some(FearAndGreedPoint {
-            date: SmolStr::new_static("2025-09-07"),
+            date: CalendarDate {
+                year: 2025,
+                month: 9,
+                day: 7,
+            },
             score: 26,
         }),
-        timestamp: ts(1_773_900_000_000),
-    });
-    st.pizza = Ok(PentagonPizzaIndex {
+        updated_at_ms: ts(1_773_900_000_000),
+    }));
+    st.pizza = Ok(Some(PentagonPizzaIndexSnapshot {
         defcon_level: 3,
-        observed_at: ts(1_773_899_400_000),
-        timestamp: ts(1_773_900_000_000),
-    });
-    st.calendar = Ok(FinancialCalendar {
+        observed_at_ms: ts(1_773_899_400_000),
+        updated_at_ms: ts(1_773_900_000_000),
+    }));
+    st.calendar = Ok(Some(EconomicCalendarSnapshot {
         events: cal_events,
-        timestamp: ts(1_773_900_000_000),
-    });
+        updated_at_ms: ts(1_773_900_000_000),
+    }));
 }
 
 fn push_intel_streams(hub: &InMemoryKytrixHub) {
     let ships = vec![
         ShippingShip {
             mmsi: 477_111_001,
-            imo: 9_801_111,
-            call_sign: SmolStr::new_static("VRAA1"),
             name: SmolStr::new_static("PACIFIC MERIDIAN"),
-            destination: SmolStr::new_static("FUJAIRAH"),
             ship_type: 80,
-            flag_mid: 477,
-            draught: 145,
-            dim_to_bow: 240,
-            dim_to_stern: 90,
-            dim_to_port: 30,
-            dim_to_starboard: 30,
-            eta_month: 3,
-            eta_day: 21,
-            eta_hour: 10,
-            eta_minute: 30,
-            static_updated_at: ts(1_773_900_000_000),
+            flag: Some(SmolStr::new_static("HK")),
+            destination: Some(SmolStr::new_static("FUJAIRAH")),
+            imo: Some(9_801_111),
+            callsign: Some(SmolStr::new_static("VRAA1")),
+            length_m: Some(330),
+            width_m: Some(60),
+            static_updated_at_ms: ts(1_773_900_000_000),
         },
         ShippingShip {
             mmsi: 636_222_109,
-            imo: 9_802_222,
-            call_sign: SmolStr::new_static("A8BB2"),
             name: SmolStr::new_static("HORMUZ VANGUARD"),
-            destination: SmolStr::new_static("SINGAPORE"),
             ship_type: 81,
-            flag_mid: 636,
-            draught: 158,
-            dim_to_bow: 260,
-            dim_to_stern: 70,
-            dim_to_port: 30,
-            dim_to_starboard: 30,
-            eta_month: 3,
-            eta_day: 25,
-            eta_hour: 14,
-            eta_minute: 0,
-            static_updated_at: ts(1_773_900_000_000),
+            flag: Some(SmolStr::new_static("LR")),
+            destination: Some(SmolStr::new_static("SINGAPORE")),
+            imo: Some(9_802_222),
+            callsign: Some(SmolStr::new_static("A8BB2")),
+            length_m: Some(330),
+            width_m: Some(60),
+            static_updated_at_ms: ts(1_773_900_000_000),
         },
         ShippingShip {
             mmsi: 219_555_014,
-            imo: 9_803_333,
-            call_sign: SmolStr::new_static("OZCC3"),
             name: SmolStr::new_static("NORDIC TRADER"),
-            destination: SmolStr::new_static("JEBEL ALI"),
             ship_type: 70,
-            flag_mid: 219,
-            draught: 112,
-            dim_to_bow: 180,
-            dim_to_stern: 50,
-            dim_to_port: 18,
-            dim_to_starboard: 18,
-            eta_month: 3,
-            eta_day: 20,
-            eta_hour: 8,
-            eta_minute: 15,
-            static_updated_at: ts(1_773_900_000_000),
+            flag: Some(SmolStr::new_static("DK")),
+            destination: Some(SmolStr::new_static("JEBEL ALI")),
+            imo: Some(9_803_333),
+            callsign: Some(SmolStr::new_static("OZCC3")),
+            length_m: Some(230),
+            width_m: Some(36),
+            static_updated_at_ms: ts(1_773_900_000_000),
         },
         ShippingShip {
             mmsi: 538_901_332,
-            imo: 9_804_444,
-            call_sign: SmolStr::new_static("V7DD4"),
             name: SmolStr::new_static("ARABIAN CREST"),
-            destination: SmolStr::new_static("RAS TANURA"),
             ship_type: 82,
-            flag_mid: 538,
-            draught: 130,
-            dim_to_bow: 210,
-            dim_to_stern: 65,
-            dim_to_port: 24,
-            dim_to_starboard: 24,
-            eta_month: 3,
-            eta_day: 22,
-            eta_hour: 6,
-            eta_minute: 45,
-            static_updated_at: ts(1_773_900_000_000),
+            flag: Some(SmolStr::new_static("MH")),
+            destination: Some(SmolStr::new_static("RAS TANURA")),
+            imo: Some(9_804_444),
+            callsign: Some(SmolStr::new_static("V7DD4")),
+            length_m: Some(275),
+            width_m: Some(48),
+            static_updated_at_ms: ts(1_773_900_000_000),
         },
         ShippingShip {
             mmsi: 353_412_777,
-            imo: 9_805_555,
-            call_sign: SmolStr::new_static("3FEE5"),
             name: SmolStr::new_static("GULF EXPRESS"),
-            destination: SmolStr::new_static("MUMBAI"),
             ship_type: 71,
-            flag_mid: 353,
-            draught: 104,
-            dim_to_bow: 165,
-            dim_to_stern: 45,
-            dim_to_port: 16,
-            dim_to_starboard: 16,
-            eta_month: 3,
-            eta_day: 23,
-            eta_hour: 19,
-            eta_minute: 0,
-            static_updated_at: ts(1_773_900_000_000),
+            flag: Some(SmolStr::new_static("PA")),
+            destination: Some(SmolStr::new_static("MUMBAI")),
+            imo: Some(9_805_555),
+            callsign: Some(SmolStr::new_static("3FEE5")),
+            length_m: Some(210),
+            width_m: Some(32),
+            static_updated_at_ms: ts(1_773_900_000_000),
         },
     ];
     let positions = vec![
         ShippingPosition {
             mmsi: 477_111_001,
-            latitude_microdeg: 26_420_000,
-            longitude_microdeg: 56_420_000,
-            sog: 138,
-            cog: 640,
-            heading: 64,
-            nav_status: 0,
-            last_update: ts(1_773_900_000_000),
+            lat_microdeg: 26_420_000,
+            lon_microdeg: 56_420_000,
+            heading: Some(64),
+            updated_at_ms: ts(1_773_900_000_000),
         },
         ShippingPosition {
             mmsi: 636_222_109,
-            latitude_microdeg: 26_120_000,
-            longitude_microdeg: 56_850_000,
-            sog: 152,
-            cog: 1_320,
-            heading: 132,
-            nav_status: 0,
-            last_update: ts(1_773_900_000_000),
+            lat_microdeg: 26_120_000,
+            lon_microdeg: 56_850_000,
+            heading: Some(132),
+            updated_at_ms: ts(1_773_900_000_000),
         },
         ShippingPosition {
             mmsi: 219_555_014,
-            latitude_microdeg: 26_610_000,
-            longitude_microdeg: 56_180_000,
-            sog: 125,
-            cog: 2_580,
-            heading: 258,
-            nav_status: 0,
-            last_update: ts(1_773_900_000_000),
+            lat_microdeg: 26_610_000,
+            lon_microdeg: 56_180_000,
+            heading: Some(258),
+            updated_at_ms: ts(1_773_900_000_000),
         },
         ShippingPosition {
             mmsi: 538_901_332,
-            latitude_microdeg: 25_940_000,
-            longitude_microdeg: 55_620_000,
-            sog: 0,
-            cog: 3_600,
-            heading: 511,
-            nav_status: 1,
-            last_update: ts(1_773_900_000_000),
+            lat_microdeg: 25_940_000,
+            lon_microdeg: 55_620_000,
+            heading: None,
+            updated_at_ms: ts(1_773_900_000_000),
         },
         ShippingPosition {
             mmsi: 353_412_777,
-            latitude_microdeg: 25_680_000,
-            longitude_microdeg: 57_120_000,
-            sog: 141,
-            cog: 3_150,
-            heading: 315,
-            nav_status: 0,
-            last_update: ts(1_773_900_000_000),
+            lat_microdeg: 25_680_000,
+            lon_microdeg: 57_120_000,
+            heading: Some(315),
+            updated_at_ms: ts(1_773_900_000_000),
         },
     ];
     let update = ShippingUpdate {
         area: ShippingArea::Hormuz,
         epoch: 1,
+        seq: 1,
+        base_seq: 0,
         keyframe: true,
-        sequence: 1,
-        base: 0,
         ships,
         positions,
         removed: Vec::new(),
-        timestamp: ts(1_773_900_000_000),
+        timestamp_ms: ts(1_773_900_000_000),
     };
-    let news_items = [
+    let news_items = vec![
         NewsItem {
-            timestamp: ts(1_773_899_900_000),
+            id: SmolStr::new_static("intel-news-1"),
             kind: NewsKind::Crypto,
+            source: NewsSource::Telegram,
+            channel: Some(SmolStr::new_static("theblockbeats")),
             title: Some(SmolStr::new_static(
                 "Spot Bitcoin ETFs record $461M single-day net inflow",
             )),
             content: SmolStr::new_static(
                 "Institutional demand accelerates across IBIT and FBTC as BTC breaks above $96,800.",
             ),
+            url: None,
+            published_at_ms: ts(1_773_899_900_000),
         },
         NewsItem {
-            timestamp: ts(1_773_899_600_000),
+            id: SmolStr::new_static("intel-news-2"),
             kind: NewsKind::Political,
+            source: NewsSource::FinancialJuice,
+            channel: None,
             title: Some(SmolStr::new_static(
                 "Strait of Hormuz maritime transit advisory updated",
             )),
             content: SmolStr::new_static(
                 "Commercial tanker traffic remains steady across eastbound and westbound lanes.",
             ),
+            url: None,
+            published_at_ms: ts(1_773_899_600_000),
         },
         NewsItem {
-            timestamp: ts(1_773_899_200_000),
+            id: SmolStr::new_static("intel-news-3"),
             kind: NewsKind::General,
+            source: NewsSource::FinancialJuice,
+            channel: None,
             title: Some(SmolStr::new_static(
                 "Federal Reserve holds policy rate steady ahead of Q2",
             )),
             content: SmolStr::new_static(
                 "Updated projections keep two rate adjustments on the table for the second half.",
             ),
+            url: None,
+            published_at_ms: ts(1_773_899_200_000),
         },
     ];
 
     let st = hub.state.read();
+    if let Ok(Some(etf)) = &st.etf {
+        for producer in &st.etf_producers {
+            let _ = producer.try_push(etf.clone());
+        }
+    }
+    if let Ok(Some(cal)) = &st.calendar {
+        for producer in &st.calendar_producers {
+            let _ = producer.try_push(cal.clone());
+        }
+    }
+    if let Ok(Some(fg)) = &st.fear_and_greed {
+        for producer in &st.fear_and_greed_producers {
+            let _ = producer.try_push(*fg);
+        }
+    }
+    if let Ok(Some(pizza)) = &st.pizza {
+        for producer in &st.pizza_producers {
+            let _ = producer.try_push(*pizza);
+        }
+    }
     for producer in &st.shipping_producers {
         let _ = producer.try_push(update.clone());
     }
+    let news_snapshot = NewsEvent::Snapshot(news_items);
     for producer in &st.news_producers {
-        for item in &news_items {
-            let _ = producer.try_push(item.clone());
-        }
+        let _ = producer.try_push(news_snapshot.clone());
     }
 }
 

@@ -264,12 +264,12 @@ fn mount_transfer_row(
 ) {
     let palette = ctx.theme.palette;
     let direction = TransferDirection::resolve(
-        transfer.from_address.as_str(),
-        transfer.to_address.as_str(),
+        transfer.from_address.as_deref(),
+        transfer.to_address.as_deref(),
         env.monitored,
     );
     let amount_text = format_smolstr!("{} {}", transfer.amount, transfer.token_symbol);
-    let time_text = format_transfer_time(transfer.timestamp.as_i64(), env.time_zone);
+    let time_text = format_transfer_time(transfer.timestamp_ms.as_i64(), env.time_zone);
 
     let row = ctx.mount_box(
         slot,
@@ -389,26 +389,28 @@ fn mount_transfer_row(
         },
     );
 
-    let tx_url = solscan_tx_url(transfer.event_id.as_str());
-    let tx_actions = Rc::clone(env.actions);
-    let tx_wake = env.dispatcher.clone();
-    let tx_wrap = ctx.mount_box(
-        right_group,
-        LayoutStyle::default().row().flex_shrink(0.0),
-        VisualStyle::default(),
-    );
-    IconButton::new(
-        IconName::ExternalLink,
-        format_smolstr!("Solscan TX: {}", transfer.event_id),
-    )
-    .tone(ButtonTone::Ghost)
-    .size(ControlSize::Xs)
-    .mount_with(ctx, tx_wrap, move || {
-        tx_actions
-            .borrow_mut()
-            .push(UiAction::OpenUrl(tx_url.clone()));
-        tx_wake.wake();
-    });
+    if !transfer.tx_hash.is_empty() {
+        let tx_url = solscan_tx_url(transfer.tx_hash.as_str());
+        let tx_actions = Rc::clone(env.actions);
+        let tx_wake = env.dispatcher.clone();
+        let tx_wrap = ctx.mount_box(
+            right_group,
+            LayoutStyle::default().row().flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        IconButton::new(
+            IconName::ExternalLink,
+            format_smolstr!("Solscan TX: {}", transfer.tx_hash),
+        )
+        .tone(ButtonTone::Ghost)
+        .size(ControlSize::Xs)
+        .mount_with(ctx, tx_wrap, move || {
+            tx_actions
+                .borrow_mut()
+                .push(UiAction::OpenUrl(tx_url.clone()));
+            tx_wake.wake();
+        });
+    }
 
     let from_label = env.lang.text("widget.solana_wallet.from");
     mount_address_line(
@@ -416,8 +418,11 @@ fn mount_transfer_row(
         content,
         AddressLineSpec {
             label: from_label,
-            address: &transfer.from_address,
-            is_monitored: env.monitored.contains(transfer.from_address.as_str()),
+            address: transfer.from_address.as_ref(),
+            is_monitored: transfer
+                .from_address
+                .as_ref()
+                .is_some_and(|addr| env.monitored.contains(addr.as_str())),
             side_tag: "From",
         },
         env,
@@ -429,8 +434,11 @@ fn mount_transfer_row(
         content,
         AddressLineSpec {
             label: to_label,
-            address: &transfer.to_address,
-            is_monitored: env.monitored.contains(transfer.to_address.as_str()),
+            address: transfer.to_address.as_ref(),
+            is_monitored: transfer
+                .to_address
+                .as_ref()
+                .is_some_and(|addr| env.monitored.contains(addr.as_str())),
             side_tag: "To",
         },
         env,
@@ -448,7 +456,7 @@ fn mount_transfer_row(
 
 struct AddressLineSpec<'a> {
     label: SmolStr,
-    address: &'a SmolStr,
+    address: Option<&'a SmolStr>,
     is_monitored: bool,
     side_tag: &'static str,
 }
@@ -486,10 +494,14 @@ fn mount_address_line(
             .flex_shrink(0.0),
     );
 
+    let addr_text = spec
+        .address
+        .cloned()
+        .unwrap_or_else(|| SmolStr::new_static("--"));
     mount_mono_text(
         ctx,
         line,
-        spec.address.clone(),
+        addr_text,
         MonoTextSpec {
             role: TextRole::Code,
             weight: if spec.is_monitored { 600 } else { 400 },
@@ -503,48 +515,50 @@ fn mount_address_line(
         },
     );
 
-    let buttons = ctx.mount_box(
-        line,
-        LayoutStyle::default()
-            .row()
-            .flex_shrink(0.0)
-            .align_center()
-            .gap(px(2.0), px(0.0)),
-        VisualStyle::default(),
-    );
+    if let Some(address) = spec.address {
+        let buttons = ctx.mount_box(
+            line,
+            LayoutStyle::default()
+                .row()
+                .flex_shrink(0.0)
+                .align_center()
+                .gap(px(2.0), px(0.0)),
+            VisualStyle::default(),
+        );
 
-    let copy_prefix = env.lang.text("window.account.copy_wallet_address");
-    let copy_addr = spec.address.clone();
-    let copy_actions = Rc::clone(env.actions);
-    let copy_wake = env.dispatcher.clone();
-    IconButton::new(
-        IconName::Copy,
-        format_smolstr!("{copy_prefix} ({}): {}", spec.side_tag, spec.address),
-    )
-    .tone(ButtonTone::Ghost)
-    .size(ControlSize::Xs)
-    .mount_with(ctx, buttons, move || {
-        copy_actions
-            .borrow_mut()
-            .push(UiAction::CopyAddress(copy_addr.clone()));
-        copy_wake.wake();
-    });
+        let copy_prefix = env.lang.text("window.account.copy_wallet_address");
+        let copy_addr = address.clone();
+        let copy_actions = Rc::clone(env.actions);
+        let copy_wake = env.dispatcher.clone();
+        IconButton::new(
+            IconName::Copy,
+            format_smolstr!("{copy_prefix} ({}): {}", spec.side_tag, address),
+        )
+        .tone(ButtonTone::Ghost)
+        .size(ControlSize::Xs)
+        .mount_with(ctx, buttons, move || {
+            copy_actions
+                .borrow_mut()
+                .push(UiAction::CopyAddress(copy_addr.clone()));
+            copy_wake.wake();
+        });
 
-    let explorer_url = solscan_account_url(spec.address.as_str());
-    let link_actions = Rc::clone(env.actions);
-    let link_wake = env.dispatcher.clone();
-    IconButton::new(
-        IconName::Link,
-        format_smolstr!("Solscan Account ({}): {}", spec.side_tag, spec.address),
-    )
-    .tone(ButtonTone::Ghost)
-    .size(ControlSize::Xs)
-    .mount_with(ctx, buttons, move || {
-        link_actions
-            .borrow_mut()
-            .push(UiAction::OpenUrl(explorer_url.clone()));
-        link_wake.wake();
-    });
+        let explorer_url = solscan_account_url(address.as_str());
+        let link_actions = Rc::clone(env.actions);
+        let link_wake = env.dispatcher.clone();
+        IconButton::new(
+            IconName::Link,
+            format_smolstr!("Solscan Account ({}): {}", spec.side_tag, address),
+        )
+        .tone(ButtonTone::Ghost)
+        .size(ControlSize::Xs)
+        .mount_with(ctx, buttons, move || {
+            link_actions
+                .borrow_mut()
+                .push(UiAction::OpenUrl(explorer_url.clone()));
+            link_wake.wake();
+        });
+    }
 }
 
 pub struct MonoTextSpec {

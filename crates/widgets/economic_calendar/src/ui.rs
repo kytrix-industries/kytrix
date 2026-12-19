@@ -11,23 +11,19 @@ use ui::{
     finance::data_grid::{
         DataGrid, DataGridHandle, DataGridModel, DataGridRowKind, GridColumn, GridScrollCallback,
     },
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::ContentBox,
-    },
+    kit::{context::UiContext, icon::IconName},
     math::{LogicalEdges, LogicalPx, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, IconSize, TextRole, Theme},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
+    theme::{ControlSize, TextRole, Theme},
     tree::NodeId,
 };
 use widget::services::LanguageState;
 
 use crate::model::{
     CalendarEvent, CalendarRow, CalendarTable, Importance, day_label_text, filter_choice_text,
-    format_countdown, format_time, weekday_key,
+    format_time, weekday_key,
 };
 
 const NARROW_BREAKPOINT_PX: f32 = 560.0;
@@ -38,9 +34,12 @@ const NARROW_IMPORTANCE_WIDTH_PX: f32 = 114.0;
 const NARROW_DATE_WIDTH_PX: f32 = 114.0;
 const NARROW_COUNTRY_WIDTH_PX: f32 = 88.0;
 
-const COL_IMPORTANCE_WIDTH_PX: f32 = 74.0;
-const COL_TIME_WIDTH_PX: f32 = 54.0;
-const COL_COUNTRY_WIDTH_PX: f32 = 58.0;
+const COL_IMPORTANCE_WIDTH_PX: f32 = 62.0;
+const COL_TIME_WIDTH_PX: f32 = 42.0;
+const COL_COUNTRY_WIDTH_PX: f32 = 52.0;
+const COL_ACTUAL_WIDTH_PX: f32 = 56.0;
+const COL_FORECAST_WIDTH_PX: f32 = 56.0;
+const COL_PREVIOUS_WIDTH_PX: f32 = 56.0;
 
 const DOT_DIAMETER_PX: f32 = 6.0;
 
@@ -48,10 +47,12 @@ const COL_IMPORTANCE: usize = 0;
 const COL_TIME: usize = 1;
 const COL_COUNTRY: usize = 2;
 const COL_NAME: usize = 3;
+const COL_ACTUAL: usize = 4;
+const COL_FORECAST: usize = 5;
+const COL_PREVIOUS: usize = 6;
 
 #[derive(Clone, Copy, Debug)]
 pub enum UiAction {
-    Refresh,
     SelectImportance(usize),
     SelectDate(usize),
     SelectCountry(usize),
@@ -61,12 +62,6 @@ pub enum UiAction {
 }
 
 pub type UiActionQueue = Rc<RefCell<Vec<UiAction>>>;
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ToolbarHandles {
-    pub countdown_pill: Option<NodeId>,
-    pub countdown_text: Option<NodeId>,
-}
 
 #[derive(Clone, Copy, Debug)]
 pub struct BodySlots {
@@ -155,95 +150,6 @@ pub fn refresh_body_slot_theme(ctx: &mut UiContext<'_>, slots: BodySlots) {
         VisualStyle::default().with_background(ctx.theme.palette.divider),
     );
     ctx.window.mark_scene_dirty();
-}
-
-pub fn render_toolbar(
-    ctx: &mut UiContext<'_>,
-    toolbar_slot: NodeId,
-    countdown_secs: Option<u64>,
-    refresh_disabled: bool,
-    actions: &UiActionQueue,
-    dispatcher: &Dispatcher,
-    lang: &LanguageState,
-) -> ToolbarHandles {
-    clear_children_and_layout_cache(ctx, toolbar_slot);
-
-    let mut countdown_pill = None;
-    let mut countdown_text = None;
-
-    if let Some(secs) = countdown_secs {
-        let label = format_countdown(secs);
-        let pill = ContentBox::new()
-            .layout(
-                LayoutStyle::default()
-                    .row()
-                    .height(ControlSize::Xs.height())
-                    .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-                    .align_center()
-                    .gap(px(4.0), px(0.0))
-                    .flex_shrink(0.0),
-            )
-            .mount(ctx, toolbar_slot);
-        ctx.set_a11y(
-            pill,
-            accesskit::Role::Status,
-            SmolStr::new_static("Next refresh"),
-            Some(label.clone()),
-        );
-        Icon::new(IconName::Clock)
-            .icon_size(IconSize::Xs)
-            .color(ctx.theme.palette.text_muted)
-            .mount(ctx, pill);
-        let mut style = ctx
-            .theme
-            .text_style(TextRole::NumericCompact, ctx.theme.palette.text_secondary);
-        style.wrap = TextWrap::NoWrap;
-        let text_node =
-            ctx.mount_text_styled(pill, label, style, LayoutStyle::default().flex_shrink(0.0));
-        countdown_pill = Some(pill);
-        countdown_text = Some(text_node);
-    }
-
-    let action_queue = Rc::clone(actions);
-    let wake = dispatcher.clone();
-    IconButton::new(
-        IconName::Refresh,
-        lang.text("widget.economic_calendar.refresh"),
-    )
-    .tone(ButtonTone::Default)
-    .size(ControlSize::Xs)
-    .disabled(refresh_disabled)
-    .mount_with(ctx, toolbar_slot, move || {
-        action_queue.borrow_mut().push(UiAction::Refresh);
-        wake.wake();
-    });
-
-    clear_subtree_layout_cache(ctx, toolbar_slot);
-    ToolbarHandles {
-        countdown_pill,
-        countdown_text,
-    }
-}
-
-pub fn update_countdown_in_place(
-    ctx: &mut UiContext<'_>,
-    handles: ToolbarHandles,
-    remaining_secs: u64,
-) -> bool {
-    let Some(text_node) = handles.countdown_text else {
-        return false;
-    };
-    let label = format_countdown(remaining_secs);
-    let changed =
-        ctx.window.text(text_node).is_some() && ctx.window.set_text(text_node, label.clone());
-    if changed {
-        invalidate_ancestors_layout(ctx, text_node);
-        if let Some(pill) = handles.countdown_pill {
-            ctx.window.set_a11y_value(pill, Some(label));
-        }
-        ctx.window.mark_scene_dirty();
-    }
-    changed
 }
 
 pub fn is_narrow_width(width_px: f32) -> bool {
@@ -579,6 +485,23 @@ pub fn render_grid(ctx: &mut UiContext<'_>, state: GridRender<'_>) {
         )
         .fixed(px(COL_COUNTRY_WIDTH_PX)),
         GridColumn::new("name", lang.text("widget.economic_calendar.name"), 1.0),
+        GridColumn::new("actual", lang.text("widget.economic_calendar.actual"), 0.0)
+            .numeric()
+            .fixed(px(COL_ACTUAL_WIDTH_PX)),
+        GridColumn::new(
+            "forecast",
+            lang.text("widget.economic_calendar.forecast"),
+            0.0,
+        )
+        .numeric()
+        .fixed(px(COL_FORECAST_WIDTH_PX)),
+        GridColumn::new(
+            "previous",
+            lang.text("widget.economic_calendar.previous"),
+            0.0,
+        )
+        .numeric()
+        .fixed(px(COL_PREVIOUS_WIDTH_PX)),
     ];
 
     let on_scroll: Option<GridScrollCallback> = {
@@ -737,6 +660,47 @@ fn render_event_cell(
                 );
             }
         }
+        COL_ACTUAL => render_value_cell(
+            ctx,
+            cell,
+            event.actual.as_ref(),
+            ctx.theme.palette.text_primary,
+        ),
+        COL_FORECAST => render_value_cell(
+            ctx,
+            cell,
+            event.forecast.as_ref(),
+            ctx.theme.palette.text_secondary,
+        ),
+        COL_PREVIOUS => render_value_cell(
+            ctx,
+            cell,
+            event.previous.as_ref(),
+            ctx.theme.palette.text_secondary,
+        ),
         _ => {}
     }
+}
+
+fn render_value_cell(
+    ctx: &mut UiContext<'_>,
+    cell: NodeId,
+    value: Option<&SmolStr>,
+    value_color: Color,
+) {
+    let (text, color) = match value {
+        Some(value) => (value.clone(), value_color),
+        None => (SmolStr::new_static("--"), ctx.theme.palette.text_dim),
+    };
+    let mut style = ctx.theme.text_style(TextRole::NumericCompact, color);
+    style.wrap = TextWrap::NoWrap;
+    style.overflow = TextOverflow::Ellipsis;
+    style.max_lines = Some(1);
+    style.align = TextAlign::End;
+    ctx.mount_text_styled(
+        cell,
+        text,
+        style,
+        LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
+    );
 }

@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -15,15 +15,15 @@ use data_core::{
 use i18n::locale::Locale;
 use kytrix_model::{
     domains::{
-        CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar, FinancialIndexTick,
-        FinancialIndicesCatalog, NewsItem as StreamNewsItem, NewsKind, PentagonPizzaIndex,
-        ShippingArea, ShippingUpdate, WalletChain, WalletSelection, WalletSelectionsPage,
-        WalletTransfer, XPostsBatch, XSelection, XSelectionsPage, XStreamEvent, XUserProfile,
+        CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote,
+        MarketIndicesCatalog, NewsEvent, NewsItem as StreamNewsItem, NewsKind, NewsSource,
+        PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain, WalletSelection,
+        WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     memory::InMemoryKytrixHub,
     ports::KytrixDataSource,
-    session::SessionEntitlements,
+    session::{PlanCode, PlanFeatures, SessionEntitlements},
 };
 use proptest::prelude::*;
 use smol_str::{SmolStr, format_smolstr};
@@ -91,6 +91,7 @@ impl NewsSoundPlayer for SpySoundPlayer {
 struct TestSource {
     hub: InMemoryKytrixHub,
     subscribe_error: Mutex<Option<KytrixError>>,
+    next_id: AtomicU64,
 }
 
 impl TestSource {
@@ -98,6 +99,7 @@ impl TestSource {
         Self {
             hub: InMemoryKytrixHub::new(),
             subscribe_error: Mutex::new(subscribe_error),
+            next_id: AtomicU64::new(1),
         }
     }
 
@@ -108,19 +110,60 @@ impl TestSource {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = error;
     }
 
-    fn push_news(&self, timestamp: i64, kind: NewsKind, title: Option<&str>, content: &str) {
-        let item = StreamNewsItem {
+    fn set_news_entitled(&self, entitled: bool) {
+        self.hub.set_entitlements(Some(SessionEntitlements {
+            revision: 1,
+            plan: if entitled {
+                PlanCode::Plus
+            } else {
+                PlanCode::Free
+            },
+            features: PlanFeatures {
+                news: entitled,
+                ..PlanFeatures::default()
+            },
+            next_change_at: None,
+        }));
+    }
+
+    fn make_item(
+        &self,
+        timestamp: i64,
+        kind: NewsKind,
+        source: NewsSource,
+        title: Option<&str>,
+        content: &str,
+        url: Option<&str>,
+    ) -> StreamNewsItem {
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        StreamNewsItem {
+            id: format_smolstr!("news-{seq}"),
             kind,
+            source,
+            channel: None,
             title: title.map(SmolStr::new),
             content: SmolStr::new(content),
-            timestamp: UnixMillis::new(timestamp).expect("non-negative timestamp"),
-        };
+            url: url.map(SmolStr::new),
+            published_at_ms: UnixMillis::new(timestamp).expect("non-negative timestamp"),
+        }
+    }
+
+    fn push_event(&self, event: NewsEvent) {
         let state = self.hub.state.read();
         for producer in &state.news_producers {
             if !producer.is_closed() {
-                let _ = producer.try_push(item.clone());
+                let _ = producer.try_push(event.clone());
             }
         }
+    }
+
+    fn push_snapshot(&self, items: Vec<StreamNewsItem>) {
+        self.push_event(NewsEvent::Snapshot(items));
+    }
+
+    fn push_news(&self, timestamp: i64, kind: NewsKind, title: Option<&str>, content: &str) {
+        let item = self.make_item(timestamp, kind, NewsSource::Telegram, title, content, None);
+        self.push_event(NewsEvent::Item(item));
     }
 }
 
@@ -133,29 +176,37 @@ impl KytrixDataSource for TestSource {
         self.hub.subscribe_entitlements()
     }
 
-    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>> {
-        self.hub.fetch_cryptocurrency_etf()
-    }
-
-    fn fetch_financial_indices(
+    fn subscribe_crypto_etf(
         &self,
-    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>> {
-        self.hub.fetch_financial_indices()
+    ) -> BoxFuture<'_, Result<DataStream<CryptoEtfSnapshot>, KytrixError>> {
+        self.hub.subscribe_crypto_etf()
     }
 
-    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>> {
-        self.hub.fetch_financial_calendar()
+    fn subscribe_market_indices_catalog(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndicesCatalog>, KytrixError>> {
+        self.hub.subscribe_market_indices_catalog()
     }
 
-    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>> {
-        self.hub.fetch_fear_and_greed()
+    fn subscribe_economic_calendar(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>> {
+        self.hub.subscribe_economic_calendar()
     }
 
-    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>> {
-        self.hub.fetch_pentagon_pizza()
+    fn subscribe_fear_and_greed(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>> {
+        self.hub.subscribe_fear_and_greed()
     }
 
-    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<StreamNewsItem>, KytrixError>> {
+    fn subscribe_pentagon_pizza_index(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>> {
+        self.hub.subscribe_pentagon_pizza_index()
+    }
+
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
         if let Some(error) = self
             .subscribe_error
             .lock()
@@ -171,11 +222,11 @@ impl KytrixDataSource for TestSource {
         fut
     }
 
-    fn subscribe_financial_indices(
+    fn subscribe_market_indices(
         &self,
         codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>> {
-        self.hub.subscribe_financial_indices(codes)
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexQuote>, KytrixError>> {
+        self.hub.subscribe_market_indices(codes)
     }
 
     fn subscribe_shipping_chokepoint(
@@ -188,7 +239,7 @@ impl KytrixDataSource for TestSource {
     fn wallet_selections(
         &self,
         chain: WalletChain,
-    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>> {
+    ) -> BoxFuture<'_, Result<Vec<WalletSelection>, KytrixError>> {
         self.hub.wallet_selections(chain)
     }
 
@@ -196,7 +247,7 @@ impl KytrixDataSource for TestSource {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         self.hub.add_wallet_selection(chain, address)
     }
 
@@ -204,7 +255,7 @@ impl KytrixDataSource for TestSource {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<()>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         self.hub.remove_wallet_selection(chain, address)
     }
 
@@ -222,23 +273,30 @@ impl KytrixDataSource for TestSource {
         self.hub.search_x_users(query)
     }
 
-    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>> {
+    fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
         self.hub.x_selections()
     }
 
-    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>> {
-        self.hub.add_x_selection(username)
+    fn add_x_selection(&self, x_user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
+        self.hub.add_x_selection(x_user_id)
     }
 
-    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>> {
+    fn remove_x_selection(
+        &self,
+        x_user_id: u64,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
         self.hub.remove_x_selection(x_user_id)
     }
 
-    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
-        self.hub.fetch_x_posts()
+    fn fetch_x_posts(
+        &self,
+        x_user_id: Option<u64>,
+        limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        self.hub.fetch_x_posts(x_user_id, limit)
     }
 
-    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>> {
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XFeedEvent>, KytrixError>> {
         self.hub.subscribe_x()
     }
 }
@@ -252,6 +310,31 @@ struct TestRig {
 impl TestRig {
     fn set_subscribe_error(&self, error: Option<KytrixError>) {
         self.source.set_subscribe_error(error);
+    }
+
+    fn set_news_entitled(&self, entitled: bool) {
+        self.source.set_news_entitled(entitled);
+    }
+
+    fn push_event(&self, event: NewsEvent) {
+        self.source.push_event(event);
+    }
+
+    fn push_snapshot(&self, items: Vec<StreamNewsItem>) {
+        self.source.push_snapshot(items);
+    }
+
+    fn make_item(
+        &self,
+        timestamp: i64,
+        kind: NewsKind,
+        source: NewsSource,
+        title: Option<&str>,
+        content: &str,
+        url: Option<&str>,
+    ) -> StreamNewsItem {
+        self.source
+            .make_item(timestamp, kind, source, title, content, url)
     }
 
     fn push_news(&self, timestamp: i64, kind: NewsKind, title: Option<&str>, content: &str) {
@@ -368,38 +451,69 @@ fn descriptor_config_model_throttle_timestamp_and_audio_invariants() {
     let mut feed = NewsFeed::new();
     for ts in 0..(MAX_NEWS_ITEMS as i64 + 10) {
         assert!(feed.push(StreamNewsItem {
-            timestamp: UnixMillis::new(ts).expect("valid ts"),
+            id: format_smolstr!("n-{ts}"),
+            kind: NewsKind::General,
+            source: NewsSource::Telegram,
+            channel: None,
             title: Some(format_smolstr!("Title {ts}")),
             content: format_smolstr!("Body {ts}"),
-            kind: NewsKind::General,
+            url: None,
+            published_at_ms: UnixMillis::new(ts).expect("valid ts"),
         }));
     }
     assert_eq!(feed.len(), MAX_NEWS_ITEMS);
     assert_eq!(feed.items()[0].timestamp, MAX_NEWS_ITEMS as i64 + 9);
     assert_eq!(feed.items()[MAX_NEWS_ITEMS - 1].timestamp, 10);
     assert!(!feed.push(StreamNewsItem {
-        timestamp: UnixMillis::new(5).expect("valid ts"),
+        id: SmolStr::new_static("n-stale"),
+        kind: NewsKind::Crypto,
+        source: NewsSource::Telegram,
+        channel: None,
         title: None,
         content: SmolStr::new_static("Stale"),
-        kind: NewsKind::Crypto,
+        url: None,
+        published_at_ms: UnixMillis::new(5).expect("valid ts"),
+    }));
+    assert!(!feed.push(StreamNewsItem {
+        id: format_smolstr!("n-{}", MAX_NEWS_ITEMS as i64 + 9),
+        kind: NewsKind::General,
+        source: NewsSource::Telegram,
+        channel: None,
+        title: Some(SmolStr::new_static("Duplicate")),
+        content: SmolStr::new_static("Duplicate body"),
+        url: None,
+        published_at_ms: UnixMillis::new(MAX_NEWS_ITEMS as i64 + 99).expect("valid ts"),
     }));
 
     let mut tied = NewsFeed::new();
     tied.push(StreamNewsItem {
-        timestamp: UnixMillis::new(100).expect("valid ts"),
+        id: SmolStr::new_static("t-1"),
+        kind: NewsKind::General,
+        source: NewsSource::Telegram,
+        channel: Some(SmolStr::new_static("chan1")),
         title: None,
         content: SmolStr::new_static("First"),
-        kind: NewsKind::General,
+        url: None,
+        published_at_ms: UnixMillis::new(100).expect("valid ts"),
     });
     tied.push(StreamNewsItem {
-        timestamp: UnixMillis::new(100).expect("valid ts"),
+        id: SmolStr::new_static("t-2"),
+        kind: NewsKind::Political,
+        source: NewsSource::FinancialJuice,
+        channel: None,
         title: None,
         content: SmolStr::new_static("Second"),
-        kind: NewsKind::Political,
+        url: Some(SmolStr::new_static("https://kytrix.xyz/explicit")),
+        published_at_ms: UnixMillis::new(100).expect("valid ts"),
     });
     assert_eq!(tied.len(), 2);
     assert_eq!(tied.items()[0].content.as_str(), "Second");
     assert_eq!(tied.items()[0].category, NewsCategory::Political);
+    assert_eq!(tied.items()[0].source, NewsSource::FinancialJuice);
+    assert_eq!(
+        tied.items()[0].url.as_deref(),
+        Some("https://kytrix.xyz/explicit")
+    );
 
     assert_eq!(
         format_timestamp(BASE_TIMESTAMP_MS, UtcOffset::UTC).as_str(),
@@ -461,10 +575,14 @@ proptest! {
                 _ => NewsKind::Political,
             };
             let _ = feed.push(StreamNewsItem {
-                timestamp: UnixMillis::new(ts).expect("valid ts"),
+                id: format_smolstr!("prop-{idx}"),
+                kind,
+                source: NewsSource::Telegram,
+                channel: None,
                 title: Some(format_smolstr!("T{idx}")),
                 content: format_smolstr!("Body {idx}"),
-                kind,
+                url: None,
+                published_at_ms: UnixMillis::new(ts).expect("valid ts"),
             });
         }
         prop_assert!(feed.len() <= MAX_NEWS_ITEMS);
@@ -496,24 +614,32 @@ fn signed_out_sign_in_silent_initial_snapshot_categories_timezone_and_link_open(
     wait_for_empty_active(&mut harness);
     assert_eq!(rig.sound.count(), 0);
 
-    rig.push_news(
+    let snap_1 = rig.make_item(
         BASE_TIMESTAMP_MS,
         NewsKind::General,
+        NewsSource::Telegram,
         Some("Global Macro Update"),
         "Central bank policy minutes released today.",
+        None,
     );
-    rig.push_news(
+    let snap_2 = rig.make_item(
         BASE_TIMESTAMP_MS + 60_000,
         NewsKind::Crypto,
+        NewsSource::Telegram,
         Some("Spot ETF Inflows"),
-        "Full breakdown available at https://kytrix.xyz/report/etf.",
+        "Full breakdown available in report.",
+        Some("https://kytrix.xyz/report/etf"),
     );
-    rig.push_news(
+    let snap_3 = rig.make_item(
         BASE_TIMESTAMP_MS + 120_000,
         NewsKind::Political,
+        NewsSource::FinancialJuice,
         Some("Trade Summit Statement"),
         "Ministers concluded talks with a joint communique.",
+        None,
     );
+    rig.push_snapshot(vec![snap_1, snap_2.clone(), snap_3]);
+    rig.push_event(NewsEvent::Item(snap_2));
 
     harness.pump_until(Duration::from_secs(5), |h| {
         let texts = h.visible_texts();
@@ -929,6 +1055,17 @@ fn entitlement_view_plans_rpc_error_retry_and_empty_state() {
     wait_for_empty_active(&mut harness);
     assert_contains_text(harness.window(), "No data");
     assert_not_contains_text(harness.window(), expected_upstream.as_str());
+    assert_no_visible_text_overlap(harness.window());
+
+    rig.set_news_entitled(false);
+    harness.pump_until(Duration::from_secs(5), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains("News access requires an active subscription"))
+    });
+    assert_has_a11y_role(harness.window(), accesskit::Role::Button, "View plans");
+    rig.set_news_entitled(true);
+    wait_for_empty_active(&mut harness);
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(60).idle);
 }

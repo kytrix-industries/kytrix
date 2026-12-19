@@ -8,10 +8,10 @@ use data_core::{
 };
 use kytrix_model::{
     domains::{
-        CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar, FinancialIndexTick,
-        FinancialIndicesCatalog, NewsItem, PentagonPizzaIndex, ShippingArea, ShippingUpdate,
-        WalletChain, WalletSelection, WalletSelectionsPage, WalletTransfer, XPostsBatch,
-        XSelection, XSelectionsPage, XStreamEvent, XUserProfile,
+        CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote,
+        MarketIndicesCatalog, NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate,
+        WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection,
+        XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     ports::KytrixDataSource,
@@ -33,8 +33,8 @@ use crate::{
     endpoints::KytrixEndpoints,
     ws::{
         codec::{
-            invalid_arg, normalize_wallet_address, validate_index_code, validate_x_search_query,
-            validate_x_user_id, validate_x_username,
+            invalid_arg, normalize_wallet_address, validate_index_code, validate_x_posts_limit,
+            validate_x_search_query, validate_x_user_id_num,
         },
         protocol::{ExternalRpc, KytrixClientConfig},
         session::{
@@ -206,29 +206,62 @@ impl KytrixDataSource for KytrixClient {
         self.inner.entitlements_tx.subscribe()
     }
 
-    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>> {
-        Box::pin(self.send_read(ExternalRpc::GetCryptocurrencyEtf))
-    }
-
-    fn fetch_financial_indices(
+    fn subscribe_crypto_etf(
         &self,
-    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>> {
-        Box::pin(self.send_read(ExternalRpc::GetFinancialIndices))
+    ) -> BoxFuture<'_, Result<DataStream<CryptoEtfSnapshot>, KytrixError>> {
+        Box::pin(async move {
+            let (producer, stream) = data_stream_channel(self.inner.stream_capacity);
+            self.send_subscribe(SubscribeRequest::CryptoEtf(producer))
+                .await?;
+            Ok(stream)
+        })
     }
 
-    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>> {
-        Box::pin(self.send_read(ExternalRpc::GetFinancialCalendar))
+    fn subscribe_market_indices_catalog(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndicesCatalog>, KytrixError>> {
+        Box::pin(async move {
+            let (producer, stream) = data_stream_channel(self.inner.stream_capacity);
+            self.send_subscribe(SubscribeRequest::MarketIndicesCatalog(producer))
+                .await?;
+            Ok(stream)
+        })
     }
 
-    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>> {
-        Box::pin(self.send_read(ExternalRpc::GetFearAndGreed))
+    fn subscribe_economic_calendar(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>> {
+        Box::pin(async move {
+            let (producer, stream) = data_stream_channel(self.inner.stream_capacity);
+            self.send_subscribe(SubscribeRequest::EconomicCalendar(producer))
+                .await?;
+            Ok(stream)
+        })
     }
 
-    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>> {
-        Box::pin(self.send_read(ExternalRpc::GetPentagonPizza))
+    fn subscribe_fear_and_greed(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>> {
+        Box::pin(async move {
+            let (producer, stream) = data_stream_channel(self.inner.stream_capacity);
+            self.send_subscribe(SubscribeRequest::FearAndGreed(producer))
+                .await?;
+            Ok(stream)
+        })
     }
 
-    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsItem>, KytrixError>> {
+    fn subscribe_pentagon_pizza_index(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>> {
+        Box::pin(async move {
+            let (producer, stream) = data_stream_channel(self.inner.stream_capacity);
+            self.send_subscribe(SubscribeRequest::PentagonPizzaIndex(producer))
+                .await?;
+            Ok(stream)
+        })
+    }
+
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
         Box::pin(async move {
             let (producer, stream) = data_stream_channel(self.inner.stream_capacity);
             self.send_subscribe(SubscribeRequest::News(producer))
@@ -237,14 +270,14 @@ impl KytrixDataSource for KytrixClient {
         })
     }
 
-    fn subscribe_financial_indices(
+    fn subscribe_market_indices(
         &self,
         codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>> {
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexQuote>, KytrixError>> {
         Box::pin(async move {
             if codes.is_empty() {
                 return Err(invalid_arg(
-                    "financial index subscription codes cannot be empty",
+                    "market index subscription codes cannot be empty",
                 ));
             }
             let mut dedup = AHashSet::with_capacity(codes.len());
@@ -256,7 +289,7 @@ impl KytrixDataSource for KytrixClient {
                 }
             }
             let (producer, stream) = data_stream_channel(self.inner.stream_capacity);
-            self.send_subscribe(SubscribeRequest::FinancialIndices {
+            self.send_subscribe(SubscribeRequest::MarketIndices {
                 codes: normalized,
                 producer,
             })
@@ -280,7 +313,7 @@ impl KytrixDataSource for KytrixClient {
     fn wallet_selections(
         &self,
         chain: WalletChain,
-    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>> {
+    ) -> BoxFuture<'_, Result<Vec<WalletSelection>, KytrixError>> {
         Box::pin(self.send_read(move |tx| ExternalRpc::GetWalletSelections(chain, tx)))
     }
 
@@ -288,7 +321,7 @@ impl KytrixDataSource for KytrixClient {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         Box::pin(async move {
             let normalized = match normalize_wallet_address(chain, address.as_str()) {
                 Ok(addr) => addr,
@@ -303,7 +336,7 @@ impl KytrixDataSource for KytrixClient {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<()>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         Box::pin(async move {
             let normalized = match normalize_wallet_address(chain, address.as_str()) {
                 Ok(addr) => addr,
@@ -337,14 +370,14 @@ impl KytrixDataSource for KytrixClient {
         })
     }
 
-    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>> {
+    fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
         Box::pin(self.send_read(ExternalRpc::GetXSelections))
     }
 
-    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>> {
+    fn add_x_selection(&self, x_user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
         Box::pin(async move {
-            let validated = match validate_x_username(username.as_str()) {
-                Ok(name) => name,
+            let validated = match validate_x_user_id_num(x_user_id) {
+                Ok(id) => id,
                 Err(err) => return MutationOutcome::Rejected(err),
             };
             self.send_mutation(move |tx| ExternalRpc::AddXSelection(validated, tx))
@@ -352,9 +385,12 @@ impl KytrixDataSource for KytrixClient {
         })
     }
 
-    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>> {
+    fn remove_x_selection(
+        &self,
+        x_user_id: u64,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
         Box::pin(async move {
-            let validated = match validate_x_user_id(x_user_id.as_str()) {
+            let validated = match validate_x_user_id_num(x_user_id) {
                 Ok(id) => id,
                 Err(err) => return MutationOutcome::Rejected(err),
             };
@@ -363,11 +399,22 @@ impl KytrixDataSource for KytrixClient {
         })
     }
 
-    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
-        Box::pin(self.send_read(ExternalRpc::GetXPosts))
+    fn fetch_x_posts(
+        &self,
+        x_user_id: Option<u64>,
+        limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        Box::pin(async move {
+            if let Some(id) = x_user_id {
+                validate_x_user_id_num(id)?;
+            }
+            validate_x_posts_limit(limit)?;
+            self.send_read(move |tx| ExternalRpc::GetXPosts(x_user_id, limit, tx))
+                .await
+        })
     }
 
-    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>> {
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XFeedEvent>, KytrixError>> {
         Box::pin(async move {
             let (producer, stream) = data_stream_channel(self.inner.stream_capacity);
             self.send_subscribe(SubscribeRequest::X(producer)).await?;

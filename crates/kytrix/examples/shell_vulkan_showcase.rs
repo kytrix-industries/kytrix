@@ -28,12 +28,12 @@ use kytrix::{
     },
 };
 use kytrix_model::{
-    domains::{NewsItem, NewsKind},
+    domains::{NewsEvent, NewsItem, NewsKind, NewsSource},
     memory::InMemoryKytrixHub,
     ports::{KytrixAuthService, KytrixDataSource, MediaStore},
     session::{
-        AccountIdentity, AuthSessionState, EntitlementFeature, EntitlementValue, PlanCode,
-        SessionEntitlements, WalletKind,
+        AccountIdentity, AuthSessionState, LinkedIdentity, OAuthProvider, PlanCode, PlanFeatures,
+        SessionEntitlements,
     },
 };
 use market_model::{
@@ -634,56 +634,34 @@ fn main() {
     let kytrix = Arc::new(InMemoryKytrixHub::new());
     kytrix.set_session(AuthSessionState::SignedIn(AccountIdentity {
         user_id: SmolStr::new_static("usr_obsidian_01"),
-        wallet_kind: WalletKind::Ethereum,
-        wallet_address: SmolStr::new_static("0x742d35Cc6634C0532925a3b844Bc454e4438f44e"),
+        display_name: SmolStr::new_static("Obsidian Desk"),
         plan: PlanCode::Pro,
+        identities: vec![
+            LinkedIdentity {
+                provider: OAuthProvider::Google,
+                display_handle: Some(SmolStr::new_static("desk@kytrix.xyz")),
+            },
+            LinkedIdentity {
+                provider: OAuthProvider::X,
+                display_handle: Some(SmolStr::new_static("@kytrix_desk")),
+            },
+        ],
     }));
-    let mut ent_values = BTreeMap::new();
-    ent_values.insert(SmolStr::new_static("x"), EntitlementValue::Limit(100));
-    ent_values.insert(
-        SmolStr::new_static("wallet_tracker"),
-        EntitlementValue::Limit(50),
-    );
-    ent_values.insert(
-        SmolStr::new_static("news_realtime"),
-        EntitlementValue::Enabled(true),
-    );
     kytrix.set_entitlements(Some(SessionEntitlements {
         revision: 3,
         plan: PlanCode::Pro,
-        values: ent_values,
-        catalog: vec![
-            EntitlementFeature {
-                key: SmolStr::new_static("news_realtime"),
-                display_name_en: SmolStr::new_static("Real-Time Wire Feed"),
-                display_name_zh: SmolStr::new_static("实时新闻快讯流"),
-                description: SmolStr::new_static("Sub-second institutional wire"),
-                unit: SmolStr::new_static(""),
-                min_value: 0,
-                max_value: 1,
-                sort_order: 1,
-            },
-            EntitlementFeature {
-                key: SmolStr::new_static("x"),
-                display_name_en: SmolStr::new_static("Tracked X Accounts"),
-                display_name_zh: SmolStr::new_static("X 跟踪账号额度"),
-                description: SmolStr::new_static("Live X stream profiles"),
-                unit: SmolStr::new_static("profiles"),
-                min_value: 0,
-                max_value: 100,
-                sort_order: 2,
-            },
-            EntitlementFeature {
-                key: SmolStr::new_static("wallet_tracker"),
-                display_name_en: SmolStr::new_static("On-Chain Wallets"),
-                display_name_zh: SmolStr::new_static("链上钱包监控数"),
-                description: SmolStr::new_static("ETH + SOL alert slots"),
-                unit: SmolStr::new_static("wallets"),
-                min_value: 0,
-                max_value: 50,
-                sort_order: 3,
-            },
-        ],
+        features: PlanFeatures {
+            news: true,
+            crypto_etf: true,
+            economic_calendar: true,
+            fear_and_greed: true,
+            pentagon_pizza_index: true,
+            shipping_chokepoints: true,
+            market_indices: 50,
+            ethereum_wallet: 50,
+            solana_wallet: 50,
+            x_feed: 100,
+        },
         next_change_at: None,
     }));
 
@@ -810,44 +788,55 @@ fn main() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    let news_items = [
+    let news_items = vec![
         NewsItem {
-            timestamp: ts(1_784_125_780_000),
+            id: SmolStr::new_static("showcase-news-1"),
             kind: NewsKind::General,
+            source: NewsSource::FinancialJuice,
+            channel: None,
             title: Some(SmolStr::new_static(
                 "BTC Perpetual OI surges to $28.4B as US cash open absorbs offers",
             )),
             content: SmolStr::new_static(
                 "Funding rates remain constructive across Binance and OKX ahead of FOMC minutes.",
             ),
+            url: None,
+            published_at_ms: ts(1_784_125_780_000),
         },
         NewsItem {
-            timestamp: ts(1_784_125_620_000),
+            id: SmolStr::new_static("showcase-news-2"),
             kind: NewsKind::General,
+            source: NewsSource::FinancialJuice,
+            channel: None,
             title: Some(SmolStr::new_static(
                 "ECB signals data-dependent path as European equities edge higher",
             )),
             content: SmolStr::new_static(
                 "STOXX 600 financials and semiconductors lead afternoon session turnover.",
             ),
+            url: None,
+            published_at_ms: ts(1_784_125_620_000),
         },
         NewsItem {
-            timestamp: ts(1_784_125_400_000),
+            id: SmolStr::new_static("showcase-news-3"),
             kind: NewsKind::General,
+            source: NewsSource::Telegram,
+            channel: Some(SmolStr::new_static("jinshidata")),
             title: Some(SmolStr::new_static(
                 "Spot Bitcoin ETF net inflows top $610M in consecutive positive session",
             )),
             content: SmolStr::new_static(
                 "Institutional desk volume concentrates in New York morning trading window.",
             ),
+            url: None,
+            published_at_ms: ts(1_784_125_400_000),
         },
     ];
     {
         let st = kytrix.state.read();
+        let snapshot = NewsEvent::Snapshot(news_items);
         for prod in &st.news_producers {
-            for item in &news_items {
-                let _ = prod.try_push(item.clone());
-            }
+            let _ = prod.try_push(snapshot.clone());
         }
     }
     for _ in 0..8 {

@@ -30,6 +30,7 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalSize, px},
     reactive::{ReactiveRuntime, ScopeId, Signal},
     style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, MarketColorScheme, SurfaceRole, TextRole, Theme},
     tree::{FocusPolicy, NodeId},
 };
@@ -364,10 +365,6 @@ impl SettingsModal {
         if self.sub_modal.take().is_some() {
             self.submodal_rev = self.submodal_rev.wrapping_add(1);
         }
-        if self.account_state.copied_address {
-            self.account_state.copied_address = false;
-            self.acc_rev = self.acc_rev.wrapping_add(1);
-        }
         self.saved_body_scroll = LogicalPoint::ZERO;
     }
 
@@ -444,10 +441,6 @@ impl SettingsModal {
                     self.active_page = page;
                     if page == SettingsPageId::Account {
                         self.search_query = SmolStr::new_static("");
-                    }
-                    if self.account_state.copied_address {
-                        self.account_state.copied_address = false;
-                        self.acc_rev = self.acc_rev.wrapping_add(1);
                     }
                     self.saved_body_scroll = LogicalPoint::ZERO;
                 }
@@ -1569,15 +1562,17 @@ impl SettingsModal {
                         .overflow_hidden(),
                     VisualStyle::default(),
                 );
-                ui.mount_text(
+                let name_style = ui
+                    .theme
+                    .text_style(TextRole::CompactLabel, ui.theme.palette.text_primary)
+                    .with_wrap(TextWrap::NoWrap)
+                    .with_overflow(TextOverflow::Ellipsis)
+                    .with_max_lines(Some(1));
+                ui.mount_text_styled(
                     col,
-                    account::shorten_wallet_address(
-                        identity.wallet_kind,
-                        identity.wallet_address.as_str(),
-                    ),
-                    TextRole::CompactLabel,
-                    ui.theme.palette.text_primary,
-                    LayoutStyle::default(),
+                    account::display_name_or_id(identity),
+                    name_style,
+                    LayoutStyle::default().width_percent(1.0),
                 );
                 let plan = ctx.entitlements.map_or(identity.plan, |e| e.plan);
                 let (plan_label, plan_tone) = account::plan_badge(plan);

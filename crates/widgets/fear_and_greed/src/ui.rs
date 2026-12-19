@@ -33,7 +33,6 @@ use crate::model::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiAction {
-    Refresh,
     ToggleHistoryInfo,
     ToggleYearlyInfo,
 }
@@ -85,33 +84,6 @@ pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
 fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, _start: NodeId) {
     let root = ctx.root();
     ctx.window.mark_layout_dirty(root);
-}
-
-pub fn render_toolbar(
-    ctx: &mut UiContext<'_>,
-    toolbar_slot: NodeId,
-    refresh_disabled: bool,
-    actions: &UiActionQueue,
-    dispatcher: &Dispatcher,
-    lang: &LanguageState,
-) {
-    clear_children_and_layout_cache(ctx, toolbar_slot);
-
-    let action_queue = Rc::clone(actions);
-    let wake = dispatcher.clone();
-    IconButton::new(
-        IconName::Refresh,
-        lang.text("widget.fear_and_greed.refresh"),
-    )
-    .tone(ButtonTone::Default)
-    .size(ControlSize::Xs)
-    .disabled(refresh_disabled)
-    .mount_with(ctx, toolbar_slot, move || {
-        action_queue.borrow_mut().push(UiAction::Refresh);
-        wake.wake();
-    });
-
-    clear_subtree_layout_cache(ctx, toolbar_slot);
 }
 
 pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, args: BodyRenderArgs<'_>) {
@@ -477,7 +449,7 @@ fn mount_yearly_section(
 
     let high_date = snapshot.yearly_high.as_ref().map_or_else(
         || SmolStr::new_static(MISSING_VALUE),
-        |point| format_point_date(point.date.as_str(), args.time_zone),
+        |point| format_point_date(point.date),
     );
     let high_label = t!(
         args.lang.translate(),
@@ -496,7 +468,7 @@ fn mount_yearly_section(
 
     let low_date = snapshot.yearly_low.as_ref().map_or_else(
         || SmolStr::new_static(MISSING_VALUE),
-        |point| format_point_date(point.date.as_str(), args.time_zone),
+        |point| format_point_date(point.date),
     );
     let low_label = t!(
         args.lang.translate(),

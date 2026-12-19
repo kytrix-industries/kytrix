@@ -54,7 +54,6 @@ pub struct EthereumWalletWidget {
     selections: Option<SelectionData>,
     monitored_set: AHashSet<SmolStr>,
     session_limit: Option<u32>,
-    session_limit_override: Option<u32>,
     feed: TransferFeed,
     flash_event_id: Option<SmolStr>,
     scroll_y: f32,
@@ -91,18 +90,7 @@ impl EthereumWalletWidget {
     }
 
     fn effective_limit(&self) -> Option<usize> {
-        if let Some(override_limit) = self.session_limit_override {
-            return Some(override_limit as usize);
-        }
-        match (
-            self.session_limit,
-            self.selections.as_ref().map(SelectionData::limit),
-        ) {
-            (Some(session_lim), Some(resp_lim)) => Some((session_lim as usize).min(resp_lim)),
-            (Some(session_lim), None) => Some(session_lim as usize),
-            (None, Some(resp_lim)) => Some(resp_lim),
-            (None, None) => None,
-        }
+        self.session_limit.map(|limit| limit as usize)
     }
 
     fn has_monitored_addresses(&self) -> bool {
@@ -129,17 +117,9 @@ impl EthereumWalletWidget {
         let Some(snapshot) = snapshot else {
             return;
         };
-        let changed = if snapshot.revision > 1 {
-            let prev = self.session_limit_override;
-            self.session_limit = Some(snapshot.limit);
-            self.session_limit_override = Some(snapshot.limit);
-            prev != self.session_limit_override
-        } else {
-            let prev = self.session_limit;
-            self.session_limit = Some(snapshot.limit);
-            prev != self.session_limit
-        };
-        if changed {
+        let prev = self.session_limit;
+        self.session_limit = Some(snapshot.limit);
+        if prev != self.session_limit {
             self.toolbar_dirty = true;
             if let Some(dialog) = self.dialog.as_mut() {
                 dialog.mark_body_dirty();
@@ -206,7 +186,6 @@ impl EthereumWalletWidget {
         self.selections = None;
         self.monitored_set.clear();
         self.session_limit = None;
-        self.session_limit_override = None;
         self.feed.clear();
         self.flash_event_id = None;
         self.scroll_y = 0.0;
@@ -314,8 +293,9 @@ impl EthereumWalletWidget {
             }
             return;
         }
-        let limit = self.effective_limit().unwrap_or_else(|| selections.limit());
-        if selections.len() >= limit {
+        if let Some(limit) = self.effective_limit()
+            && selections.len() >= limit
+        {
             let current = selections.len();
             if let Some(dialog) = self.dialog.as_mut() {
                 dialog.set_notice(Some(DialogNotice::Error(DialogError::QuotaFull {
@@ -456,31 +436,14 @@ impl EthereumWalletWidget {
                         }
                     }
                 }
-                (SelectionRpcSlot::Mutate, SelectionRpcOutput::Added { requested, outcome }) => {
+                (SelectionRpcSlot::Mutate, SelectionRpcOutput::Added(outcome)) => {
                     self.mutating_selections = false;
                     match outcome {
-                        MutationOutcome::Confirmed(selection) => {
-                            let effective = self.effective_limit().unwrap_or_else(|| {
-                                self.selections.as_ref().map_or(0, SelectionData::limit)
-                            });
-                            let updated = self.selections.as_ref().and_then(|current| {
-                                current.with_added(&requested, selection, effective).ok()
-                            });
-                            match updated {
-                                Some(next) => {
-                                    self.set_selections(Some(next));
-                                    if let Some(dialog) = self.dialog.as_mut() {
-                                        dialog.clear_draft();
-                                        dialog.set_notice(Some(DialogNotice::Added));
-                                    }
-                                }
-                                None => {
-                                    if let Some(dialog) = self.dialog.as_mut() {
-                                        dialog.set_notice(Some(DialogNotice::Error(
-                                            DialogError::InconsistentSelections,
-                                        )));
-                                    }
-                                }
+                        MutationOutcome::Confirmed(selections) => {
+                            self.set_selections(Some(SelectionData::from_vec(selections)));
+                            if let Some(dialog) = self.dialog.as_mut() {
+                                dialog.clear_draft();
+                                dialog.set_notice(Some(DialogNotice::Added));
                             }
                         }
                         MutationOutcome::Rejected(err) => {
@@ -499,28 +462,13 @@ impl EthereumWalletWidget {
                         }
                     }
                 }
-                (SelectionRpcSlot::Mutate, SelectionRpcOutput::Deleted { requested, outcome }) => {
+                (SelectionRpcSlot::Mutate, SelectionRpcOutput::Deleted(outcome)) => {
                     self.mutating_selections = false;
                     match outcome {
-                        MutationOutcome::Confirmed(()) => {
-                            let updated = self
-                                .selections
-                                .as_ref()
-                                .map(|current| current.with_deleted(&requested));
-                            match updated {
-                                Some(next) => {
-                                    self.set_selections(Some(next));
-                                    if let Some(dialog) = self.dialog.as_mut() {
-                                        dialog.set_notice(None);
-                                    }
-                                }
-                                None => {
-                                    if let Some(dialog) = self.dialog.as_mut() {
-                                        dialog.set_notice(Some(DialogNotice::Error(
-                                            DialogError::InconsistentSelections,
-                                        )));
-                                    }
-                                }
+                        MutationOutcome::Confirmed(selections) => {
+                            self.set_selections(Some(SelectionData::from_vec(selections)));
+                            if let Some(dialog) = self.dialog.as_mut() {
+                                dialog.set_notice(None);
                             }
                         }
                         MutationOutcome::Rejected(err) => {
@@ -765,7 +713,6 @@ impl Widget for EthereumWalletWidget {
         let mut selections = None;
         let mut monitored_set = AHashSet::new();
         let mut session_limit = None;
-        let mut session_limit_override = None;
         let mut feed = TransferFeed::new();
         let mut scroll_y = 0.0_f32;
         let mut warm_restored = false;
@@ -777,7 +724,6 @@ impl Widget for EthereumWalletWidget {
                 .unwrap_or_default();
             selections = warm.selections;
             session_limit = warm.session_limit;
-            session_limit_override = warm.session_limit_override;
             feed = TransferFeed::from_items(warm.transfers);
             scroll_y = warm.scroll_y;
             warm_restored = true;
@@ -798,7 +744,6 @@ impl Widget for EthereumWalletWidget {
             selections,
             monitored_set,
             session_limit,
-            session_limit_override,
             feed,
             flash_event_id: None,
             scroll_y,
@@ -905,7 +850,6 @@ impl Widget for EthereumWalletWidget {
             account_id,
             selections: self.selections.clone(),
             session_limit: self.session_limit,
-            session_limit_override: self.session_limit_override,
             transfers: self.feed.to_vec(),
             scroll_y: self.scroll_y,
         })

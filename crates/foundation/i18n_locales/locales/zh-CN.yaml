@@ -186,15 +186,25 @@ error:
     account_changed: Kytrix 账户会话已变更
     authentication: Kytrix 服务认证失败：%{detail}
     closed: Kytrix 服务连接器已关闭
+    conflict: 该条目已存在或与当前状态冲突
     connect: Kytrix 服务连接失败：%{detail}
     disconnected: Kytrix 服务连接已断开
+    entitlement_required: 当前订阅方案不包含此功能
+    internal: Kytrix 服务发生内部错误
+    invalid_argument: 请求参数无效
     invalid_url: Kytrix 服务地址无效：%{detail}
+    mutation_unknown: 变更操作结果未知
+    not_found: 请求的资源不存在
+    protected_account: 不支持受保护账户
     protocol: Kytrix 服务协议错误：%{detail}
+    quota_exceeded: 当前账户额度已满
+    rate_limit: 请求过于频繁，请稍后重试
     read: 读取 Kytrix 服务失败：%{detail}
     route_changed: Kytrix 服务线路已变更
     server_authentication_unavailable: 认证服务暂不可用
+    server_conflict: 该条目已存在或与当前状态冲突
     server_entitlement_required: 当前账户没有此功能的使用权限
-    server_index_limit: 所选指数超过当前额度
+    server_internal: 服务端发生内部错误
     server_invalid_argument: 请求参数无效
     server_invalid_request: 服务请求无效
     server_invalid_topic: 请求的数据主题无效
@@ -206,10 +216,13 @@ error:
     server_quota_exceeded: 当前账户额度已满
     server_rate_limit: 请求过于频繁，请稍后重试
     server_timeout: 服务端操作超时
+    server_unauthorized: 需要登录认证或认证已过期
     server_unspecified: Kytrix 服务返回未知错误
     server_upstream_unavailable: 上游服务暂不可用
     slow_subscriber: Kytrix 服务数据消费速度不足
     timeout: Kytrix 服务操作超时
+    unauthorized: 需要登录认证或认证已过期
+    upstream_unavailable: 上游服务暂不可用
     write: 写入 Kytrix 服务失败：%{detail}
   listing_identifier:
     ambiguous: 某个原生标识在路由 %{route} 上指向多条挂牌
@@ -671,10 +684,12 @@ widget:
     hint: 从部件库中选择一个部件以填充当前面板。
     title: 空白面板
   economic_calendar:
+    actual: 实际
     all: 全部
     country: 国家
     day_label: '%{year}年%{month}%{day}日 %{weekday}'
     filter_choice: '%{filter}：%{value}'
+    forecast: 预期
     importance: 重要性
     importance_level:
       high: 高
@@ -696,6 +711,7 @@ widget:
       october: 10月
       september: 9月
     name: 名称
+    previous: 前值
     refresh: 刷新
     reset: 重置
     weekday:
@@ -1364,9 +1380,6 @@ widget_gallery:
   title: 部件库
 window:
   account:
-    authorization_complete: 授权完成
-    authorization_complete_message: <p align="center">已授权钱包 %{kind} %{wallet}</p>
-    authorized_wallet: 已授权钱包
     awaiting_authorization: <p align="center">请在浏览器中完成登录/授权流程。点击“取消登录”可放弃本次登录。</p>
     cancel_sign_in: 取消登录
     copy_wallet_address: 复制钱包地址
@@ -1703,8 +1716,46 @@ shell:
     account_card_signed_out: 登录 Kytrix 账户
     account_card_signed_out_sub: 解锁云端情报与订阅权益
     entitlements_title: 当前套餐权益
-    copy_address: 复制地址
-    copied: 已复制
+    linked_accounts: 已绑定账号
+    no_linked_accounts: 暂无已绑定账号
+    oauth_providers:
+      discord: Discord
+      github: GitHub
+      google: Google
+      microsoft: Microsoft
+      telegram: Telegram
+      x: X
+    features:
+      crypto_etf:
+        desc: BTC、ETH、SOL 与 HYPE 现货 ETF 每日净流向
+        name: 加密货币 ETF 资金流
+      economic_calendar:
+        desc: 全球宏观经济数据发布与预期日程
+        name: 财经日历
+      ethereum_wallet:
+        desc: 可监控的 Ethereum 钱包地址数量上限
+        name: Ethereum 钱包
+      fear_and_greed:
+        desc: 加密货币市场情绪指数与历史极值
+        name: 恐惧贪婪指数
+      market_indices:
+        desc: 可同时订阅的市场指数数量上限
+        name: 市场指数
+      news:
+        desc: 实时财经与加密货币快讯
+        name: 新闻
+      pentagon_pizza_index:
+        desc: 地缘战备动态替代指标
+        name: 五角大楼披萨指数
+      shipping_chokepoints:
+        desc: 战略航运咽喉要道的实时 AIS 船舶位置
+        name: 全球关键航道
+      solana_wallet:
+        desc: 可监控的 Solana 钱包地址数量上限
+        name: Solana 钱包
+      x_feed:
+        desc: 可监控的 X 账号数量上限
+        name: X（Twitter）动态
     sign_in_browser: 使用浏览器登录
     cancel_sign_in: 取消登录
     sign_in_waiting: 请在浏览器中完成登录并授权。

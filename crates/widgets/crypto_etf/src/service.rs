@@ -1,48 +1,31 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 
-use kytrix_model::ports::KytrixDataSource;
-use tokio::{
-    runtime::Handle,
-    sync::mpsc,
-    time::{Instant as TokioInstant, timeout},
-};
+use data_core::stream::{StreamCloseReason, StreamEvent, StreamState};
+use kytrix_model::{ports::KytrixDataSource, session::SessionEntitlements};
+use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::CancellationToken;
 use ui::runtime::types::Dispatcher;
 use widget::async_bridge::{ChannelSender, StreamScope, WidgetChannel};
 
-use crate::model::{ATTEMPT_TIMEOUT, EtfError, EtfSnapshot, REFRESH_INTERVAL, parse_etf};
+use crate::model::{EtfError, EtfSnapshot};
 
 const STREAM_EVENT_CAPACITY: usize = 32;
-const COMMAND_CAPACITY: usize = 4;
 
 #[derive(Clone, Debug)]
 pub enum EtfStreamEvent {
-    Fetching,
-    Loaded {
-        snapshot: Arc<EtfSnapshot>,
-        next_refresh_at: Instant,
-    },
-    Failed {
-        error: EtfError,
-    },
+    Connecting,
+    Active,
+    Loaded(Arc<EtfSnapshot>),
+    Failed(EtfError),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StreamCommand {
-    Refresh,
-}
-
-pub struct EtfPollService {
+pub struct EtfStreamService {
     data_source: Arc<dyn KytrixDataSource>,
     scope: StreamScope<()>,
-    channel: WidgetChannel<EtfStreamEvent, (), u64>,
-    commands: Option<mpsc::Sender<StreamCommand>>,
+    channel: WidgetChannel<EtfStreamEvent, (), ()>,
 }
 
-impl EtfPollService {
+impl EtfStreamService {
     pub fn new(
         data_source: Arc<dyn KytrixDataSource>,
         runtime: Handle,
@@ -52,38 +35,21 @@ impl EtfPollService {
             data_source,
             scope: StreamScope::new(runtime),
             channel: WidgetChannel::new(STREAM_EVENT_CAPACITY, dispatcher),
-            commands: None,
         }
     }
 
-    pub fn start(&mut self, initial_deadline: Option<Instant>) {
+    pub fn start(&mut self) {
         self.stop();
         let epoch = self.channel.advance_epoch();
         let sender = self.channel.sender_for_epoch(epoch);
-        let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CAPACITY);
-        self.commands = Some(cmd_tx);
         let data_source = Arc::clone(&self.data_source);
         self.scope
             .start_or_replace((), move |_epoch, token| async move {
-                run_poll_loop(data_source, cmd_rx, sender, token, initial_deadline).await;
+                run_stream_loop(data_source, sender, token).await;
             });
     }
 
-    pub fn request_refresh(&mut self) -> bool {
-        if let Some(tx) = &self.commands
-            && tx.try_send(StreamCommand::Refresh).is_ok()
-        {
-            return true;
-        }
-        false
-    }
-
-    pub fn is_running(&mut self) -> bool {
-        self.scope.is_active(&())
-    }
-
     pub fn stop(&mut self) {
-        self.commands = None;
         self.scope.stop_all();
         let _ = self.channel.advance_epoch();
     }
@@ -92,165 +58,161 @@ impl EtfPollService {
         self.channel.drain_events()
     }
 
-    pub fn take_countdown_secs(&self) -> Option<u64> {
-        self.channel
-            .take_latest()
-            .into_iter()
-            .last()
-            .map(|(_, secs)| secs)
-    }
-
     pub fn shutdown(&mut self) {
         self.stop();
     }
 }
 
-fn next_countdown_delay(remaining: Duration) -> Duration {
-    let total_secs = remaining.as_millis().div_ceil(1_000) as u64;
-    if total_secs > 60 {
-        let rem_in_min = total_secs % 60;
-        let wait_secs = if rem_in_min == 0 { 60 } else { rem_in_min };
-        Duration::from_secs(wait_secs)
-    } else {
-        Duration::from_secs(1)
-    }
+fn entitlement_allowed(rx: &watch::Receiver<Option<SessionEntitlements>>) -> bool {
+    rx.borrow()
+        .as_ref()
+        .is_none_or(|ent| ent.features.crypto_etf)
 }
 
-async fn run_poll_loop(
+async fn run_stream_loop(
     data_source: Arc<dyn KytrixDataSource>,
-    mut commands: mpsc::Receiver<StreamCommand>,
-    sender: ChannelSender<EtfStreamEvent, (), u64>,
+    sender: ChannelSender<EtfStreamEvent, (), ()>,
     token: CancellationToken,
-    initial_deadline: Option<Instant>,
 ) {
-    let mut next_refresh: Option<Instant> = initial_deadline.filter(|&d| d > Instant::now());
-
-    if next_refresh.is_none() {
-        match run_fetch_round(data_source.as_ref(), &sender, &token).await {
-            FetchRoundOutcome::Scheduled(deadline) => next_refresh = Some(deadline),
-            FetchRoundOutcome::WaitingForRetry => next_refresh = None,
-            FetchRoundOutcome::Cancelled => return,
-        }
-    }
+    let mut ent_rx = data_source.subscribe_entitlements();
 
     loop {
-        let should_fetch = if let Some(deadline) = next_refresh {
-            let now = Instant::now();
-            if now >= deadline {
-                true
-            } else {
-                let remaining = deadline.saturating_duration_since(now);
-                let tick_step = next_countdown_delay(remaining);
-                let now_tokio = TokioInstant::now();
-                let refresh_at = now_tokio + remaining;
-                let tick_at = (now_tokio + tick_step).min(refresh_at);
-                let has_tick_before_refresh = tick_at < refresh_at;
+        if !entitlement_allowed(&ent_rx) {
+            if sender
+                .send_event(EtfStreamEvent::Failed(EtfError::EntitlementRequired))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            loop {
                 tokio::select! {
                     biased;
                     () = token.cancelled() => return,
-                    command = commands.recv() => match command {
-                        Some(StreamCommand::Refresh) => {
-                            while commands.try_recv().is_ok() {}
-                            true
+                    changed = ent_rx.changed() => {
+                        if changed.is_err() {
+                            return;
                         }
-                        None => return,
-                    },
-                    () = tokio::time::sleep_until(refresh_at) => true,
-                    () = tokio::time::sleep_until(tick_at), if has_tick_before_refresh => {
-                        let rem_ms = deadline
-                            .saturating_duration_since(Instant::now())
-                            .as_millis() as u64;
-                        sender.publish_latest((), rem_ms.div_ceil(1_000));
-                        false
+                        if entitlement_allowed(&ent_rx) {
+                            break;
+                        }
                     }
                 }
             }
-        } else {
-            tokio::select! {
-                biased;
-                () = token.cancelled() => return,
-                command = commands.recv() => match command {
-                    Some(StreamCommand::Refresh) => {
-                        while commands.try_recv().is_ok() {}
-                        true
-                    }
-                    None => return,
-                },
+        }
+
+        if sender.send_event(EtfStreamEvent::Connecting).await.is_err() {
+            return;
+        }
+
+        let setup = tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            result = data_source.subscribe_crypto_etf() => result,
+        };
+
+        let mut stream = match setup {
+            Ok(stream) => stream,
+            Err(error) => {
+                let _ = sender
+                    .send_event(EtfStreamEvent::Failed(EtfError::from(error)))
+                    .await;
+                return;
             }
         };
 
-        if should_fetch {
-            match run_fetch_round(data_source.as_ref(), &sender, &token).await {
-                FetchRoundOutcome::Scheduled(deadline) => next_refresh = Some(deadline),
-                FetchRoundOutcome::WaitingForRetry => next_refresh = None,
-                FetchRoundOutcome::Cancelled => return,
+        if !entitlement_allowed(&ent_rx) {
+            continue;
+        }
+
+        let mut published_active = false;
+        if !handle_stream_state(stream.state(), &sender, &mut published_active).await {
+            return;
+        }
+
+        loop {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => return,
+                changed = ent_rx.changed() => {
+                    if changed.is_ok() && !entitlement_allowed(&ent_rx) {
+                        break;
+                    }
+                }
+                event = stream.recv() => {
+                    match event {
+                        None => {
+                            let reason = match stream.state() {
+                                StreamState::Closed(reason) => reason,
+                                _ => StreamCloseReason::Disconnected,
+                            };
+                            let _ = sender
+                                .send_event(EtfStreamEvent::Failed(EtfError::from(reason)))
+                                .await;
+                            return;
+                        }
+                        Some(StreamEvent::Status(state)) => {
+                            if !handle_stream_state(state, &sender, &mut published_active).await {
+                                return;
+                            }
+                        }
+                        Some(StreamEvent::GapDetected) => {
+                            break;
+                        }
+                        Some(StreamEvent::Item(raw)) => {
+                            match EtfSnapshot::from_model(raw) {
+                                Ok(parsed) => {
+                                    if sender
+                                        .send_event(EtfStreamEvent::Loaded(Arc::new(parsed)))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                Err(err) => {
+                                    if sender
+                                        .send_event(EtfStreamEvent::Failed(EtfError::Parse(err)))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-enum FetchRoundOutcome {
-    Scheduled(Instant),
-    WaitingForRetry,
-    Cancelled,
-}
-
-async fn run_fetch_round(
-    data_source: &dyn KytrixDataSource,
-    sender: &ChannelSender<EtfStreamEvent, (), u64>,
-    token: &CancellationToken,
-) -> FetchRoundOutcome {
-    if sender.send_event(EtfStreamEvent::Fetching).await.is_err() {
-        return FetchRoundOutcome::Cancelled;
-    }
-
-    let response = tokio::select! {
-        biased;
-        () = token.cancelled() => return FetchRoundOutcome::Cancelled,
-        response = timeout(ATTEMPT_TIMEOUT, data_source.fetch_cryptocurrency_etf()) => response,
-    };
-
-    let snapshot = match response {
-        Ok(Ok(data)) => match parse_etf(data) {
-            Ok(parsed) => Arc::new(parsed),
-            Err(error) => {
-                let _ = sender
-                    .send_event(EtfStreamEvent::Failed {
-                        error: EtfError::Parse(error),
-                    })
-                    .await;
-                return FetchRoundOutcome::WaitingForRetry;
+async fn handle_stream_state(
+    state: StreamState,
+    sender: &ChannelSender<EtfStreamEvent, (), ()>,
+    published_active: &mut bool,
+) -> bool {
+    match state {
+        StreamState::Connecting | StreamState::Reconnecting { .. } | StreamState::Resyncing => {
+            if *published_active {
+                *published_active = false;
+                return sender.send_event(EtfStreamEvent::Connecting).await.is_ok();
             }
-        },
-        Ok(Err(error)) => {
-            let _ = sender
-                .send_event(EtfStreamEvent::Failed {
-                    error: EtfError::from(error),
-                })
-                .await;
-            return FetchRoundOutcome::WaitingForRetry;
+            true
         }
-        Err(_) => {
-            let _ = sender
-                .send_event(EtfStreamEvent::Failed {
-                    error: EtfError::Timeout(ATTEMPT_TIMEOUT),
-                })
-                .await;
-            return FetchRoundOutcome::WaitingForRetry;
+        StreamState::Live => {
+            if !*published_active {
+                *published_active = true;
+                return sender.send_event(EtfStreamEvent::Active).await.is_ok();
+            }
+            true
         }
-    };
-
-    let next_refresh_at = Instant::now() + REFRESH_INTERVAL;
-    if sender
-        .send_event(EtfStreamEvent::Loaded {
-            snapshot,
-            next_refresh_at,
-        })
-        .await
-        .is_err()
-    {
-        return FetchRoundOutcome::Cancelled;
+        StreamState::Closed(reason) => {
+            let _ = sender
+                .send_event(EtfStreamEvent::Failed(EtfError::from(reason)))
+                .await;
+            false
+        }
     }
-
-    FetchRoundOutcome::Scheduled(next_refresh_at)
 }

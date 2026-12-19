@@ -48,8 +48,11 @@ pub enum UiAction {
     SetFilterText(SmolStr),
     SetSearchQuery(SmolStr),
     SubmitSearch,
-    AddAccount(SmolStr),
-    DeleteAccount(SmolStr),
+    AddAccount {
+        x_user_id: u64,
+        username: SmolStr,
+    },
+    DeleteAccount(u64),
     ScrollFeed(f32),
     SetScrollY(f32),
     ScrollDialogMonitored(f32),
@@ -311,7 +314,7 @@ pub struct FeedRenderState<'a> {
     pub viewport_width: f32,
     pub viewport_height: LogicalPx,
     pub time_zone: UtcOffset,
-    pub flash_tweet_id: Option<&'a str>,
+    pub flash_tweet_id: Option<u64>,
     pub list_handle: &'a mut Option<VirtualListHandle>,
     pub actions: &'a UiActionQueue,
     pub dispatcher: &'a Dispatcher,
@@ -361,13 +364,7 @@ pub fn render_feed(ctx: &mut UiContext<'_>, state: FeedRenderState<'_>) {
             let Some(item) = feed.get(index) else {
                 return;
             };
-            render_tweet_row(
-                ctx,
-                slot,
-                item,
-                flash_tweet_id == Some(item.tweet_id.as_str()),
-                &env,
-            );
+            render_tweet_row(ctx, slot, item, flash_tweet_id == Some(item.tweet_id), &env);
         });
         clear_subtree_layout_cache(ctx, body_slot);
         return;
@@ -410,13 +407,7 @@ pub fn render_feed(ctx: &mut UiContext<'_>, state: FeedRenderState<'_>) {
         let Some(item) = feed.get(index) else {
             return;
         };
-        render_tweet_row(
-            ctx,
-            slot,
-            item,
-            flash_tweet_id == Some(item.tweet_id.as_str()),
-            &env,
-        );
+        render_tweet_row(ctx, slot, item, flash_tweet_id == Some(item.tweet_id), &env);
     });
     *list_handle = Some(handle);
 
@@ -440,12 +431,12 @@ fn render_tweet_row(
     should_flash: bool,
     env: &TweetRowEnv<'_>,
 ) {
-    let outer_author = env.feed.author(item.x_user_id.as_str());
+    let outer_author = env.feed.author(item.x_user_id);
     let (displayed, reposted) = item.displayed();
-    let author = env.feed.author(displayed.x_user_id.as_str());
+    let author = env.feed.author(displayed.x_user_id);
     let formatted_time = format_tweet_time(displayed.timestamp, env.time_zone);
     let handle = format_smolstr!("@{}", author.username);
-    let open_url = tweet_url(author.username.as_str(), displayed.tweet_id.as_str());
+    let open_url = tweet_url(author.username.as_str(), displayed.tweet_id);
 
     let row_a11y = t!(
         env.lang.translate(),
@@ -987,10 +978,10 @@ fn render_quote_card(
     quoted: &TweetItem,
     env: &TweetRowEnv<'_>,
 ) {
-    let author = env.feed.author(quoted.x_user_id.as_str());
+    let author = env.feed.author(quoted.x_user_id);
     let handle = format_smolstr!("@{}", author.username);
     let formatted_time = format_tweet_time(quoted.timestamp, env.time_zone);
-    let open_url = tweet_url(author.username.as_str(), quoted.tweet_id.as_str());
+    let open_url = tweet_url(author.username.as_str(), quoted.tweet_id);
 
     let card = ctx.mount_box(
         parent,

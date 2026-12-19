@@ -52,7 +52,7 @@ pub enum ShipType {
 }
 
 impl ShipType {
-    pub const fn from_code(code: u32) -> Self {
+    pub const fn from_code(code: u8) -> Self {
         match code {
             0 => Self::Unknown,
             20..=29 => Self::WingInGround,

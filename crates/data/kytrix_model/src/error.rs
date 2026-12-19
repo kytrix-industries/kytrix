@@ -12,8 +12,6 @@ pub enum KytrixError {
     EntitlementRequired,
     #[error("rate limit exceeded")]
     RateLimited,
-    #[error("financial index topic limit exceeded")]
-    TopicLimitExceeded,
     #[error("quota exceeded")]
     QuotaExceeded,
     #[error("protected account")]
@@ -47,7 +45,6 @@ impl LocalizedError for KytrixError {
             Self::Authentication => "error.kytrix.authentication",
             Self::EntitlementRequired => "error.kytrix.entitlement_required",
             Self::RateLimited => "error.kytrix.rate_limit",
-            Self::TopicLimitExceeded => "error.kytrix.financial_index_topic_limit",
             Self::QuotaExceeded => "error.kytrix.quota_exceeded",
             Self::ProtectedAccount => "error.kytrix.protected_account",
             Self::NotFound => "error.kytrix.not_found",

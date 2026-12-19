@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use i18n::locale::Locale;
 use kytrix_model::ports::KytrixDataSource;
@@ -8,7 +8,6 @@ use ui::{kit::icon::IconName, tree::NodeId};
 use widget::{
     contract::{Widget, WidgetContext, WidgetInit},
     descriptor::{WidgetCategory, WidgetDescriptor},
-    header::mount_trailing_header,
     identity::WidgetId,
     persistence::WidgetConfig,
     services::LanguageState,
@@ -21,10 +20,10 @@ use crate::{
         FearAndGreedError, FearAndGreedSnapshot, FearAndGreedWarm, SentimentLevel,
         logged_out_notice,
     },
-    service::{FearAndGreedPollService, FearAndGreedStreamEvent},
+    service::{FearAndGreedStreamEvent, FearAndGreedStreamService},
     ui::{
         BodyRenderArgs, InfoExpansion, UiAction, UiActionQueue, clear_children_and_layout_cache,
-        render_body, render_toolbar,
+        render_body,
     },
 };
 
@@ -32,7 +31,7 @@ pub struct FearAndGreedWidget {
     body_slot: NodeId,
     header_slot: NodeId,
     data_source: Option<Arc<dyn KytrixDataSource>>,
-    service: Option<FearAndGreedPollService>,
+    service: Option<FearAndGreedStreamService>,
     actions: UiActionQueue,
     account_id: Option<SmolStr>,
     last_account_gen: u64,
@@ -42,9 +41,7 @@ pub struct FearAndGreedWidget {
     pending_animate_from: Option<SentimentLevel>,
     info: InfoExpansion,
     error: Option<FearAndGreedError>,
-    in_flight: bool,
-    next_refresh_at: Option<Instant>,
-    toolbar_dirty: bool,
+    stream_connecting: bool,
     body_dirty: bool,
     status_dirty: bool,
 }
@@ -57,17 +54,13 @@ impl FearAndGreedWidget {
         if self.service.is_none()
             && let Some(data_source) = &self.data_source
         {
-            self.service = Some(FearAndGreedPollService::new(
+            self.service = Some(FearAndGreedStreamService::new(
                 Arc::clone(data_source),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
             ));
         }
         self.service.is_some()
-    }
-
-    fn refresh_disabled(&self) -> bool {
-        self.account_id.is_none() || self.in_flight || self.error.is_some()
     }
 
     fn has_non_empty_snapshot(&self) -> bool {
@@ -85,27 +78,17 @@ impl FearAndGreedWidget {
                 has_content,
             );
         }
-        if self.in_flight {
-            let has_content = self.snapshot.is_some();
-            let state = if has_content {
-                WidgetStatusState::Loading
-            } else {
-                WidgetStatusState::Connecting
-            };
-            return (state, has_content);
-        }
         if self.snapshot.is_some() {
-            (WidgetStatusState::Ready, true)
-        } else {
+            return (WidgetStatusState::Ready, true);
+        }
+        if self.stream_connecting {
             (WidgetStatusState::Connecting, false)
+        } else {
+            (WidgetStatusState::Ready, true)
         }
     }
 
-    fn start_for_current_account(
-        &mut self,
-        ctx: &mut WidgetContext<'_>,
-        initial_deadline: Option<Instant>,
-    ) {
+    fn start_for_current_account(&mut self, ctx: &mut WidgetContext<'_>) {
         if let Some(service) = self.service.as_mut() {
             service.stop();
         }
@@ -113,76 +96,27 @@ impl FearAndGreedWidget {
 
         if self.account_id.is_none() {
             self.snapshot = None;
-            self.in_flight = false;
-            self.next_refresh_at = None;
-            self.toolbar_dirty = true;
+            self.stream_connecting = false;
             self.body_dirty = true;
             self.status_dirty = true;
             return;
         }
 
         if !self.ensure_service(ctx) {
-            self.in_flight = false;
-            self.next_refresh_at = None;
+            self.stream_connecting = false;
             self.error = Some(FearAndGreedError::Unavailable);
-            self.toolbar_dirty = true;
             self.body_dirty = true;
             self.status_dirty = true;
             return;
         }
 
-        let live_deadline = initial_deadline.filter(|&d| d > Instant::now());
-        if let Some(deadline) = live_deadline {
-            self.in_flight = false;
-            self.next_refresh_at = Some(deadline);
-        } else {
-            self.in_flight = true;
-            self.next_refresh_at = None;
-        }
-
+        self.stream_connecting = true;
         if let Some(service) = self.service.as_mut() {
-            service.start(live_deadline);
+            service.start();
         }
 
-        self.toolbar_dirty = true;
         self.body_dirty = true;
         self.status_dirty = true;
-    }
-
-    fn trigger_manual_refresh(&mut self, ctx: &mut WidgetContext<'_>) {
-        if self.refresh_disabled() {
-            return;
-        }
-        self.trigger_fetch(ctx);
-    }
-
-    fn trigger_fetch(&mut self, ctx: &mut WidgetContext<'_>) {
-        if self.account_id.is_none() {
-            return;
-        }
-        if !self.ensure_service(ctx) {
-            self.error = Some(FearAndGreedError::Unavailable);
-            self.in_flight = false;
-            self.next_refresh_at = None;
-            self.toolbar_dirty = true;
-            self.status_dirty = true;
-            return;
-        }
-        self.error = None;
-        self.in_flight = true;
-        self.next_refresh_at = None;
-        self.toolbar_dirty = true;
-        self.status_dirty = true;
-
-        if let Some(service) = self.service.as_mut() {
-            if service.is_running() {
-                if !service.request_refresh() {
-                    service.start(None);
-                }
-            } else {
-                service.start(None);
-            }
-        }
     }
 
     fn drain_service_events(&mut self) {
@@ -192,16 +126,17 @@ impl FearAndGreedWidget {
         let events = service.drain_events();
         for event in events {
             match event {
-                FearAndGreedStreamEvent::Fetching => {
-                    self.in_flight = true;
+                FearAndGreedStreamEvent::Connecting => {
+                    self.stream_connecting = true;
                     self.error = None;
-                    self.toolbar_dirty = true;
                     self.status_dirty = true;
                 }
-                FearAndGreedStreamEvent::Loaded {
-                    snapshot,
-                    next_refresh_at,
-                } => {
+                FearAndGreedStreamEvent::Active => {
+                    self.stream_connecting = false;
+                    self.error = None;
+                    self.status_dirty = true;
+                }
+                FearAndGreedStreamEvent::Loaded(snapshot) => {
                     let previous_level = self
                         .snapshot
                         .as_deref()
@@ -210,23 +145,19 @@ impl FearAndGreedWidget {
                     let changed = self.snapshot.as_deref() != Some(snapshot.as_ref());
                     self.snapshot = Some(snapshot);
                     self.error = None;
-                    self.in_flight = false;
-                    self.next_refresh_at = Some(next_refresh_at);
+                    self.stream_connecting = false;
                     if changed {
                         self.pending_animate_from = previous_level;
                         self.body_dirty = true;
                     }
-                    self.toolbar_dirty = true;
                     self.status_dirty = true;
                 }
-                FearAndGreedStreamEvent::Failed { error } => {
+                FearAndGreedStreamEvent::Failed(error) => {
                     if error.is_entitlement_required() && self.snapshot.take().is_some() {
                         self.body_dirty = true;
                     }
                     self.error = Some(error);
-                    self.in_flight = false;
-                    self.next_refresh_at = None;
-                    self.toolbar_dirty = true;
+                    self.stream_connecting = false;
                     self.status_dirty = true;
                 }
             }
@@ -238,17 +169,6 @@ impl FearAndGreedWidget {
             let (status, has_content) = self.current_status(&ctx.host.language);
             ctx.set_status(status, has_content);
             self.status_dirty = false;
-        }
-        if self.toolbar_dirty {
-            render_toolbar(
-                &mut ctx.ui,
-                self.header_slot,
-                self.refresh_disabled(),
-                &self.actions,
-                &ctx.host.dispatcher,
-                &ctx.host.language,
-            );
-            self.toolbar_dirty = false;
         }
         if self.body_dirty {
             let time_zone = ctx.host.current_time_zone(ctx.reactive);
@@ -294,13 +214,11 @@ impl Widget for FearAndGreedWidget {
         let matching_warm = init
             .warm
             .filter(|warm| account_id.as_ref() == Some(&warm.account_id));
-        let warm_snapshot = matching_warm.as_ref().map(|w| Arc::clone(&w.snapshot));
-        let warm_deadline = matching_warm.and_then(|w| w.next_refresh_at);
+        let warm_snapshot = matching_warm.map(|w| w.snapshot);
 
-        let header_slot = mount_trailing_header(&mut ctx.ui, init.header_slot);
         let mut widget = Self {
             body_slot: init.body_slot,
-            header_slot,
+            header_slot: init.header_slot,
             data_source: None,
             service: None,
             actions: Rc::new(RefCell::new(Vec::new())),
@@ -312,14 +230,12 @@ impl Widget for FearAndGreedWidget {
             pending_animate_from: None,
             info: InfoExpansion::default(),
             error: None,
-            in_flight: false,
-            next_refresh_at: None,
-            toolbar_dirty: true,
+            stream_connecting: false,
             body_dirty: true,
             status_dirty: true,
         };
 
-        widget.start_for_current_account(ctx, warm_deadline);
+        widget.start_for_current_account(ctx);
         widget.flush_ui(ctx);
         widget
     }
@@ -332,12 +248,12 @@ impl Widget for FearAndGreedWidget {
             if next_account != self.account_id {
                 self.account_id = next_account;
                 self.snapshot = None;
-                self.start_for_current_account(ctx, None);
+                self.start_for_current_account(ctx);
             }
         }
 
         if self.data_source.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
-            self.start_for_current_account(ctx, None);
+            self.start_for_current_account(ctx);
         }
 
         let current_lang = ctx.host.language.current();
@@ -345,7 +261,6 @@ impl Widget for FearAndGreedWidget {
         if current_lang != self.last_language || current_tz != self.last_time_zone {
             self.last_language = current_lang;
             self.last_time_zone = current_tz;
-            self.toolbar_dirty = true;
             self.body_dirty = true;
             self.status_dirty = true;
         }
@@ -355,7 +270,6 @@ impl Widget for FearAndGreedWidget {
         let actions: Vec<UiAction> = std::mem::take(&mut *self.actions.borrow_mut());
         for action in actions {
             match action {
-                UiAction::Refresh => self.trigger_manual_refresh(ctx),
                 UiAction::ToggleHistoryInfo => {
                     self.info.history = !self.info.history;
                     self.body_dirty = true;
@@ -371,14 +285,13 @@ impl Widget for FearAndGreedWidget {
     }
 
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.trigger_fetch(ctx);
+        self.start_for_current_account(ctx);
         self.flush_ui(ctx);
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
         self.last_language = ctx.host.language.current();
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
-        self.toolbar_dirty = true;
         self.body_dirty = true;
         self.status_dirty = true;
         self.flush_ui(ctx);
@@ -394,7 +307,6 @@ impl Widget for FearAndGreedWidget {
         Some(FearAndGreedWarm {
             account_id,
             snapshot: Arc::clone(snapshot),
-            next_refresh_at: self.next_refresh_at,
         })
     }
 

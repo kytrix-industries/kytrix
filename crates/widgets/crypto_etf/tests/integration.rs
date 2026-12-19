@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -8,15 +7,15 @@ use data_core::{download::BoxFuture, stream::DataStream, time::UnixMillis};
 use i18n::locale::Locale;
 use kytrix_model::{
     domains::{
-        BtcEtfRow, CryptocurrencyEtf, EthEtfRow, FearAndGreedIndex, FinancialCalendar,
-        FinancialIndexTick, FinancialIndicesCatalog, HypeEtfRow, NewsItem, PentagonPizzaIndex,
-        ShippingArea, ShippingUpdate, WalletChain, WalletSelection, WalletSelectionsPage,
-        WalletTransfer, XPostsBatch, XSelection, XSelectionsPage, XStreamEvent, XUserProfile,
+        CalendarDate, CryptoEtfSnapshot, EconomicCalendarSnapshot, EtfAsset as ModelEtfAsset,
+        EtfAssetTable, EtfFlowRow, FearAndGreedSnapshot, MarketIndexQuote, MarketIndicesCatalog,
+        NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate, WalletChain,
+        WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     memory::InMemoryKytrixHub,
     ports::KytrixDataSource,
-    session::SessionEntitlements,
+    session::{PlanCode, PlanFeatures, SessionEntitlements},
 };
 use proptest::prelude::*;
 use smol_str::SmolStr;
@@ -50,141 +49,161 @@ use widget::{
 use widget_crypto_etf::{
     config::CryptoEtfConfig,
     model::{
-        EtfAsset, EtfFundSelection, EtfParseError, EtfWindow, format_countdown, format_header_date,
-        format_money, format_signed_money, parse_accounting_number, parse_etf,
-        strip_paragraph_markup,
+        EtfAsset, EtfFundSelection, EtfParseError, EtfSnapshot, EtfWindow, format_header_date,
+        format_money, format_signed_money, strip_paragraph_markup,
     },
     widget::CryptoEtfWidget,
 };
 
-fn build_rich_model_etf() -> CryptocurrencyEtf {
-    let mut btc = BTreeMap::new();
+fn calendar_date(date: Date) -> CalendarDate {
+    CalendarDate {
+        year: date.year() as i16,
+        month: u8::from(date.month()),
+        day: date.day(),
+    }
+}
+
+fn cal(year: i16, month: u8, day: u8) -> CalendarDate {
+    CalendarDate { year, month, day }
+}
+
+fn build_rich_model_etf() -> CryptoEtfSnapshot {
+    let mut btc_rows = Vec::with_capacity(40);
     let start_julian = Date::from_calendar_date(2026, Month::February, 4)
         .expect("start date")
         .to_julian_day();
     for offset in 0..40_i32 {
-        let date = Date::from_julian_day(start_julian + offset).expect("day date");
-        let date_str = format_header_date(date);
+        let date = calendar_date(Date::from_julian_day(start_julian + offset).expect("day date"));
         let row = if offset == 39 {
-            BtcEtfRow {
-                ibit: SmolStr::new_static("120.5"),
-                fbtc: SmolStr::new_static("(45.2)"),
-                ..Default::default()
+            EtfFlowRow {
+                date,
+                values: vec![Some(120.5), Some(-45.2)],
+                total: Some(75.3),
             }
         } else if offset == 0 {
-            BtcEtfRow {
-                ibit: SmolStr::new_static("1,000.0"),
-                fbtc: SmolStr::new_static("-"),
-                ..Default::default()
+            EtfFlowRow {
+                date,
+                values: vec![Some(1_000.0), None],
+                total: Some(1_000.0),
             }
         } else if offset % 3 == 0 {
-            BtcEtfRow {
-                ibit: SmolStr::new_static("50.0"),
-                fbtc: SmolStr::new_static("(80.0)"),
-                ..Default::default()
+            EtfFlowRow {
+                date,
+                values: vec![Some(50.0), Some(-80.0)],
+                total: Some(-30.0),
             }
         } else {
-            BtcEtfRow {
-                ibit: SmolStr::new_static("40.0"),
-                fbtc: SmolStr::new_static("10.0"),
-                ..Default::default()
+            EtfFlowRow {
+                date,
+                values: vec![Some(40.0), Some(10.0)],
+                total: Some(50.0),
             }
         };
-        btc.insert(date_str, row);
+        btc_rows.push(row);
     }
 
-    let eth = BTreeMap::from([
-        (
-            SmolStr::new_static("2026-03-11"),
-            EthEtfRow {
-                etha: SmolStr::new_static("210.0"),
-                feth: SmolStr::new_static("40.0"),
-                ..Default::default()
-            },
-        ),
-        (
-            SmolStr::new_static("2026-03-12"),
-            EthEtfRow {
-                etha: SmolStr::new_static("(30.0)"),
-                feth: SmolStr::new_static("15.0"),
-                ..Default::default()
-            },
-        ),
-        (
-            SmolStr::new_static("2026-03-13"),
-            EthEtfRow {
-                etha: SmolStr::new_static("95.0"),
-                feth: SmolStr::new_static("-"),
-                ..Default::default()
-            },
-        ),
-        (
-            SmolStr::new_static("2026-03-14"),
-            EthEtfRow {
-                etha: SmolStr::new_static("45.0"),
-                feth: SmolStr::new_static("(15.0)"),
-                ..Default::default()
-            },
-        ),
-        (
-            SmolStr::new_static("2026-03-15"),
-            EthEtfRow {
-                etha: SmolStr::new_static("(80.5)"),
-                feth: SmolStr::new_static("20.0"),
-                ..Default::default()
-            },
-        ),
-    ]);
-
-    let hype = BTreeMap::from([(
-        SmolStr::new_static("2026-03-15"),
-        HypeEtfRow {
-            bhyp: SmolStr::new_static("12.5"),
-            ..Default::default()
+    let eth_rows = vec![
+        EtfFlowRow {
+            date: cal(2026, 3, 11),
+            values: vec![Some(210.0), Some(40.0)],
+            total: Some(250.0),
         },
-    )]);
+        EtfFlowRow {
+            date: cal(2026, 3, 12),
+            values: vec![Some(-30.0), Some(15.0)],
+            total: Some(-15.0),
+        },
+        EtfFlowRow {
+            date: cal(2026, 3, 13),
+            values: vec![Some(95.0), None],
+            total: Some(95.0),
+        },
+        EtfFlowRow {
+            date: cal(2026, 3, 14),
+            values: vec![Some(45.0), Some(-15.0)],
+            total: Some(30.0),
+        },
+        EtfFlowRow {
+            date: cal(2026, 3, 15),
+            values: vec![Some(-80.5), Some(20.0)],
+            total: Some(-60.5),
+        },
+    ];
 
-    CryptocurrencyEtf {
-        btc,
-        eth,
-        sol: BTreeMap::new(),
-        hype,
-        timestamp: UnixMillis::new(1_773_532_800_000).expect("valid ts"),
+    let hype_rows = vec![EtfFlowRow {
+        date: cal(2026, 3, 15),
+        values: vec![Some(12.5)],
+        total: Some(12.5),
+    }];
+
+    CryptoEtfSnapshot {
+        assets: vec![
+            EtfAssetTable {
+                asset: ModelEtfAsset::Btc,
+                tickers: vec![SmolStr::new_static("IBIT"), SmolStr::new_static("FBTC")],
+                rows: btc_rows,
+            },
+            EtfAssetTable {
+                asset: ModelEtfAsset::Eth,
+                tickers: vec![SmolStr::new_static("ETHA"), SmolStr::new_static("FETH")],
+                rows: eth_rows,
+            },
+            EtfAssetTable {
+                asset: ModelEtfAsset::Hype,
+                tickers: vec![SmolStr::new_static("BHYP")],
+                rows: hype_rows,
+            },
+        ],
+        updated_at_ms: UnixMillis::new(1_773_532_800_000).expect("valid ts"),
     }
 }
 
-fn build_updated_model_etf() -> CryptocurrencyEtf {
+fn build_updated_model_etf() -> CryptoEtfSnapshot {
     let mut data = build_rich_model_etf();
-    data.btc.insert(
-        SmolStr::new_static("2026-03-16"),
-        BtcEtfRow {
-            ibit: SmolStr::new_static("310.0"),
-            fbtc: SmolStr::new_static("(10.0)"),
-            ..Default::default()
-        },
-    );
+    data.assets[0].rows.push(EtfFlowRow {
+        date: cal(2026, 3, 16),
+        values: vec![Some(310.0), Some(-10.0)],
+        total: Some(300.0),
+    });
     data
+}
+
+fn entitlements(crypto_etf: bool) -> SessionEntitlements {
+    SessionEntitlements {
+        revision: 1,
+        plan: if crypto_etf {
+            PlanCode::Pro
+        } else {
+            PlanCode::Free
+        },
+        features: PlanFeatures {
+            crypto_etf,
+            ..PlanFeatures::default()
+        },
+        next_change_at: None,
+    }
 }
 
 struct GatedHub {
     hub: InMemoryKytrixHub,
-    fetch_gate: Mutex<Option<Arc<Notify>>>,
+    subscribe_gate: Mutex<Option<Arc<Notify>>>,
 }
 
 impl GatedHub {
-    fn new(initial: Result<CryptocurrencyEtf, KytrixError>) -> Self {
+    fn new(initial: Result<Option<CryptoEtfSnapshot>, KytrixError>) -> Self {
         let hub = InMemoryKytrixHub::new();
         hub.state.write().etf = initial;
+        hub.set_entitlements(Some(entitlements(true)));
         Self {
             hub,
-            fetch_gate: Mutex::new(None),
+            subscribe_gate: Mutex::new(None),
         }
     }
 
-    fn hold_next_fetch(&self) -> Arc<Notify> {
+    fn hold_next_subscribe(&self) -> Arc<Notify> {
         let notify = Arc::new(Notify::new());
         *self
-            .fetch_gate
+            .subscribe_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&notify));
         notify
@@ -200,9 +219,11 @@ impl KytrixDataSource for GatedHub {
         self.hub.subscribe_entitlements()
     }
 
-    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>> {
+    fn subscribe_crypto_etf(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<CryptoEtfSnapshot>, KytrixError>> {
         let gate = self
-            .fetch_gate
+            .subscribe_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
@@ -210,37 +231,43 @@ impl KytrixDataSource for GatedHub {
             if let Some(notify) = gate {
                 notify.notified().await;
             }
-            self.hub.fetch_cryptocurrency_etf().await
+            self.hub.subscribe_crypto_etf().await
         })
     }
 
-    fn fetch_financial_indices(
+    fn subscribe_market_indices_catalog(
         &self,
-    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>> {
-        self.hub.fetch_financial_indices()
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndicesCatalog>, KytrixError>> {
+        self.hub.subscribe_market_indices_catalog()
     }
 
-    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>> {
-        self.hub.fetch_financial_calendar()
+    fn subscribe_economic_calendar(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>> {
+        self.hub.subscribe_economic_calendar()
     }
 
-    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>> {
-        self.hub.fetch_fear_and_greed()
+    fn subscribe_fear_and_greed(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>> {
+        self.hub.subscribe_fear_and_greed()
     }
 
-    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>> {
-        self.hub.fetch_pentagon_pizza()
+    fn subscribe_pentagon_pizza_index(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>> {
+        self.hub.subscribe_pentagon_pizza_index()
     }
 
-    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsItem>, KytrixError>> {
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
         self.hub.subscribe_news()
     }
 
-    fn subscribe_financial_indices(
+    fn subscribe_market_indices(
         &self,
         codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>> {
-        self.hub.subscribe_financial_indices(codes)
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexQuote>, KytrixError>> {
+        self.hub.subscribe_market_indices(codes)
     }
 
     fn subscribe_shipping_chokepoint(
@@ -253,7 +280,7 @@ impl KytrixDataSource for GatedHub {
     fn wallet_selections(
         &self,
         chain: WalletChain,
-    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>> {
+    ) -> BoxFuture<'_, Result<Vec<WalletSelection>, KytrixError>> {
         self.hub.wallet_selections(chain)
     }
 
@@ -261,7 +288,7 @@ impl KytrixDataSource for GatedHub {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         self.hub.add_wallet_selection(chain, address)
     }
 
@@ -269,7 +296,7 @@ impl KytrixDataSource for GatedHub {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<()>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         self.hub.remove_wallet_selection(chain, address)
     }
 
@@ -287,23 +314,30 @@ impl KytrixDataSource for GatedHub {
         self.hub.search_x_users(query)
     }
 
-    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>> {
+    fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
         self.hub.x_selections()
     }
 
-    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>> {
-        self.hub.add_x_selection(username)
+    fn add_x_selection(&self, x_user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
+        self.hub.add_x_selection(x_user_id)
     }
 
-    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>> {
+    fn remove_x_selection(
+        &self,
+        x_user_id: u64,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
         self.hub.remove_x_selection(x_user_id)
     }
 
-    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
-        self.hub.fetch_x_posts()
+    fn fetch_x_posts(
+        &self,
+        x_user_id: Option<u64>,
+        limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        self.hub.fetch_x_posts(x_user_id, limit)
     }
 
-    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>> {
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XFeedEvent>, KytrixError>> {
         self.hub.subscribe_x()
     }
 }
@@ -314,18 +348,34 @@ struct TestRig {
 }
 
 impl TestRig {
-    fn set_etf(&self, result: Result<CryptocurrencyEtf, KytrixError>) {
+    fn set_etf(&self, result: Result<Option<CryptoEtfSnapshot>, KytrixError>) {
         self.source.hub.state.write().etf = result;
     }
 
-    fn hold_next_fetch(&self) -> Arc<Notify> {
-        self.source.hold_next_fetch()
+    fn push_snapshot(&self, snapshot: CryptoEtfSnapshot) {
+        let mut st = self.source.hub.state.write();
+        st.etf = Ok(Some(snapshot.clone()));
+        for prod in &st.etf_producers {
+            if !prod.is_closed() {
+                let _ = prod.try_push(snapshot.clone());
+            }
+        }
+    }
+
+    fn set_entitled(&self, allowed: bool) {
+        self.source
+            .hub
+            .set_entitlements(Some(entitlements(allowed)));
+    }
+
+    fn hold_next_subscribe(&self) -> Arc<Notify> {
+        self.source.hold_next_subscribe()
     }
 }
 
 fn spawn_widget_harness(
     config: CryptoEtfConfig,
-    initial: Result<CryptocurrencyEtf, KytrixError>,
+    initial: Result<Option<CryptoEtfSnapshot>, KytrixError>,
     signed_in: bool,
 ) -> (WidgetHarness, TestRig) {
     let rig_slot: Arc<Mutex<Option<TestRig>>> = Arc::new(Mutex::new(None));
@@ -353,7 +403,7 @@ fn spawn_widget_harness(
 }
 
 #[test]
-fn model_accounting_parsing_validation_and_config_roundtrip() {
+fn model_dynamic_parsing_validation_and_config_roundtrip() {
     assert_eq!(CryptoEtfWidget::DESCRIPTOR.id.as_str(), "kytrix.crypto_etf");
     assert_eq!(
         CryptoEtfWidget::DESCRIPTOR.display_name_key,
@@ -395,24 +445,7 @@ fn model_accounting_parsing_validation_and_config_roundtrip() {
         CryptoEtfConfig::default()
     );
 
-    assert_eq!(parse_accounting_number(""), Some(0.0));
-    assert_eq!(parse_accounting_number("  "), Some(0.0));
-    assert_eq!(parse_accounting_number("-"), Some(0.0));
-    assert_eq!(parse_accounting_number("123.4"), Some(123.4));
-    assert_eq!(parse_accounting_number("+1,234.5"), Some(1_234.5));
-    assert_eq!(parse_accounting_number("-45.2"), Some(-45.2));
-    assert_eq!(parse_accounting_number("(45.2)"), Some(-45.2));
-    assert_eq!(parse_accounting_number("(1,234.5)"), Some(-1_234.5));
-    assert_eq!(parse_accounting_number("( 0.0 )"), Some(0.0));
-    assert_eq!(parse_accounting_number("(45.2"), None);
-    assert_eq!(parse_accounting_number("45.2)"), None);
-    assert_eq!(parse_accounting_number("(-45.2)"), None);
-    assert_eq!(parse_accounting_number("(-)"), None);
-    assert_eq!(parse_accounting_number("NaN"), None);
-    assert_eq!(parse_accounting_number("inf"), None);
-    assert_eq!(parse_accounting_number("abc"), None);
-
-    let parsed = parse_etf(build_rich_model_etf()).expect("valid rich snapshot");
+    let parsed = EtfSnapshot::from_model(build_rich_model_etf()).expect("valid rich snapshot");
     let btc = parsed.dataset(EtfAsset::Btc);
     assert_eq!(btc.days.len(), 40);
     assert_eq!(
@@ -425,8 +458,8 @@ fn model_accounting_parsing_validation_and_config_roundtrip() {
     let latest_btc = btc.days.last().expect("latest btc day");
     assert_eq!(format_header_date(latest_btc.date), "2026-03-15");
     assert!((latest_btc.total_flow - 75.3).abs() < 1e-6);
-    assert!((latest_btc.fund_flows[0] - 120.5).abs() < 1e-6);
-    assert!((latest_btc.fund_flows[1] - (-45.2)).abs() < 1e-6);
+    assert_eq!(latest_btc.fund_flows[0], Some(120.5));
+    assert_eq!(latest_btc.fund_flows[1], Some(-45.2));
     assert!(parsed.dataset(EtfAsset::Sol).is_empty());
 
     let mut valid_fund_cfg = CryptoEtfConfig {
@@ -448,82 +481,92 @@ fn model_accounting_parsing_validation_and_config_roundtrip() {
     assert!(bad_fund_cfg.sanitize_for_dataset(&btc));
     assert_eq!(bad_fund_cfg.fund, EtfFundSelection::All);
 
-    let mut invalid_date_data = CryptocurrencyEtf::default();
-    invalid_date_data
-        .btc
-        .insert(SmolStr::new_static("2026-02-30"), BtcEtfRow::default());
+    let invalid_date_data = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Btc,
+            tickers: vec![SmolStr::new_static("IBIT")],
+            rows: vec![EtfFlowRow {
+                date: cal(2026, 2, 30),
+                values: vec![Some(10.0)],
+                total: Some(10.0),
+            }],
+        }],
+        updated_at_ms: UnixMillis::ZERO,
+    };
     assert!(matches!(
-        parse_etf(invalid_date_data),
+        EtfSnapshot::from_model(invalid_date_data),
         Err(EtfParseError::InvalidDate {
             asset: EtfAsset::Btc,
             ..
         })
     ));
 
-    let mut invalid_num_data = CryptocurrencyEtf::default();
-    invalid_num_data.eth.insert(
-        SmolStr::new_static("2026-03-15"),
-        EthEtfRow {
-            etha: SmolStr::new_static("(bad)"),
-            ..Default::default()
-        },
-    );
+    let invalid_num_data = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Eth,
+            tickers: vec![SmolStr::new_static("ETHA")],
+            rows: vec![EtfFlowRow {
+                date: cal(2026, 3, 15),
+                values: vec![Some(f64::NAN)],
+                total: None,
+            }],
+        }],
+        updated_at_ms: UnixMillis::ZERO,
+    };
     assert!(matches!(
-        parse_etf(invalid_num_data),
-        Err(EtfParseError::InvalidNumber {
+        EtfSnapshot::from_model(invalid_num_data),
+        Err(EtfParseError::NonFiniteTotal {
             asset: EtfAsset::Eth,
             ..
         })
     ));
 
-    let mut overflow_data = CryptocurrencyEtf::default();
-    overflow_data.btc.insert(
-        SmolStr::new_static("2026-03-15"),
-        BtcEtfRow {
-            ibit: SmolStr::new_static("1e308"),
-            fbtc: SmolStr::new_static("1e308"),
-            ..Default::default()
-        },
-    );
+    let overflow_data = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Btc,
+            tickers: vec![SmolStr::new_static("IBIT"), SmolStr::new_static("FBTC")],
+            rows: vec![EtfFlowRow {
+                date: cal(2026, 3, 15),
+                values: vec![Some(1e308), Some(1e308)],
+                total: None,
+            }],
+        }],
+        updated_at_ms: UnixMillis::ZERO,
+    };
     assert!(matches!(
-        parse_etf(overflow_data),
+        EtfSnapshot::from_model(overflow_data),
         Err(EtfParseError::NonFiniteTotal {
             asset: EtfAsset::Btc,
             ..
         })
     ));
 
-    let mut cumulative_overflow = CryptocurrencyEtf::default();
-    cumulative_overflow.btc.insert(
-        SmolStr::new_static("2026-03-14"),
-        BtcEtfRow {
-            ibit: SmolStr::new_static("1e308"),
-            ..Default::default()
-        },
-    );
-    cumulative_overflow.btc.insert(
-        SmolStr::new_static("2026-03-15"),
-        BtcEtfRow {
-            ibit: SmolStr::new_static("1e308"),
-            ..Default::default()
-        },
-    );
+    let cumulative_overflow = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: ModelEtfAsset::Btc,
+            tickers: vec![SmolStr::new_static("IBIT")],
+            rows: vec![
+                EtfFlowRow {
+                    date: cal(2026, 3, 14),
+                    values: vec![Some(1e308)],
+                    total: Some(1e308),
+                },
+                EtfFlowRow {
+                    date: cal(2026, 3, 15),
+                    values: vec![Some(1e308)],
+                    total: Some(1e308),
+                },
+            ],
+        }],
+        updated_at_ms: UnixMillis::ZERO,
+    };
     assert!(matches!(
-        parse_etf(cumulative_overflow),
+        EtfSnapshot::from_model(cumulative_overflow),
         Err(EtfParseError::NonFiniteAssets {
             asset: EtfAsset::Btc,
             ..
         })
     ));
-
-    assert_eq!(format_countdown(28_800), "8h00m");
-    assert_eq!(format_countdown(28_799), "8h00m");
-    assert_eq!(format_countdown(28_740), "7h59m");
-    assert_eq!(format_countdown(3_600), "1h00m");
-    assert_eq!(format_countdown(3_540), "59m");
-    assert_eq!(format_countdown(61), "2m");
-    assert_eq!(format_countdown(60), "60s");
-    assert_eq!(format_countdown(0), "0s");
 
     assert_eq!(format_money(950.5), "$950.50M");
     assert_eq!(format_money(1_250.0), "$1.25B");
@@ -558,7 +601,7 @@ proptest! {
         let decoded = encoded.decode::<CryptoEtfConfig>();
         prop_assert_eq!(decoded.as_ref(), Some(&cfg));
 
-        let parsed = parse_etf(build_rich_model_etf()).expect("parse rich");
+        let parsed = EtfSnapshot::from_model(build_rich_model_etf()).expect("parse rich");
         let ds = parsed.dataset(asset);
         let mut sanitized = cfg.clone();
         let changed = sanitized.sanitize_for_dataset(&ds);
@@ -577,37 +620,19 @@ proptest! {
     }
 
     #[test]
-    fn prop_accounting_number_and_formatting_invariants(
+    fn prop_money_formatting_invariants(
         cents in 1i64..10_000_000,
-        parenthesized in any::<bool>(),
+        negative in any::<bool>(),
     ) {
         let magnitude = cents as f64 / 100.0;
-        let text = if parenthesized {
-            format!("({magnitude:.2})")
-        } else {
-            format!("{magnitude:.2}")
-        };
-        let parsed = parse_accounting_number(&text).expect("valid accounting number");
-        let expected = if parenthesized { -magnitude } else { magnitude };
-        prop_assert!((parsed - expected).abs() < 1e-6);
-
-        let money = format_money(parsed);
+        let value = if negative { -magnitude } else { magnitude };
+        let money = format_money(value);
         prop_assert!(money.starts_with('$') || money.starts_with("-$"));
-        let signed = format_signed_money(parsed);
-        if parsed > 0.0 {
+        let signed = format_signed_money(value);
+        if value > 0.0 {
             prop_assert!(signed.starts_with("+$"));
-        } else if parsed < 0.0 {
+        } else if value < 0.0 {
             prop_assert!(signed.starts_with("-$"));
-        }
-    }
-
-    #[test]
-    fn prop_countdown_format_always_valid(secs in 0u64..100_000) {
-        let label = format_countdown(secs);
-        if secs <= 60 {
-            prop_assert!(label.ends_with('s'));
-        } else {
-            prop_assert!(label.ends_with('m'));
         }
     }
 }
@@ -616,7 +641,7 @@ proptest! {
 fn signed_out_loading_sign_in_selectors_hover_and_pixel_updates() {
     let (mut harness, rig) = spawn_widget_harness(
         CryptoEtfConfig::default(),
-        Ok(build_rich_model_etf()),
+        Ok(Some(build_rich_model_etf())),
         false,
     );
 
@@ -629,7 +654,7 @@ fn signed_out_loading_sign_in_selectors_hover_and_pixel_updates() {
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(60).idle);
 
-    let gate = rig.hold_next_fetch();
+    let gate = rig.hold_next_subscribe();
     let connecting_label = harness.host.language.text("common.connecting");
     harness.set_account(Some(rig.user_id.as_str()));
     harness.pump_frames(2, 16.6);
@@ -647,7 +672,6 @@ fn signed_out_loading_sign_in_selectors_hover_and_pixel_updates() {
     assert_contains_text(harness.window(), "Total net assets");
     assert_contains_text(harness.window(), "Daily net inflow/outflow (M)");
     assert_contains_text(harness.window(), "Total net assets (M)");
-    assert_contains_text(harness.window(), "8h00m");
 
     assert_has_a11y_role(harness.window(), accesskit::Role::RadioGroup, "ETF asset");
     assert_has_a11y_role(harness.window(), accesskit::Role::RadioButton, "BTC");
@@ -661,12 +685,6 @@ fn signed_out_loading_sign_in_selectors_hover_and_pixel_updates() {
         "ETF time window: 30 days",
     );
     assert_has_a11y_role(harness.window(), accesskit::Role::Canvas, "ETF chart");
-    assert_has_a11y_role(
-        harness.window(),
-        accesskit::Role::Button,
-        "Refresh ETF data now",
-    );
-    assert_has_a11y_role(harness.window(), accesskit::Role::Status, "Next refresh");
 
     let pane_container = harness
         .manager
@@ -799,10 +817,10 @@ fn signed_out_loading_sign_in_selectors_hover_and_pixel_updates() {
 }
 
 #[test]
-fn empty_state_errors_entitlement_retry_and_manual_refresh() {
+fn empty_state_push_updates_entitlement_and_retry_recovery() {
     let (mut harness, rig) = spawn_widget_harness(
         CryptoEtfConfig::default(),
-        Ok(CryptocurrencyEtf::default()),
+        Ok(Some(CryptoEtfSnapshot::default())),
         true,
     );
 
@@ -814,58 +832,58 @@ fn empty_state_errors_entitlement_retry_and_manual_refresh() {
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(60).idle);
 
-    rig.set_etf(Ok(build_rich_model_etf()));
-    harness.click_a11y(accesskit::Role::Button, "Refresh ETF data now");
+    rig.push_snapshot(build_rich_model_etf());
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("+$75.30M"))
     });
     assert_no_visible_text_overlap(harness.window());
 
-    rig.set_etf(Err(KytrixError::UpstreamUnavailable));
-    harness.click_a11y(accesskit::Role::Button, "Refresh ETF data now");
-    harness.pump_until(Duration::from_secs(5), |h| {
-        h.visible_texts()
-            .iter()
-            .any(|t| t.contains("The upstream service is unavailable"))
-    });
-    assert_contains_text(harness.window(), "+$75.30M");
-    assert_has_a11y_role(harness.window(), accesskit::Role::Alert, "unavailable");
-    assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
-    assert_no_visible_text_overlap(harness.window());
-
-    rig.set_etf(Err(KytrixError::EntitlementRequired));
-    harness.click_a11y(accesskit::Role::Button, "Retry");
-    harness.pump_until(Duration::from_secs(5), |h| {
-        h.visible_texts()
-            .iter()
-            .any(|t| t.contains("The current account is not entitled to this feature"))
-    });
-    assert_not_contains_text(harness.window(), "+$75.30M");
-    assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
-
-    let mut bad_payload = CryptocurrencyEtf::default();
-    bad_payload.btc.insert(
-        SmolStr::new_static("2026-03-15"),
-        BtcEtfRow {
-            ibit: SmolStr::new_static("(abc)"),
-            ..Default::default()
-        },
-    );
-    rig.set_etf(Ok(bad_payload));
-    harness.click_a11y(accesskit::Role::Button, "Retry");
-    harness.pump_until(Duration::from_secs(5), |h| {
-        h.visible_texts()
-            .iter()
-            .any(|t| t.contains("Invalid ETF number: (abc)"))
-    });
-
-    rig.set_etf(Ok(build_updated_model_etf()));
-    harness.click_a11y(accesskit::Role::Button, "Retry");
+    rig.push_snapshot(build_updated_model_etf());
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("+$300.00M"))
     });
     assert_contains_text(harness.window(), "2026-03-16");
-    assert_not_contains_text(harness.window(), "Invalid ETF number");
+
+    rig.set_entitled(false);
+    harness.pump_until(Duration::from_secs(5), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains("Your current plan does not include this feature"))
+    });
+    assert_not_contains_text(harness.window(), "+$300.00M");
+
+    rig.set_entitled(true);
+    harness.pump_until(Duration::from_secs(5), |h| {
+        h.visible_texts().iter().any(|t| t.contains("+$300.00M"))
+    });
+
+    rig.set_etf(Err(KytrixError::UpstreamUnavailable));
+    harness.set_account(None);
+    harness.pump_until(Duration::from_secs(2), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains("You need to register or log in"))
+    });
+    harness.set_account(Some(rig.user_id.as_str()));
+    harness.pump_until(Duration::from_secs(5), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains("The upstream service is temporarily unavailable"))
+    });
+    assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
+
+    rig.set_etf(Ok(Some(build_rich_model_etf())));
+    harness.click_a11y(accesskit::Role::Button, "Retry");
+    harness.pump_until(Duration::from_secs(5), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains("Total net assets"))
+    });
+    harness
+        .headless
+        .inject_input(harness.win, InputKind::PointerLeave);
+    harness.pump_frame(16.6);
+    assert_contains_text(harness.window(), "+$75.30M");
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(120).idle);
 }
@@ -919,7 +937,7 @@ fn theme_market_scheme_locale_warm_cache_resize_and_standard_ui_gates() {
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::Auto,
         move |_rt, services, host| {
-            let source = Arc::new(GatedHub::new(Ok(build_rich_model_etf())));
+            let source = Arc::new(GatedHub::new(Ok(Some(build_rich_model_etf()))));
             let user_id = SmolStr::new_static("test-user");
             services
                 .insert::<dyn KytrixDataSource>(Arc::clone(&source) as Arc<dyn KytrixDataSource>);
@@ -951,11 +969,6 @@ fn theme_market_scheme_locale_warm_cache_resize_and_standard_ui_gates() {
     assert_contains_text(harness.window(), "日期");
     assert_contains_text(harness.window(), "总净资产");
     assert_contains_text(harness.window(), "30 天");
-    assert_has_a11y_role(
-        harness.window(),
-        accesskit::Role::Button,
-        "立即刷新 ETF 数据",
-    );
     let zh_hover_x = chart_rect.origin.x.value() + chart_rect.size.width.value() * 0.35;
     let zh_hover_y = chart_rect.origin.y.value() + chart_rect.size.height.value() * 0.45;
     harness.hover(zh_hover_x, zh_hover_y);
@@ -1010,7 +1023,7 @@ fn theme_market_scheme_locale_warm_cache_resize_and_standard_ui_gates() {
     assert_no_visible_text_overlap(harness.window());
     harness.set_time_zone(time::UtcOffset::UTC);
 
-    rig.set_etf(Ok(build_rich_model_etf()));
+    rig.set_etf(Ok(Some(build_rich_model_etf())));
     harness.run_standard_ui_gates();
 
     harness.resize(420.0, 340.0);
@@ -1047,7 +1060,7 @@ fn missing_connector_reports_unavailable_and_recovers_when_injected() {
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
 
     let hub = Arc::new(InMemoryKytrixHub::new());
-    hub.state.write().etf = Ok(build_rich_model_etf());
+    hub.state.write().etf = Ok(Some(build_rich_model_etf()));
     harness
         .host
         .services
@@ -1055,8 +1068,15 @@ fn missing_connector_reports_unavailable_and_recovers_when_injected() {
     harness.click_a11y(accesskit::Role::Button, "Retry");
 
     harness.pump_until(Duration::from_secs(5), |h| {
-        h.visible_texts().iter().any(|t| t.contains("+$75.30M"))
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains("Total net assets"))
     });
+    harness
+        .headless
+        .inject_input(harness.win, InputKind::PointerLeave);
+    harness.pump_frame(16.6);
+    assert_contains_text(harness.window(), "+$75.30M");
     assert_contains_text(harness.window(), "2026-03-15");
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(120).idle);

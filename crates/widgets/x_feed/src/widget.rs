@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use ahash::{AHashMap, AHashSet};
 use i18n::locale::Locale;
 use kytrix_model::{
-    domains::{XStreamEvent, XUserProfile},
+    domains::{XFeedEvent, XUserProfile},
     error::MutationOutcome,
     ports::{KytrixDataSource, MediaStore},
 };
@@ -30,9 +30,9 @@ use crate::{
     config::XFeedConfig,
     dialog::{DialogRenderContext, ManageAccountsDialog},
     model::{
-        DialogError, DialogNotice, EntitlementQuota, MediaEntry, SelectionData, TweetFeed,
-        XFeedError, XFeedWarm, empty_accounts_notice, logged_out_notice, push_plausible_url,
-        retain_unnamed_hints, valid_search_query,
+        DialogError, DialogNotice, MediaEntry, SelectionData, TweetFeed, XFeedError, XFeedWarm,
+        empty_accounts_notice, logged_out_notice, push_plausible_url, retain_unnamed_hints,
+        valid_search_query,
     },
     service::{EntitlementSnapshot, MediaUpdate, TimelineEvent, XRpcOutput, XRpcSlot, XService},
     ui::{
@@ -56,12 +56,11 @@ pub struct XFeedWidget {
     last_time_zone: UtcOffset,
     last_viewport: LogicalSize,
     selections: Option<SelectionData>,
-    hints: AHashMap<SmolStr, SmolStr>,
-    session_quota: Option<EntitlementQuota>,
-    session_quota_override: Option<EntitlementQuota>,
+    hints: AHashMap<u64, SmolStr>,
+    session_quota: Option<u32>,
     feed: TweetFeed,
     media: AHashMap<SmolStr, MediaEntry>,
-    flash_tweet_id: Option<SmolStr>,
+    flash_tweet_id: Option<u64>,
     scroll_y: f32,
     list_handle: Option<VirtualListHandle>,
     viewport_width: f32,
@@ -110,44 +109,16 @@ impl XFeedWidget {
     }
 
     fn effective_limit(&self) -> Option<usize> {
-        if let Some(override_quota) = self.session_quota_override {
-            return match override_quota {
-                EntitlementQuota::Limited(limit) => Some(limit as usize),
-                EntitlementQuota::Unlimited => None,
-            };
-        }
-        match (
-            self.session_quota,
-            self.selections.as_ref().map(SelectionData::limit),
-        ) {
-            (Some(EntitlementQuota::Unlimited), _) => None,
-            (Some(EntitlementQuota::Limited(session_lim)), Some(resp_lim)) => {
-                Some((session_lim as usize).min(resp_lim))
-            }
-            (Some(EntitlementQuota::Limited(session_lim)), None) => Some(session_lim as usize),
-            (None, Some(resp_lim)) => Some(resp_lim),
-            (None, None) => None,
-        }
+        self.session_quota.map(|limit| limit as usize)
     }
 
     fn apply_entitlements(&mut self, snapshot: Option<EntitlementSnapshot>) {
         let Some(snapshot) = snapshot else {
             return;
         };
-        let Some(quota) = snapshot.quota else {
-            return;
-        };
-        let changed = if snapshot.revision > 1 {
-            let prev = self.session_quota_override;
-            self.session_quota = Some(quota);
-            self.session_quota_override = Some(quota);
-            prev != self.session_quota_override
-        } else {
-            let prev = self.session_quota;
-            self.session_quota = Some(quota);
-            prev != self.session_quota
-        };
-        if changed {
+        let next = Some(snapshot.quota);
+        if self.session_quota != next {
+            self.session_quota = next;
             self.toolbar_dirty = true;
             if let Some(dialog) = self.dialog.as_mut() {
                 dialog.mark_body_dirty();
@@ -259,7 +230,6 @@ impl XFeedWidget {
         self.selections = None;
         self.hints.clear();
         self.session_quota = None;
-        self.session_quota_override = None;
         self.feed.clear();
         self.media.clear();
         self.flash_tweet_id = None;
@@ -381,7 +351,7 @@ impl XFeedWidget {
         service.search_users(trimmed);
     }
 
-    fn submit_add_account(&mut self, username: SmolStr) {
+    fn submit_add_account(&mut self, x_user_id: u64, username: SmolStr) {
         if self.account_id.is_none() || self.fetching_selections || self.mutating_selections {
             return;
         }
@@ -391,7 +361,9 @@ impl XFeedWidget {
             }
             return;
         };
-        if selections.contains_username(username.as_str(), &self.hints) {
+        if selections.contains_user_id(x_user_id)
+            || selections.contains_username(username.as_str(), &self.hints)
+        {
             if let Some(dialog) = self.dialog.as_mut() {
                 dialog.set_notice(Some(DialogNotice::Error(DialogError::AlreadyMonitored)));
             }
@@ -420,10 +392,10 @@ impl XFeedWidget {
             dialog.set_notice(None);
             dialog.mark_body_dirty();
         }
-        service.add_selection(username);
+        service.add_selection(x_user_id, username);
     }
 
-    fn submit_delete_account(&mut self, x_user_id: SmolStr) {
+    fn submit_delete_account(&mut self, x_user_id: u64) {
         if self.account_id.is_none() || self.fetching_selections || self.mutating_selections {
             return;
         }
@@ -502,7 +474,7 @@ impl XFeedWidget {
                     }
                 }
                 TimelineEvent::Event(sub_event) => match sub_event {
-                    XStreamEvent::Profile(profile) => {
+                    XFeedEvent::Profile(profile) => {
                         let changed = self.feed.upsert_profile(profile);
                         let pruned = self.feed.prune_profiles();
                         if changed || pruned {
@@ -510,10 +482,17 @@ impl XFeedWidget {
                             self.body_dirty = true;
                         }
                     }
-                    XStreamEvent::Post(post) => {
-                        let post_id = post.post_id.clone();
-                        if let Some(inserted_idx) = self.feed.push(post) {
-                            let _ = self.feed.prune_profiles();
+                    XFeedEvent::Post { post, profiles } => {
+                        let post_id = post.content.post_id;
+                        let inserted = self.feed.push(post);
+                        for profile in profiles {
+                            if self.feed.upsert_profile(profile) {
+                                need_media_scan = true;
+                                self.body_dirty = true;
+                            }
+                        }
+                        let _ = self.feed.prune_profiles();
+                        if let Some(inserted_idx) = inserted {
                             if self.scroll_y > 0.5
                                 && inserted_idx == 0
                                 && let Some(item) = self.feed.get(0)
@@ -600,20 +579,24 @@ impl XFeedWidget {
                         dialog.mark_body_dirty();
                     }
                 }
-                (XRpcSlot::MutateSelection, XRpcOutput::Added { username, outcome }) => {
+                (
+                    XRpcSlot::MutateSelection,
+                    XRpcOutput::Added {
+                        x_user_id,
+                        username,
+                        outcome,
+                    },
+                ) => {
                     self.mutating_selections = false;
                     match outcome {
-                        MutationOutcome::Confirmed(selection) => {
-                            if selection.profile.is_none() {
-                                self.hints.insert(selection.x_user_id.clone(), username);
+                        MutationOutcome::Confirmed(selections) => {
+                            if selections
+                                .iter()
+                                .any(|sel| sel.x_user_id == x_user_id && sel.profile.is_none())
+                            {
+                                self.hints.insert(x_user_id, username);
                             }
-                            let updated = self
-                                .selections
-                                .as_ref()
-                                .map(|current| current.with_added(selection));
-                            if let Some(next) = updated {
-                                self.set_selections(Some(next));
-                            }
+                            self.set_selections(Some(SelectionData::from_vec(selections)));
                             if let Some(dialog) = self.dialog.as_mut() {
                                 dialog.set_notice(Some(DialogNotice::Added));
                             }
@@ -637,15 +620,9 @@ impl XFeedWidget {
                 (XRpcSlot::MutateSelection, XRpcOutput::Deleted { x_user_id, outcome }) => {
                     self.mutating_selections = false;
                     match outcome {
-                        MutationOutcome::Confirmed(()) => {
+                        MutationOutcome::Confirmed(selections) => {
                             self.hints.remove(&x_user_id);
-                            let updated = self
-                                .selections
-                                .as_ref()
-                                .map(|current| current.with_deleted(x_user_id.as_str()));
-                            if let Some(next) = updated {
-                                self.set_selections(Some(next));
-                            }
+                            self.set_selections(Some(SelectionData::from_vec(selections)));
                             if let Some(dialog) = self.dialog.as_mut() {
                                 dialog.set_notice(None);
                             }
@@ -757,8 +734,11 @@ impl XFeedWidget {
                 UiAction::SubmitSearch => {
                     self.submit_search();
                 }
-                UiAction::AddAccount(username) => {
-                    self.submit_add_account(username);
+                UiAction::AddAccount {
+                    x_user_id,
+                    username,
+                } => {
+                    self.submit_add_account(x_user_id, username);
                 }
                 UiAction::DeleteAccount(x_user_id) => {
                     self.submit_delete_account(x_user_id);
@@ -921,7 +901,7 @@ impl XFeedWidget {
                     viewport_width: vp_w,
                     viewport_height: px(vp_h),
                     time_zone,
-                    flash_tweet_id: flash_tweet.as_deref(),
+                    flash_tweet_id: flash_tweet,
                     list_handle: &mut self.list_handle,
                     actions: &self.actions,
                     dispatcher: &ctx.host.dispatcher,
@@ -988,14 +968,12 @@ impl Widget for XFeedWidget {
             .filter(|warm| account_id.as_ref() == Some(&warm.account_id));
         let mut selections = None;
         let mut session_quota = None;
-        let mut session_quota_override = None;
         let mut feed = TweetFeed::new();
         let mut scroll_y = 0.0_f32;
         let mut warm_restored = false;
         if let Some(warm) = matching_warm {
             selections = warm.selections;
             session_quota = warm.session_quota;
-            session_quota_override = warm.session_quota_override;
             feed = TweetFeed::from_warm(warm.tweets, warm.profiles);
             scroll_y = warm.scroll_y;
             warm_restored = true;
@@ -1018,7 +996,6 @@ impl Widget for XFeedWidget {
             selections,
             hints: AHashMap::new(),
             session_quota,
-            session_quota_override,
             feed,
             media: AHashMap::new(),
             flash_tweet_id: None,
@@ -1128,7 +1105,6 @@ impl Widget for XFeedWidget {
             account_id,
             selections: self.selections.clone(),
             session_quota: self.session_quota,
-            session_quota_override: self.session_quota_override,
             tweets: self.feed.to_vec(),
             profiles: self.feed.profiles_clone(),
             scroll_y: self.scroll_y,

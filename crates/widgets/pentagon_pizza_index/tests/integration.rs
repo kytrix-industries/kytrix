@@ -6,8 +6,11 @@ use std::{
 use data_core::time::UnixMillis;
 use i18n::locale::Locale;
 use kytrix_model::{
-    domains::PentagonPizzaIndex, error::KytrixError, memory::InMemoryKytrixHub,
+    domains::PentagonPizzaIndexSnapshot,
+    error::KytrixError,
+    memory::InMemoryKytrixHub,
     ports::KytrixDataSource,
+    session::{PlanCode, PlanFeatures, SessionEntitlements},
 };
 use proptest::prelude::*;
 use smol_str::SmolStr;
@@ -38,8 +41,8 @@ use widget::{
 use widget_pentagon_pizza_index::{
     config::PentagonPizzaIndexConfig,
     model::{
-        DefconLevel, PentagonPizzaReading, PizzaDataError, format_countdown, format_timestamp,
-        format_utc_offset, strip_paragraph_markup,
+        DefconLevel, PentagonPizzaReading, PizzaDataError, format_timestamp, format_utc_offset,
+        strip_paragraph_markup,
     },
     widget::PentagonPizzaIndexWidget,
 };
@@ -49,11 +52,11 @@ const PUBLISHED_AT_UTC_0601: i64 = 1_792_821_660_000;
 const OBSERVED_AT_UTC_0700: i64 = 1_792_825_200_000;
 const PUBLISHED_AT_UTC_0701: i64 = 1_792_825_260_000;
 
-fn model_pizza(level: u32, observed_at: i64, timestamp: i64) -> PentagonPizzaIndex {
-    PentagonPizzaIndex {
+fn model_pizza(level: u8, observed_at: i64, timestamp: i64) -> PentagonPizzaIndexSnapshot {
+    PentagonPizzaIndexSnapshot {
         defcon_level: level,
-        observed_at: UnixMillis::new(observed_at).expect("non-negative observed_at"),
-        timestamp: UnixMillis::new(timestamp).expect("non-negative timestamp"),
+        observed_at_ms: UnixMillis::new(observed_at).expect("non-negative observed_at"),
+        updated_at_ms: UnixMillis::new(timestamp).expect("non-negative timestamp"),
     }
 }
 
@@ -63,13 +66,37 @@ struct TestRig {
 }
 
 impl TestRig {
-    fn set_pizza(&self, result: Result<PentagonPizzaIndex, KytrixError>) {
-        self.hub.state.write().pizza = result;
+    fn set_pizza(&self, result: Result<PentagonPizzaIndexSnapshot, KytrixError>) {
+        self.hub.state.write().pizza = result.map(Some);
+    }
+
+    fn push_pizza(&self, snapshot: PentagonPizzaIndexSnapshot) {
+        let mut st = self.hub.state.write();
+        st.pizza = Ok(Some(snapshot));
+        for prod in &st.pizza_producers {
+            let _ = prod.try_push(snapshot);
+        }
+    }
+
+    fn set_pizza_entitled(&self, allowed: bool) {
+        self.hub.set_entitlements(Some(SessionEntitlements {
+            revision: 1,
+            plan: if allowed {
+                PlanCode::Pro
+            } else {
+                PlanCode::Free
+            },
+            features: PlanFeatures {
+                pentagon_pizza_index: allowed,
+                ..PlanFeatures::default()
+            },
+            next_change_at: None,
+        }));
     }
 }
 
 fn spawn_widget_harness(
-    initial: Result<PentagonPizzaIndex, KytrixError>,
+    initial: Result<PentagonPizzaIndexSnapshot, KytrixError>,
     signed_in: bool,
 ) -> (WidgetHarness, TestRig) {
     let rig_slot: Arc<Mutex<Option<TestRig>>> = Arc::new(Mutex::new(None));
@@ -79,7 +106,7 @@ fn spawn_widget_harness(
         PentagonPizzaIndexConfig,
         move |_rt, services, host| {
             let hub = Arc::new(InMemoryKytrixHub::new());
-            hub.state.write().pizza = initial;
+            hub.state.write().pizza = initial.map(Some);
             let user_id = SmolStr::new_static("test-user");
             services.insert::<dyn KytrixDataSource>(Arc::clone(&hub) as Arc<dyn KytrixDataSource>);
             if signed_in {
@@ -151,7 +178,7 @@ fn model_validation_config_roundtrip_and_formatting() {
         let level = DefconLevel::from_number(num).expect("valid defcon rung");
         assert_eq!(level.number(), num);
         let reading = PentagonPizzaReading::from_model(model_pizza(
-            u32::from(num),
+            num,
             OBSERVED_AT_UTC_0600,
             PUBLISHED_AT_UTC_0601,
         ))
@@ -161,7 +188,7 @@ fn model_validation_config_roundtrip_and_formatting() {
         assert_eq!(reading.published_at, PUBLISHED_AT_UTC_0601);
     }
 
-    for invalid_level in [0_u32, 6, 7, 256, u32::MAX] {
+    for invalid_level in [0_u8, 6, 7, 255] {
         assert_eq!(
             PentagonPizzaReading::from_model(model_pizza(
                 invalid_level,
@@ -180,14 +207,6 @@ fn model_validation_config_roundtrip_and_formatting() {
         PentagonPizzaReading::from_model(model_pizza(3, 0, PUBLISHED_AT_UTC_0601)),
         Err(PizzaDataError::MissingObservation)
     );
-
-    assert_eq!(format_countdown(600), "10m");
-    assert_eq!(format_countdown(541), "10m");
-    assert_eq!(format_countdown(540), "9m");
-    assert_eq!(format_countdown(61), "2m");
-    assert_eq!(format_countdown(60), "60s");
-    assert_eq!(format_countdown(5), "5s");
-    assert_eq!(format_countdown(0), "0s");
 
     assert_eq!(
         format_timestamp(OBSERVED_AT_UTC_0600, UtcOffset::UTC),
@@ -226,10 +245,9 @@ fn model_validation_config_roundtrip_and_formatting() {
 proptest! {
     #[test]
     fn prop_model_reading_and_formatting_boundaries(
-        level in 0_u32..=20,
+        level in 0_u8..=20,
         observed_at in 0_i64..=4_000_000_000_000_i64,
         published_at in 0_i64..=4_000_000_000_000_i64,
-        secs in 0_u64..=86_400_u64,
         offset_hours in -12_i8..=14_i8,
     ) {
         let model = model_pizza(level, observed_at, published_at);
@@ -238,15 +256,12 @@ proptest! {
             prop_assert_eq!(parsed, Err(PizzaDataError::MissingObservation));
         } else if (1..=5).contains(&level) {
             let reading = parsed.expect("valid reading");
-            prop_assert_eq!(u32::from(reading.level.number()), level);
+            prop_assert_eq!(reading.level.number(), level);
             prop_assert_eq!(reading.observed_at, observed_at);
             prop_assert_eq!(reading.published_at, published_at);
         } else {
             prop_assert_eq!(parsed, Err(PizzaDataError::UnknownLevel { level }));
         }
-
-        let countdown = format_countdown(secs);
-        prop_assert!(countdown.ends_with('s') || countdown.ends_with('m'));
 
         let offset = UtcOffset::from_hms(offset_hours, 0, 0).expect("valid offset");
         let offset_label = format_utc_offset(offset);
@@ -300,13 +315,6 @@ fn signed_out_sign_in_live_levels_manual_refresh_and_pixel_change() {
         accesskit::Role::ProgressIndicator,
         "DEFCON",
     );
-    assert_has_a11y_role(
-        harness.window(),
-        accesskit::Role::Button,
-        "Read the index now",
-    );
-    assert_contains_text(harness.window(), "10m");
-    assert_has_a11y_role(harness.window(), accesskit::Role::Status, "Next refresh");
 
     let pane_container = harness
         .manager
@@ -327,12 +335,7 @@ fn signed_out_sign_in_live_levels_manual_refresh_and_pixel_change() {
     assert_not_blank(&img_defcon5);
     assert_region_non_uniform(&img_defcon5, pane_rect);
 
-    rig.set_pizza(Ok(model_pizza(
-        2,
-        OBSERVED_AT_UTC_0700,
-        PUBLISHED_AT_UTC_0701,
-    )));
-    harness.click_a11y(accesskit::Role::Button, "Read the index now");
+    rig.push_pizza(model_pizza(2, OBSERVED_AT_UTC_0700, PUBLISHED_AT_UTC_0701));
 
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("DEFCON 2"))
@@ -353,12 +356,7 @@ fn signed_out_sign_in_live_levels_manual_refresh_and_pixel_change() {
     assert_region_changed(&img_defcon5, &img_defcon2, pane_rect, 0.005);
 
     harness.set_reduce_motion(true);
-    rig.set_pizza(Ok(model_pizza(
-        1,
-        OBSERVED_AT_UTC_0700,
-        PUBLISHED_AT_UTC_0701,
-    )));
-    harness.click_a11y(accesskit::Role::Button, "Read the index now");
+    rig.push_pizza(model_pizza(1, OBSERVED_AT_UTC_0700, PUBLISHED_AT_UTC_0701));
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("DEFCON 1"))
     });
@@ -418,7 +416,7 @@ fn validation_errors_rpc_error_entitlement_and_retry_recovery() {
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
-            .any(|t| t.contains("The upstream service is unavailable"))
+            .any(|t| t.contains("The upstream service is temporarily unavailable"))
     });
 
     rig.set_pizza(Err(KytrixError::EntitlementRequired));
@@ -426,7 +424,7 @@ fn validation_errors_rpc_error_entitlement_and_retry_recovery() {
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
-            .any(|t| t.contains("The current account is not entitled to this feature"))
+            .any(|t| t.contains("Your current plan does not include this feature"))
     });
 
     rig.set_pizza(Ok(model_pizza(
@@ -439,15 +437,13 @@ fn validation_errors_rpc_error_entitlement_and_retry_recovery() {
         h.visible_texts().iter().any(|t| t.contains("DEFCON 4"))
     });
     assert_contains_text(harness.window(), "Increased intelligence watch");
-    assert_not_contains_text(harness.window(), "not entitled");
+    assert_not_contains_text(
+        harness.window(),
+        "Your current plan does not include this feature",
+    );
     assert_no_visible_text_overlap(harness.window());
 
-    rig.set_pizza(Ok(model_pizza(
-        9,
-        OBSERVED_AT_UTC_0700,
-        PUBLISHED_AT_UTC_0701,
-    )));
-    harness.click_a11y(accesskit::Role::Button, "Read the index now");
+    rig.push_pizza(model_pizza(9, OBSERVED_AT_UTC_0700, PUBLISHED_AT_UTC_0701));
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
@@ -469,14 +465,18 @@ fn validation_errors_rpc_error_entitlement_and_retry_recovery() {
     });
     assert_not_contains_text(harness.window(), "cannot read (9)");
 
-    rig.set_pizza(Err(KytrixError::EntitlementRequired));
-    harness.click_a11y(accesskit::Role::Button, "Read the index now");
+    rig.set_pizza_entitled(false);
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
-            .any(|t| t.contains("The current account is not entitled to this feature"))
+            .any(|t| t.contains("Your current plan does not include this feature"))
     });
     assert_not_contains_text(harness.window(), "DEFCON 3");
+
+    rig.set_pizza_entitled(true);
+    harness.pump_until(Duration::from_secs(5), |h| {
+        h.visible_texts().iter().any(|t| t.contains("DEFCON 3"))
+    });
 
     let idle = harness.pump_until_idle(120);
     assert!(idle.idle);
@@ -532,8 +532,11 @@ fn timezone_locale_warm_cache_and_standard_ui_gates() {
         HeadlessBackend::Auto,
         move |_rt, services, host| {
             let hub = Arc::new(InMemoryKytrixHub::new());
-            hub.state.write().pizza =
-                Ok(model_pizza(3, OBSERVED_AT_UTC_0600, PUBLISHED_AT_UTC_0601));
+            hub.state.write().pizza = Ok(Some(model_pizza(
+                3,
+                OBSERVED_AT_UTC_0600,
+                PUBLISHED_AT_UTC_0601,
+            )));
             let user_id = SmolStr::new_static("test-user");
             services.insert::<dyn KytrixDataSource>(Arc::clone(&hub) as Arc<dyn KytrixDataSource>);
             host.account.set(Some(user_id.clone()));
@@ -569,11 +572,6 @@ fn timezone_locale_warm_cache_and_standard_ui_gates() {
     assert_contains_text(harness.window(), "等级 3");
     assert_contains_text(harness.window(), "战备等级提升");
     assert_contains_text(harness.window(), "观测于 2026-10-24 06:00");
-    assert_has_a11y_role(
-        harness.window(),
-        accesskit::Role::Button,
-        "立即重新读取指数",
-    );
     assert_no_visible_text_overlap(harness.window());
 
     harness.resize(420.0, 340.0);
@@ -663,7 +661,11 @@ fn missing_connector_reports_unavailable_and_recovers_when_injected() {
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
 
     let hub = Arc::new(InMemoryKytrixHub::new());
-    hub.state.write().pizza = Ok(model_pizza(4, OBSERVED_AT_UTC_0600, PUBLISHED_AT_UTC_0601));
+    hub.state.write().pizza = Ok(Some(model_pizza(
+        4,
+        OBSERVED_AT_UTC_0600,
+        PUBLISHED_AT_UTC_0601,
+    )));
     harness
         .host
         .services

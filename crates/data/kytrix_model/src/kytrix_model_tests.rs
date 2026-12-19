@@ -1,9 +1,4 @@
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, HashSet},
-    future::Future,
-    sync::Arc,
-};
+use std::{cmp::Ordering, collections::HashSet, future::Future, sync::Arc};
 
 use bytes::Bytes;
 use data_core::{
@@ -17,21 +12,22 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     domains::{
-        BtcEtfRow, CalendarEvent, CalendarImportance, CryptocurrencyEtf, EthEtfRow,
-        FearAndGreedIndex, FearAndGreedPoint, FinancialCalendar, FinancialIndexCategory,
-        FinancialIndexDefinition, FinancialIndexTick, FinancialIndicesCatalog, HypeEtfRow,
-        LocalizedLabel, MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, NewsItem, NewsKind,
-        PentagonPizzaIndex, ShippingArea, ShippingPosition, ShippingShip, ShippingUpdate,
-        SolEtfRow, WalletChain, WalletSelection, WalletSelectionsPage, WalletTransfer, XMedia,
-        XPost, XPostReference, XPostsBatch, XSelection, XSelectionStatus, XSelectionsPage,
-        XStreamEvent, XTextSegment, XUserProfile, compare_wallet_selections,
+        CalendarDate, CalendarEvent, CalendarImportance, CryptoEtfSnapshot,
+        EconomicCalendarSnapshot, EtfAsset, EtfAssetTable, EtfFlowRow, FearAndGreedPoint,
+        FearAndGreedSnapshot, LocalizedLabel, MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS,
+        MarketIndexCategory, MarketIndexDefinition, MarketIndexQuote, MarketIndicesCatalog,
+        NewsEvent, NewsItem, NewsKind, NewsSource, PentagonPizzaIndexSnapshot, ShippingArea,
+        ShippingPosition, ShippingShip, ShippingUpdate, WalletChain, WalletSelection,
+        WalletTransfer, XFeedEvent, XMedia, XPost, XPostContent, XPostReference, XPostsBatch,
+        XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
+        compare_wallet_selections,
     },
     error::{KytrixError, MutationOutcome, MutationUnknown},
     memory::{InMemoryKytrixHub, InMemoryKytrixState},
     ports::{KytrixAuthService, KytrixDataSource, MediaStore},
     session::{
-        AccountIdentity, AuthSessionState, EntitlementFeature, EntitlementValue, LoginFlowStarted,
-        PlanCode, SessionEntitlements, WalletKind,
+        AccountIdentity, AuthSessionState, LinkedIdentity, LoginFlowStarted, OAuthProvider,
+        PlanCode, PlanFeatures, SessionEntitlements,
     },
 };
 
@@ -53,10 +49,6 @@ fn kytrix_error_and_mutation_outcome_contracts() {
             "error.kytrix.entitlement_required",
         ),
         (KytrixError::RateLimited, "error.kytrix.rate_limit"),
-        (
-            KytrixError::TopicLimitExceeded,
-            "error.kytrix.financial_index_topic_limit",
-        ),
         (KytrixError::QuotaExceeded, "error.kytrix.quota_exceeded"),
         (
             KytrixError::ProtectedAccount,
@@ -143,19 +135,33 @@ fn session_identity_and_entitlement_state_machines() {
     }
     assert_eq!(plan_set.len(), 3);
 
-    let mut wk_set = HashSet::new();
-    for wk in [WalletKind::Ethereum, WalletKind::Solana] {
-        let json = serde_json::to_string(&wk).unwrap();
-        assert_eq!(serde_json::from_str::<WalletKind>(&json).unwrap(), wk);
-        assert!(wk_set.insert(wk));
+    let mut provider_set = HashSet::new();
+    for provider in OAuthProvider::ALL {
+        assert!(!provider.as_str().is_empty());
+        let json = serde_json::to_string(&provider).unwrap();
+        assert_eq!(json.trim_matches('"'), provider.as_str());
+        assert_eq!(
+            serde_json::from_str::<OAuthProvider>(&json).unwrap(),
+            provider
+        );
+        assert!(provider_set.insert(provider));
     }
-    assert_eq!(wk_set.len(), 2);
+    assert_eq!(provider_set.len(), 6);
 
     let identity = AccountIdentity {
         user_id: SmolStr::new_static("u1"),
-        wallet_kind: WalletKind::Ethereum,
-        wallet_address: SmolStr::new_static("0x1"),
+        display_name: SmolStr::new_static("Alice"),
         plan: PlanCode::Pro,
+        identities: vec![
+            LinkedIdentity {
+                provider: OAuthProvider::Google,
+                display_handle: Some(SmolStr::new_static("alice@example.com")),
+            },
+            LinkedIdentity {
+                provider: OAuthProvider::GitHub,
+                display_handle: None,
+            },
+        ],
     };
     let id_json = serde_json::to_string(&identity).unwrap();
     assert_eq!(
@@ -163,38 +169,37 @@ fn session_identity_and_entitlement_state_machines() {
         identity
     );
 
-    let feature = EntitlementFeature {
-        key: SmolStr::new_static("x"),
-        display_name_en: SmolStr::new_static("X"),
-        display_name_zh: SmolStr::new_static("X"),
-        description: SmolStr::new_static("desc"),
-        unit: SmolStr::new_static("accounts"),
-        min_value: 0,
-        max_value: 100,
-        sort_order: 1,
+    let default_features = PlanFeatures::default();
+    assert!(!default_features.news);
+    assert!(!default_features.crypto_etf);
+    assert!(!default_features.economic_calendar);
+    assert!(!default_features.fear_and_greed);
+    assert!(!default_features.pentagon_pizza_index);
+    assert!(!default_features.shipping_chokepoints);
+    assert_eq!(default_features.market_indices, 0);
+    assert_eq!(default_features.ethereum_wallet, 0);
+    assert_eq!(default_features.solana_wallet, 0);
+    assert_eq!(default_features.x_feed, 0);
+
+    let ent = SessionEntitlements {
+        revision: 2,
+        plan: PlanCode::Plus,
+        features: PlanFeatures {
+            news: true,
+            crypto_etf: true,
+            economic_calendar: true,
+            fear_and_greed: true,
+            pentagon_pizza_index: false,
+            shipping_chokepoints: true,
+            market_indices: 10,
+            ethereum_wallet: 5,
+            solana_wallet: 5,
+            x_feed: 25,
+        },
+        next_change_at: Some(UnixMillis::new(1_700_000_000_000).unwrap()),
     };
-    assert_eq!(feature.max_value, 100);
-
-    let mut ent = SessionEntitlements::default();
-    assert_eq!(ent.limit_for("missing"), None);
-    assert_eq!(ent.x_account_limit(), None);
-
-    ent.values
-        .insert(SmolStr::new_static("eth"), EntitlementValue::Limit(5));
-    ent.values
-        .insert(SmolStr::new_static("flag"), EntitlementValue::Enabled(true));
-    assert_eq!(ent.limit_for("eth"), Some(5));
-    assert_eq!(ent.limit_for("flag"), Some(0));
-
-    ent.values
-        .insert(SmolStr::new_static("x"), EntitlementValue::Limit(12));
-    assert_eq!(ent.x_account_limit(), Some(12));
-    ent.values
-        .insert(SmolStr::new_static("x"), EntitlementValue::Enabled(false));
-    assert_eq!(ent.x_account_limit(), Some(0));
-    ent.values
-        .insert(SmolStr::new_static("x"), EntitlementValue::Enabled(true));
-    assert_eq!(ent.x_account_limit(), None);
+    assert_eq!(ent.features.x_feed, 25);
+    assert_eq!(SessionEntitlements::default().revision, 0);
 
     let states = [
         AuthSessionState::SignedOut,
@@ -216,23 +221,6 @@ fn session_identity_and_entitlement_state_machines() {
 
 proptest! {
     #[test]
-    fn entitlement_limit_and_x_account_invariants(limit in 0u32..100_000, enabled in any::<bool>()) {
-        let mut ent = SessionEntitlements::default();
-        ent.values.insert(SmolStr::new_static("custom"), EntitlementValue::Limit(limit));
-        ent.values.insert(SmolStr::new_static("toggle"), EntitlementValue::Enabled(enabled));
-        prop_assert_eq!(ent.limit_for("custom"), Some(limit));
-        prop_assert_eq!(ent.limit_for("toggle"), Some(0));
-        prop_assert_eq!(ent.limit_for("absent"), None);
-
-        ent.values.insert(SmolStr::new_static("x"), EntitlementValue::Limit(limit));
-        prop_assert_eq!(ent.x_account_limit(), Some(limit));
-
-        ent.values.insert(SmolStr::new_static("x"), EntitlementValue::Enabled(enabled));
-        let expected_x = if enabled { None } else { Some(0) };
-        prop_assert_eq!(ent.x_account_limit(), expected_x);
-    }
-
-    #[test]
     fn compare_wallet_selections_total_order_laws(
         t1 in 0i64..1_000_000,
         t2 in 0i64..1_000_000,
@@ -243,15 +231,15 @@ proptest! {
     ) {
         let w1 = WalletSelection {
             address: SmolStr::new(a1),
-            created_at: UnixMillis::new(t1).unwrap(),
+            created_at_ms: UnixMillis::new(t1).unwrap(),
         };
         let w2 = WalletSelection {
             address: SmolStr::new(a2),
-            created_at: UnixMillis::new(t2).unwrap(),
+            created_at_ms: UnixMillis::new(t2).unwrap(),
         };
         let w3 = WalletSelection {
             address: SmolStr::new(a3),
-            created_at: UnixMillis::new(t3).unwrap(),
+            created_at_ms: UnixMillis::new(t3).unwrap(),
         };
 
         prop_assert_eq!(compare_wallet_selections(&w1, &w1), Ordering::Equal);
@@ -286,13 +274,28 @@ fn domain_models_news_indices_etf_calendar_and_shipping() {
     }
     assert_eq!(nk_set.len(), 3);
 
+    let mut ns_set = HashSet::new();
+    for ns in [NewsSource::Telegram, NewsSource::FinancialJuice] {
+        let json = serde_json::to_string(&ns).unwrap();
+        assert_eq!(serde_json::from_str::<NewsSource>(&json).unwrap(), ns);
+        assert!(ns_set.insert(ns));
+    }
+    assert_eq!(ns_set.len(), 2);
+
     let news = NewsItem {
+        id: SmolStr::new_static("tg:1"),
         kind: NewsKind::Crypto,
+        source: NewsSource::Telegram,
+        channel: Some(SmolStr::new_static("theblockbeats")),
         title: Some(SmolStr::new_static("T")),
         content: SmolStr::new_static("C"),
-        timestamp: UnixMillis::ZERO,
+        url: Some(SmolStr::new_static("https://t.me/theblockbeats/1")),
+        published_at_ms: UnixMillis::ZERO,
     };
-    assert_eq!(news.kind, NewsKind::Crypto);
+    assert_ne!(
+        NewsEvent::Snapshot(vec![news.clone()]),
+        NewsEvent::Item(news)
+    );
 
     let label = LocalizedLabel {
         en: SmolStr::new_static("US"),
@@ -303,44 +306,61 @@ fn domain_models_news_indices_etf_calendar_and_shipping() {
         label
     );
 
-    let cat = FinancialIndexCategory {
+    let cat = MarketIndexCategory {
         code: SmolStr::new_static("us"),
         name: label.clone(),
     };
-    let def = FinancialIndexDefinition {
+    let def = MarketIndexDefinition {
         code: SmolStr::new_static("SPX"),
         category: SmolStr::new_static("us"),
         name: label,
-        request_code: SmolStr::new_static("spx"),
     };
-    let catalog = FinancialIndicesCatalog {
+    let catalog = MarketIndicesCatalog {
+        revision: 1,
         categories: vec![cat],
         indices: vec![def],
     };
-    assert!(FinancialIndicesCatalog::default().indices.is_empty());
+    assert!(MarketIndicesCatalog::default().indices.is_empty());
     assert_eq!(catalog.indices.len(), 1);
 
-    let tick = FinancialIndexTick {
+    let quote = MarketIndexQuote {
         code: SmolStr::new_static("SPX"),
-        last_cents: 500_000,
-        open_cents: 499_000,
-        high_cents: 501_000,
-        low_cents: 498_000,
-        close_cents: 499_500,
+        last_price: 5000.25,
+        open_price: 4990.0,
+        high_price: 5010.5,
+        low_price: 4980.0,
+        prev_close_price: 4995.0,
+        change_pct: 0.1051,
         is_trading: true,
-        timestamp: UnixMillis::ZERO,
+        timestamp_ms: UnixMillis::ZERO,
     };
-    assert!(tick.is_trading);
+    assert!(quote.is_trading);
 
-    let etf = CryptocurrencyEtf {
-        btc: BTreeMap::from([(SmolStr::new_static("2026-01-01"), BtcEtfRow::default())]),
-        eth: BTreeMap::from([(SmolStr::new_static("2026-01-01"), EthEtfRow::default())]),
-        sol: BTreeMap::from([(SmolStr::new_static("2026-01-01"), SolEtfRow::default())]),
-        hype: BTreeMap::from([(SmolStr::new_static("2026-01-01"), HypeEtfRow::default())]),
-        timestamp: UnixMillis::ZERO,
+    let date = CalendarDate {
+        year: 2026,
+        month: 12,
+        day: 19,
     };
-    assert!(CryptocurrencyEtf::default().btc.is_empty());
-    assert_eq!(etf.btc.len(), 1);
+    let asset_set: HashSet<EtfAsset> =
+        [EtfAsset::Btc, EtfAsset::Eth, EtfAsset::Sol, EtfAsset::Hype]
+            .into_iter()
+            .collect();
+    assert_eq!(asset_set.len(), 4);
+
+    let etf = CryptoEtfSnapshot {
+        assets: vec![EtfAssetTable {
+            asset: EtfAsset::Btc,
+            tickers: vec![SmolStr::new_static("IBIT")],
+            rows: vec![EtfFlowRow {
+                date,
+                values: vec![Some(123.45)],
+                total: Some(123.45),
+            }],
+        }],
+        updated_at_ms: UnixMillis::ZERO,
+    };
+    assert!(CryptoEtfSnapshot::default().assets.is_empty());
+    assert_eq!(etf.assets.len(), 1);
 
     let imp_set: HashSet<CalendarImportance> = [
         CalendarImportance::Unspecified,
@@ -353,80 +373,68 @@ fn domain_models_news_indices_etf_calendar_and_shipping() {
     assert_eq!(imp_set.len(), 4);
 
     let cal_ev = CalendarEvent {
-        year: 2026,
-        month: 12,
-        day: 9,
+        date,
         seconds_of_day: Some(3600),
         country_code: SmolStr::new_static("US"),
         name: SmolStr::new_static("CPI"),
         importance: CalendarImportance::High,
         reference: Some(SmolStr::new_static("Nov")),
+        actual: Some(SmolStr::new_static("2.7%")),
+        forecast: Some(SmolStr::new_static("2.6%")),
+        previous: Some(SmolStr::new_static("2.5%")),
     };
-    let cal = FinancialCalendar {
+    let cal = EconomicCalendarSnapshot {
         events: vec![cal_ev],
-        timestamp: UnixMillis::ZERO,
+        updated_at_ms: UnixMillis::ZERO,
     };
-    assert!(FinancialCalendar::default().events.is_empty());
+    assert!(EconomicCalendarSnapshot::default().events.is_empty());
     assert_eq!(cal.events.len(), 1);
 
-    let fg = FearAndGreedIndex {
+    let fg = FearAndGreedSnapshot {
         current: 70,
-        yesterday: Some(FearAndGreedPoint {
-            date: SmolStr::new_static("2026-12-09"),
-            score: 65,
-        }),
+        yesterday: Some(FearAndGreedPoint { date, score: 65 }),
         last_week: None,
         last_month: None,
         last_year: None,
         yearly_high: None,
         yearly_low: None,
-        timestamp: UnixMillis::ZERO,
+        updated_at_ms: UnixMillis::ZERO,
     };
-    assert_eq!(FearAndGreedIndex::default().current, 0);
+    assert_eq!(FearAndGreedSnapshot::default().current, 0);
     assert_eq!(fg.current, 70);
 
-    let pizza = PentagonPizzaIndex::default();
+    let pizza = PentagonPizzaIndexSnapshot::default();
     assert_eq!(pizza.defcon_level, 0);
 
     let ship = ShippingShip {
         mmsi: 1,
-        imo: 2,
-        call_sign: SmolStr::new_static("CS"),
         name: SmolStr::new_static("SHIP"),
-        destination: SmolStr::new_static("PORT"),
         ship_type: 70,
-        flag_mid: 100,
-        draught: 100,
-        dim_to_bow: 10,
-        dim_to_stern: 10,
-        dim_to_port: 5,
-        dim_to_starboard: 5,
-        eta_month: 1,
-        eta_day: 2,
-        eta_hour: 3,
-        eta_minute: 4,
-        static_updated_at: UnixMillis::ZERO,
+        flag: Some(SmolStr::new_static("PA")),
+        destination: Some(SmolStr::new_static("PORT")),
+        imo: Some(2),
+        callsign: Some(SmolStr::new_static("CS")),
+        length_m: Some(200),
+        width_m: Some(32),
+        static_updated_at_ms: UnixMillis::ZERO,
     };
     let pos = ShippingPosition {
         mmsi: 1,
-        latitude_microdeg: 26_000_000,
-        longitude_microdeg: 56_000_000,
-        sog: 100,
-        cog: 900,
-        heading: 90,
-        nav_status: 0,
-        last_update: UnixMillis::ZERO,
+        lat_microdeg: 26_000_000,
+        lon_microdeg: 56_000_000,
+        heading: Some(90),
+        updated_at_ms: UnixMillis::ZERO,
     };
     let update = ShippingUpdate {
         area: ShippingArea::Hormuz,
         epoch: 1,
-        sequence: 1,
-        base: 0,
+        seq: 1,
+        base_seq: 0,
         keyframe: true,
         ships: vec![ship],
         positions: vec![pos],
         removed: Vec::new(),
-        timestamp: UnixMillis::ZERO,
+        timestamp_ms: UnixMillis::ZERO,
     };
     assert_eq!(update.area, ShippingArea::Hormuz);
 }
@@ -440,34 +448,28 @@ fn wallet_ordering_and_x_curated_feed_models() {
 
     let ws1 = WalletSelection {
         address: SmolStr::new_static("0xa"),
-        created_at: UnixMillis::new(10).unwrap(),
+        created_at_ms: UnixMillis::new(10).unwrap(),
     };
     let ws2 = WalletSelection {
         address: SmolStr::new_static("0xb"),
-        created_at: UnixMillis::new(10).unwrap(),
+        created_at_ms: UnixMillis::new(10).unwrap(),
     };
     let ws3 = WalletSelection {
         address: SmolStr::new_static("0xc"),
-        created_at: UnixMillis::new(20).unwrap(),
+        created_at_ms: UnixMillis::new(20).unwrap(),
     };
     assert_eq!(compare_wallet_selections(&ws1, &ws2), Ordering::Less);
     assert_eq!(compare_wallet_selections(&ws3, &ws1), Ordering::Less);
 
-    let wsp = WalletSelectionsPage {
-        selections: vec![ws1],
-        limit: 10,
-    };
-    assert_eq!(WalletSelectionsPage::default().limit, 0);
-    assert_eq!(wsp.selections.len(), 1);
-
     let transfer = WalletTransfer {
         chain: WalletChain::Ethereum,
         event_id: SmolStr::new_static("ev1"),
-        from_address: SmolStr::new_static("0xa"),
-        to_address: SmolStr::new_static("0xb"),
+        tx_hash: SmolStr::new_static("0xdeadbeef"),
+        from_address: Some(SmolStr::new_static("0xa")),
+        to_address: Some(SmolStr::new_static("0xb")),
         amount: SmolStr::new_static("1.5"),
         token_symbol: SmolStr::new_static("ETH"),
-        timestamp: UnixMillis::ZERO,
+        timestamp_ms: UnixMillis::ZERO,
     };
     assert_eq!(transfer.token_symbol, "ETH");
 
@@ -481,7 +483,7 @@ fn wallet_ordering_and_x_curated_feed_models() {
     assert_eq!(x_statuses.len(), 3);
 
     let profile = XUserProfile {
-        x_user_id: SmolStr::new_static("1"),
+        x_user_id: 1,
         username: SmolStr::new_static("alice"),
         display_name: SmolStr::new_static("Alice"),
         avatar_url: SmolStr::new_static(""),
@@ -493,18 +495,13 @@ fn wallet_ordering_and_x_curated_feed_models() {
         protected: false,
     };
     let xsel = XSelection {
-        x_user_id: SmolStr::new_static("1"),
+        x_user_id: 1,
         status: XSelectionStatus::Active,
-        created_at: UnixMillis::ZERO,
-        updated_at: UnixMillis::ZERO,
+        created_at_ms: UnixMillis::ZERO,
+        updated_at_ms: UnixMillis::ZERO,
         profile: Some(profile.clone()),
     };
-    let xsp = XSelectionsPage {
-        selections: vec![xsel],
-        limit: 10,
-    };
-    assert_eq!(XSelectionsPage::default().limit, 0);
-    assert_eq!(xsp.selections.len(), 1);
+    assert_eq!(xsel.x_user_id, 1);
 
     let seg = XTextSegment {
         text: SmolStr::new_static("hi"),
@@ -529,29 +526,35 @@ fn wallet_ordering_and_x_curated_feed_models() {
             height: 100,
         },
     ];
-    let inner_post = XPost {
-        post_id: SmolStr::new_static("2"),
-        timestamp: UnixMillis::ZERO,
-        x_user_id: SmolStr::new_static("1"),
+    let inner_content = XPostContent {
+        post_id: 2,
+        timestamp_ms: UnixMillis::ZERO,
+        x_user_id: 1,
         text_segments: vec![seg],
         media,
-        reference: None,
     };
     let post_repost = XPost {
-        post_id: SmolStr::new_static("3"),
-        timestamp: UnixMillis::ZERO,
-        x_user_id: SmolStr::new_static("1"),
-        text_segments: Vec::new(),
-        media: Vec::new(),
-        reference: Some(XPostReference::Repost(Box::new(inner_post.clone()))),
+        content: XPostContent {
+            post_id: 3,
+            timestamp_ms: UnixMillis::ZERO,
+            x_user_id: 1,
+            text_segments: Vec::new(),
+            media: Vec::new(),
+        },
+        reference: Some(XPostReference::Repost(XRepostedPost {
+            content: inner_content.clone(),
+            quote: Some(inner_content.clone()),
+        })),
     };
     let post_quote = XPost {
-        post_id: SmolStr::new_static("4"),
-        timestamp: UnixMillis::ZERO,
-        x_user_id: SmolStr::new_static("1"),
-        text_segments: Vec::new(),
-        media: Vec::new(),
-        reference: Some(XPostReference::Quote(Box::new(inner_post))),
+        content: XPostContent {
+            post_id: 4,
+            timestamp_ms: UnixMillis::ZERO,
+            x_user_id: 1,
+            text_segments: Vec::new(),
+            media: Vec::new(),
+        },
+        reference: Some(XPostReference::Quote(inner_content)),
     };
     let batch = XPostsBatch {
         posts: vec![post_repost.clone(), post_quote],
@@ -560,8 +563,11 @@ fn wallet_ordering_and_x_curated_feed_models() {
     assert!(XPostsBatch::default().posts.is_empty());
     assert_eq!(batch.posts.len(), 2);
     assert_ne!(
-        XStreamEvent::Profile(profile),
-        XStreamEvent::Post(post_repost)
+        XFeedEvent::Profile(profile.clone()),
+        XFeedEvent::Post {
+            post: post_repost,
+            profiles: vec![profile],
+        }
     );
 }
 
@@ -590,7 +596,7 @@ fn in_memory_kytrix_hub_auth_and_entitlements() {
     );
     let identity = block_on(completion).unwrap();
     assert_eq!(identity.plan, PlanCode::Pro);
-    assert_eq!(identity.wallet_kind, WalletKind::Ethereum);
+    assert_eq!(identity.identities[0].provider, OAuthProvider::Google);
     assert_eq!(
         hub.session_state(),
         AuthSessionState::SignedIn(identity.clone())
@@ -605,7 +611,7 @@ fn in_memory_kytrix_hub_auth_and_entitlements() {
     );
     assert_eq!(
         block_on(hub.dashboard_handoff_url()).unwrap().as_str(),
-        "https://account.kytrix.xyz/dashboard#test"
+        "https://account.kytrix.xyz/account#test"
     );
 
     block_on(hub.sign_out()).unwrap();
@@ -623,8 +629,10 @@ fn in_memory_kytrix_hub_auth_and_entitlements() {
     let ent = SessionEntitlements {
         revision: 3,
         plan: PlanCode::Plus,
-        values: BTreeMap::from([(SmolStr::new_static("x"), EntitlementValue::Limit(25))]),
-        catalog: Vec::new(),
+        features: PlanFeatures {
+            x_feed: 25,
+            ..PlanFeatures::default()
+        },
         next_change_at: None,
     };
     hub.set_entitlements(Some(ent.clone()));
@@ -637,104 +645,192 @@ fn in_memory_kytrix_hub_auth_and_entitlements() {
 }
 
 #[test]
-fn in_memory_kytrix_hub_data_fetches_streams_mutations_and_media() {
+fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
     let hub = InMemoryKytrixHub::new();
 
+    {
+        let mut st = hub.state.write();
+        st.etf = Ok(Some(CryptoEtfSnapshot {
+            assets: Vec::new(),
+            updated_at_ms: UnixMillis::new(100).unwrap(),
+        }));
+        st.market_indices_catalog = Ok(Some(MarketIndicesCatalog {
+            revision: 7,
+            categories: Vec::new(),
+            indices: Vec::new(),
+        }));
+        st.calendar = Ok(Some(EconomicCalendarSnapshot {
+            events: Vec::new(),
+            updated_at_ms: UnixMillis::new(200).unwrap(),
+        }));
+        st.fear_and_greed = Ok(Some(FearAndGreedSnapshot {
+            current: 55,
+            ..FearAndGreedSnapshot::default()
+        }));
+        st.pizza = Ok(Some(PentagonPizzaIndexSnapshot {
+            defcon_level: 3,
+            observed_at_ms: UnixMillis::new(300).unwrap(),
+            updated_at_ms: UnixMillis::new(400).unwrap(),
+        }));
+    }
+
+    let mut etf_stream = block_on(hub.subscribe_crypto_etf()).unwrap();
+    let mut cat_stream = block_on(hub.subscribe_market_indices_catalog()).unwrap();
+    let mut cal_stream = block_on(hub.subscribe_economic_calendar()).unwrap();
+    let mut fg_stream = block_on(hub.subscribe_fear_and_greed()).unwrap();
+    let mut pizza_stream = block_on(hub.subscribe_pentagon_pizza_index()).unwrap();
+
     assert_eq!(
-        block_on(hub.fetch_cryptocurrency_etf()),
-        Ok(CryptocurrencyEtf::default())
+        block_on(etf_stream.recv()),
+        Some(StreamEvent::Item(CryptoEtfSnapshot {
+            assets: Vec::new(),
+            updated_at_ms: UnixMillis::new(100).unwrap(),
+        }))
     );
     assert_eq!(
-        block_on(hub.fetch_financial_indices()),
-        Ok(FinancialIndicesCatalog::default())
+        block_on(cat_stream.recv()),
+        Some(StreamEvent::Item(MarketIndicesCatalog {
+            revision: 7,
+            categories: Vec::new(),
+            indices: Vec::new(),
+        }))
     );
     assert_eq!(
-        block_on(hub.fetch_financial_calendar()),
-        Ok(FinancialCalendar::default())
+        block_on(cal_stream.recv()),
+        Some(StreamEvent::Item(EconomicCalendarSnapshot {
+            events: Vec::new(),
+            updated_at_ms: UnixMillis::new(200).unwrap(),
+        }))
     );
     assert_eq!(
-        block_on(hub.fetch_fear_and_greed()),
-        Ok(FearAndGreedIndex::default())
+        block_on(fg_stream.recv()),
+        Some(StreamEvent::Item(FearAndGreedSnapshot {
+            current: 55,
+            ..FearAndGreedSnapshot::default()
+        }))
     );
     assert_eq!(
-        block_on(hub.fetch_pentagon_pizza()),
-        Ok(PentagonPizzaIndex::default())
+        block_on(pizza_stream.recv()),
+        Some(StreamEvent::Item(PentagonPizzaIndexSnapshot {
+            defcon_level: 3,
+            observed_at_ms: UnixMillis::new(300).unwrap(),
+            updated_at_ms: UnixMillis::new(400).unwrap(),
+        }))
     );
+
     assert_eq!(
         block_on(hub.wallet_selections(WalletChain::Ethereum)),
-        Ok(WalletSelectionsPage::default())
+        Ok(Vec::new())
     );
     assert_eq!(
         block_on(hub.wallet_selections(WalletChain::Solana)),
-        Ok(WalletSelectionsPage::default())
+        Ok(Vec::new())
     );
     assert_eq!(
         block_on(hub.search_x_users(SmolStr::new_static("alice"))),
         Ok(Vec::new())
     );
-    assert_eq!(block_on(hub.x_selections()), Ok(XSelectionsPage::default()));
-    assert_eq!(block_on(hub.fetch_x_posts()), Ok(XPostsBatch::default()));
+    assert_eq!(block_on(hub.x_selections()), Ok(Vec::new()));
+    assert_eq!(
+        block_on(hub.fetch_x_posts(None, None)),
+        Ok(XPostsBatch::default())
+    );
 
     let eth_added =
         block_on(hub.add_wallet_selection(WalletChain::Ethereum, SmolStr::new_static("0xabc")));
-    assert!(matches!(eth_added, MutationOutcome::Confirmed(_)));
+    assert!(matches!(eth_added, MutationOutcome::Confirmed(ref v) if v.len() == 1));
+    let eth_dup =
+        block_on(hub.add_wallet_selection(WalletChain::Ethereum, SmolStr::new_static("0xabc")));
+    assert!(matches!(eth_dup, MutationOutcome::Confirmed(ref v) if v.len() == 1));
     let sol_added =
         block_on(hub.add_wallet_selection(WalletChain::Solana, SmolStr::new_static("So111")));
-    assert!(matches!(sol_added, MutationOutcome::Confirmed(_)));
+    assert!(matches!(sol_added, MutationOutcome::Confirmed(ref v) if v.len() == 1));
+
     assert_eq!(
         block_on(hub.wallet_selections(WalletChain::Ethereum))
             .unwrap()
-            .selections
             .len(),
         1
     );
     assert_eq!(
         block_on(hub.wallet_selections(WalletChain::Solana))
             .unwrap()
-            .selections
             .len(),
         1
     );
     assert_eq!(
-        block_on(hub.remove_wallet_selection(WalletChain::Ethereum, SmolStr::new_static("0xabc"),)),
-        MutationOutcome::Confirmed(())
+        block_on(hub.remove_wallet_selection(WalletChain::Ethereum, SmolStr::new_static("0xabc"))),
+        MutationOutcome::Confirmed(Vec::new())
     );
     assert_eq!(
-        block_on(hub.remove_wallet_selection(WalletChain::Solana, SmolStr::new_static("So111"),)),
-        MutationOutcome::Confirmed(())
-    );
-    assert!(
-        block_on(hub.wallet_selections(WalletChain::Ethereum))
-            .unwrap()
-            .selections
-            .is_empty()
-    );
-    assert!(
-        block_on(hub.wallet_selections(WalletChain::Solana))
-            .unwrap()
-            .selections
-            .is_empty()
+        block_on(hub.remove_wallet_selection(WalletChain::Solana, SmolStr::new_static("So111"))),
+        MutationOutcome::Confirmed(Vec::new())
     );
 
-    let x_added = block_on(hub.add_x_selection(SmolStr::new_static("satoshi")));
+    let x_added = block_on(hub.add_x_selection(42));
     match x_added {
-        MutationOutcome::Confirmed(sel) => {
-            assert_eq!(sel.x_user_id, "satoshi");
-            assert_eq!(sel.status, XSelectionStatus::Pending);
+        MutationOutcome::Confirmed(list) => {
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].x_user_id, 42);
+            assert_eq!(list[0].status, XSelectionStatus::Pending);
         }
         other => panic!("unexpected outcome: {other:?}"),
     }
-    assert_eq!(block_on(hub.x_selections()).unwrap().selections.len(), 1);
+    let x_dup = block_on(hub.add_x_selection(42));
+    assert!(matches!(x_dup, MutationOutcome::Confirmed(ref list) if list.len() == 1));
+    assert_eq!(block_on(hub.x_selections()).unwrap().len(), 1);
     assert_eq!(
-        block_on(hub.remove_x_selection(SmolStr::new_static("satoshi"))),
-        MutationOutcome::Confirmed(())
+        block_on(hub.remove_x_selection(42)),
+        MutationOutcome::Confirmed(Vec::new())
     );
-    assert!(block_on(hub.x_selections()).unwrap().selections.is_empty());
+    assert!(block_on(hub.x_selections()).unwrap().is_empty());
+
+    {
+        let mut st = hub.state.write();
+        st.x_posts = Ok(XPostsBatch {
+            posts: vec![
+                XPost {
+                    content: XPostContent {
+                        post_id: 10,
+                        timestamp_ms: UnixMillis::ZERO,
+                        x_user_id: 1,
+                        text_segments: Vec::new(),
+                        media: Vec::new(),
+                    },
+                    reference: None,
+                },
+                XPost {
+                    content: XPostContent {
+                        post_id: 11,
+                        timestamp_ms: UnixMillis::ZERO,
+                        x_user_id: 2,
+                        text_segments: Vec::new(),
+                        media: Vec::new(),
+                    },
+                    reference: None,
+                },
+                XPost {
+                    content: XPostContent {
+                        post_id: 12,
+                        timestamp_ms: UnixMillis::ZERO,
+                        x_user_id: 1,
+                        text_segments: Vec::new(),
+                        media: Vec::new(),
+                    },
+                    reference: None,
+                },
+            ],
+            profiles: Vec::new(),
+        });
+    }
+    let filtered = block_on(hub.fetch_x_posts(Some(1), Some(1))).unwrap();
+    assert_eq!(filtered.posts.len(), 1);
+    assert_eq!(filtered.posts[0].content.post_id, 10);
 
     {
         let mut st = hub.state.write();
         st.etf = Err(KytrixError::UpstreamUnavailable);
-        st.indices = Err(KytrixError::TopicLimitExceeded);
+        st.market_indices_catalog = Err(KytrixError::QuotaExceeded);
         st.calendar = Err(KytrixError::Timeout);
         st.fear_and_greed = Err(KytrixError::RateLimited);
         st.pizza = Err(KytrixError::EntitlementRequired);
@@ -750,24 +846,24 @@ fn in_memory_kytrix_hub_data_fetches_streams_mutations_and_media() {
     }
 
     assert_eq!(
-        block_on(hub.fetch_cryptocurrency_etf()),
-        Err(KytrixError::UpstreamUnavailable)
+        block_on(hub.subscribe_crypto_etf()).err(),
+        Some(KytrixError::UpstreamUnavailable)
     );
     assert_eq!(
-        block_on(hub.fetch_financial_indices()),
-        Err(KytrixError::TopicLimitExceeded)
+        block_on(hub.subscribe_market_indices_catalog()).err(),
+        Some(KytrixError::QuotaExceeded)
     );
     assert_eq!(
-        block_on(hub.fetch_financial_calendar()),
-        Err(KytrixError::Timeout)
+        block_on(hub.subscribe_economic_calendar()).err(),
+        Some(KytrixError::Timeout)
     );
     assert_eq!(
-        block_on(hub.fetch_fear_and_greed()),
-        Err(KytrixError::RateLimited)
+        block_on(hub.subscribe_fear_and_greed()).err(),
+        Some(KytrixError::RateLimited)
     );
     assert_eq!(
-        block_on(hub.fetch_pentagon_pizza()),
-        Err(KytrixError::EntitlementRequired)
+        block_on(hub.subscribe_pentagon_pizza_index()).err(),
+        Some(KytrixError::EntitlementRequired)
     );
     assert_eq!(
         block_on(hub.wallet_selections(WalletChain::Ethereum)),
@@ -783,93 +879,105 @@ fn in_memory_kytrix_hub_data_fetches_streams_mutations_and_media() {
     ));
     assert_eq!(
         block_on(hub.remove_wallet_selection(WalletChain::Solana, SmolStr::new_static("s1"))),
-        MutationOutcome::Confirmed(())
+        MutationOutcome::Confirmed(Vec::new())
     );
     assert_eq!(block_on(hub.x_selections()), Err(KytrixError::NotSignedIn));
     assert!(matches!(
-        block_on(hub.add_x_selection(SmolStr::new_static("bob"))),
+        block_on(hub.add_x_selection(99)),
         MutationOutcome::Confirmed(_)
     ));
     assert_eq!(
-        block_on(hub.remove_x_selection(SmolStr::new_static("bob"))),
-        MutationOutcome::Confirmed(())
+        block_on(hub.remove_x_selection(99)),
+        MutationOutcome::Confirmed(Vec::new())
     );
     assert_eq!(
         block_on(hub.search_x_users(SmolStr::new_static("bob"))),
         Err(KytrixError::ProtectedAccount)
     );
     assert_eq!(
-        block_on(hub.fetch_x_posts()),
+        block_on(hub.fetch_x_posts(None, None)),
         Err(KytrixError::QuotaExceeded)
     );
 
     let mut news_stream = block_on(hub.subscribe_news()).unwrap();
     let mut index_stream =
-        block_on(hub.subscribe_financial_indices(vec![SmolStr::new_static("SPX")])).unwrap();
+        block_on(hub.subscribe_market_indices(vec![SmolStr::new_static("SPX")])).unwrap();
     let mut ship_stream =
         block_on(hub.subscribe_shipping_chokepoint(ShippingArea::Hormuz)).unwrap();
     let mut eth_stream = block_on(hub.subscribe_wallet_transfers(WalletChain::Ethereum)).unwrap();
     let mut sol_stream = block_on(hub.subscribe_wallet_transfers(WalletChain::Solana)).unwrap();
     let mut x_stream = block_on(hub.subscribe_x()).unwrap();
 
-    let news_item = NewsItem {
+    let news_event = NewsEvent::Item(NewsItem {
+        id: SmolStr::new_static("n1"),
         kind: NewsKind::General,
+        source: NewsSource::FinancialJuice,
+        channel: None,
         title: None,
         content: SmolStr::new_static("headline"),
-        timestamp: UnixMillis::ZERO,
-    };
-    let index_tick = FinancialIndexTick {
+        url: None,
+        published_at_ms: UnixMillis::ZERO,
+    });
+    let index_quote = MarketIndexQuote {
         code: SmolStr::new_static("SPX"),
-        last_cents: 500_000,
-        open_cents: 500_000,
-        high_cents: 500_000,
-        low_cents: 500_000,
-        close_cents: 500_000,
+        last_price: 5000.0,
+        open_price: 5000.0,
+        high_price: 5000.0,
+        low_price: 5000.0,
+        prev_close_price: 5000.0,
+        change_pct: 0.0,
         is_trading: true,
-        timestamp: UnixMillis::ZERO,
+        timestamp_ms: UnixMillis::ZERO,
     };
     let ship_update = ShippingUpdate {
         area: ShippingArea::Hormuz,
         epoch: 1,
-        sequence: 1,
-        base: 0,
+        seq: 1,
+        base_seq: 0,
         keyframe: true,
         ships: Vec::new(),
         positions: Vec::new(),
         removed: Vec::new(),
-        timestamp: UnixMillis::ZERO,
+        timestamp_ms: UnixMillis::ZERO,
     };
     let eth_transfer = WalletTransfer {
         chain: WalletChain::Ethereum,
         event_id: SmolStr::new_static("e1"),
-        from_address: SmolStr::new_static("0x1"),
-        to_address: SmolStr::new_static("0x2"),
+        tx_hash: SmolStr::new_static("0xdeadbeef"),
+        from_address: Some(SmolStr::new_static("0x1")),
+        to_address: Some(SmolStr::new_static("0x2")),
         amount: SmolStr::new_static("1"),
         token_symbol: SmolStr::new_static("ETH"),
-        timestamp: UnixMillis::ZERO,
+        timestamp_ms: UnixMillis::ZERO,
     };
     let sol_transfer = WalletTransfer {
         chain: WalletChain::Solana,
         event_id: SmolStr::new_static("s1"),
-        from_address: SmolStr::new_static("So1"),
-        to_address: SmolStr::new_static("So2"),
+        tx_hash: SmolStr::new_static("5sig"),
+        from_address: None,
+        to_address: Some(SmolStr::new_static("So2")),
         amount: SmolStr::new_static("2"),
         token_symbol: SmolStr::new_static("SOL"),
-        timestamp: UnixMillis::ZERO,
+        timestamp_ms: UnixMillis::ZERO,
     };
-    let x_event = XStreamEvent::Post(XPost {
-        post_id: SmolStr::new_static("p1"),
-        timestamp: UnixMillis::ZERO,
-        x_user_id: SmolStr::new_static("u1"),
-        text_segments: Vec::new(),
-        media: Vec::new(),
-        reference: None,
-    });
+    let x_event = XFeedEvent::Post {
+        post: XPost {
+            content: XPostContent {
+                post_id: 1,
+                timestamp_ms: UnixMillis::ZERO,
+                x_user_id: 1,
+                text_segments: Vec::new(),
+                media: Vec::new(),
+            },
+            reference: None,
+        },
+        profiles: Vec::new(),
+    };
 
     {
         let st = hub.state.read();
-        st.news_producers[0].try_push(news_item.clone());
-        st.index_producers[0].try_push(index_tick.clone());
+        st.news_producers[0].try_push(news_event.clone());
+        st.index_producers[0].try_push(index_quote.clone());
         st.shipping_producers[0].try_push(ship_update.clone());
         st.eth_producers[0].try_push(eth_transfer.clone());
         st.sol_producers[0].try_push(sol_transfer.clone());
@@ -878,11 +986,11 @@ fn in_memory_kytrix_hub_data_fetches_streams_mutations_and_media() {
 
     assert_eq!(
         block_on(news_stream.recv()),
-        Some(StreamEvent::Item(news_item))
+        Some(StreamEvent::Item(news_event))
     );
     assert_eq!(
         block_on(index_stream.recv()),
-        Some(StreamEvent::Item(index_tick))
+        Some(StreamEvent::Item(index_quote))
     );
     assert_eq!(
         block_on(ship_stream.recv()),
@@ -939,12 +1047,12 @@ fn in_memory_kytrix_hub_concurrent_readers_writers_and_stream_backpressure() {
                         .await,
                     MutationOutcome::Confirmed(_)
                 ));
-                if idx % 2 == 0 {
+                if idx.is_multiple_of(2) {
                     w_hub.set_session(AuthSessionState::SignedIn(AccountIdentity {
                         user_id: SmolStr::new(format!("user-{idx}")),
-                        wallet_kind: WalletKind::Ethereum,
-                        wallet_address: addr.clone(),
+                        display_name: SmolStr::new(format!("User {idx}")),
                         plan: PlanCode::Pro,
+                        identities: Vec::new(),
                     }));
                 } else {
                     w_hub.set_session(AuthSessionState::SignedOut);
@@ -952,8 +1060,7 @@ fn in_memory_kytrix_hub_concurrent_readers_writers_and_stream_backpressure() {
                 w_hub.set_entitlements(Some(SessionEntitlements {
                     revision: idx,
                     plan: PlanCode::Pro,
-                    values: BTreeMap::new(),
-                    catalog: Vec::new(),
+                    features: PlanFeatures::default(),
                     next_change_at: None,
                 }));
                 let _ = w_hub
@@ -985,7 +1092,6 @@ fn in_memory_kytrix_hub_concurrent_readers_writers_and_stream_backpressure() {
             hub.wallet_selections(WalletChain::Ethereum)
                 .await
                 .unwrap()
-                .selections
                 .is_empty()
         );
 
@@ -995,12 +1101,16 @@ fn in_memory_kytrix_hub_concurrent_readers_writers_and_stream_backpressure() {
 
         {
             let st = hub.state.read();
-            let sample_news = NewsItem {
+            let sample_news = NewsEvent::Item(NewsItem {
+                id: SmolStr::new_static("sample"),
                 kind: NewsKind::Crypto,
+                source: NewsSource::Telegram,
+                channel: None,
                 title: None,
                 content: SmolStr::new_static("x"),
-                timestamp: UnixMillis::ZERO,
-            };
+                url: None,
+                published_at_ms: UnixMillis::ZERO,
+            });
             assert!(st.news_producers[1].is_closed());
             assert_eq!(
                 st.news_producers[1].try_push(sample_news),
@@ -1008,20 +1118,28 @@ fn in_memory_kytrix_hub_concurrent_readers_writers_and_stream_backpressure() {
             );
 
             for i in 0..64i64 {
-                let item = NewsItem {
+                let item = NewsEvent::Item(NewsItem {
+                    id: SmolStr::new(format!("id-{i}")),
                     kind: NewsKind::General,
+                    source: NewsSource::FinancialJuice,
+                    channel: None,
                     title: None,
                     content: SmolStr::new(format!("n-{i}")),
-                    timestamp: UnixMillis::new(i).unwrap(),
-                };
+                    url: None,
+                    published_at_ms: UnixMillis::new(i).unwrap(),
+                });
                 assert_eq!(st.news_producers[0].try_push(item), PushOutcome::Delivered);
             }
-            let overflow_item = NewsItem {
+            let overflow_item = NewsEvent::Item(NewsItem {
+                id: SmolStr::new_static("overflow"),
                 kind: NewsKind::Political,
+                source: NewsSource::Telegram,
+                channel: None,
                 title: None,
                 content: SmolStr::new_static("overflow"),
-                timestamp: UnixMillis::new(64).unwrap(),
-            };
+                url: None,
+                published_at_ms: UnixMillis::new(64).unwrap(),
+            });
             assert_eq!(
                 st.news_producers[0].try_push(overflow_item),
                 PushOutcome::BackpressureGap
@@ -1032,7 +1150,9 @@ fn in_memory_kytrix_hub_concurrent_readers_writers_and_stream_backpressure() {
         assert_eq!(news_stream.recv().await, Some(StreamEvent::GapDetected));
         for i in 0..64i64 {
             match news_stream.recv().await {
-                Some(StreamEvent::Item(item)) => assert_eq!(item.timestamp.as_i64(), i),
+                Some(StreamEvent::Item(NewsEvent::Item(item))) => {
+                    assert_eq!(item.published_at_ms.as_i64(), i);
+                }
                 other => panic!("expected news item {i}, got {other:?}"),
             }
         }

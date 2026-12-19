@@ -3,7 +3,7 @@ use std::{collections::VecDeque, sync::Arc};
 use ahash::AHashSet;
 use data_core::{address::EvmAddress, error::LocalizedError as _, stream::StreamCloseReason};
 use kytrix_model::{
-    domains::{WalletSelection, WalletSelectionsPage, WalletTransfer, compare_wallet_selections},
+    domains::{WalletSelection, WalletTransfer, compare_wallet_selections},
     error::{KytrixError, MutationUnknown},
     session::SessionEntitlements,
 };
@@ -17,8 +17,6 @@ use widget::{
 };
 
 pub const MAX_TRANSFERS: usize = 50;
-pub const ETHEREUM_WALLET_ENTITLEMENT_KEY: &str = "ethereum_wallet_monitoring";
-const TX_HASH_LEN: usize = 66;
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum AddressValidationError {
@@ -49,26 +47,15 @@ pub fn canonicalize_ethereum_address(input: &str) -> Result<SmolStr, AddressVali
 }
 
 pub fn extract_session_limit(state: &SessionEntitlements) -> u32 {
-    state
-        .limit_for(ETHEREUM_WALLET_ENTITLEMENT_KEY)
-        .unwrap_or(0)
+    state.features.ethereum_wallet
 }
 
 pub fn explorer_url_for_address(address: &str) -> SmolStr {
     format_smolstr!("https://etherscan.io/address/{address}")
 }
 
-pub fn extract_tx_hash(event_id: &str) -> Option<SmolStr> {
-    for segment in event_id.split(':') {
-        let trimmed = segment.trim();
-        if trimmed.len() == TX_HASH_LEN
-            && let Some(hex) = trimmed.strip_prefix("0x")
-            && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Some(format_smolstr!("0x{}", hex.to_ascii_lowercase()));
-        }
-    }
-    None
+pub fn explorer_url_for_tx(tx_hash: &str) -> SmolStr {
+    format_smolstr!("https://etherscan.io/tx/{tx_hash}")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -93,9 +80,10 @@ impl TransferDirection {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransferItem {
     pub event_id: SmolStr,
+    pub tx_hash: SmolStr,
     pub timestamp: i64,
-    pub from_address: SmolStr,
-    pub to_address: SmolStr,
+    pub from_address: Option<SmolStr>,
+    pub to_address: Option<SmolStr>,
     pub amount: SmolStr,
     pub token_symbol: SmolStr,
 }
@@ -104,7 +92,8 @@ impl TransferItem {
     pub fn from_transfer(transfer: WalletTransfer) -> Self {
         Self {
             event_id: transfer.event_id,
-            timestamp: transfer.timestamp.as_i64(),
+            tx_hash: transfer.tx_hash,
+            timestamp: transfer.timestamp_ms.as_i64(),
             from_address: transfer.from_address,
             to_address: transfer.to_address,
             amount: transfer.amount,
@@ -120,9 +109,21 @@ impl TransferItem {
         format_time(self.timestamp, zone)
     }
 
+    pub fn is_from_monitored(&self, monitored: &AHashSet<SmolStr>) -> bool {
+        self.from_address
+            .as_ref()
+            .is_some_and(|addr| monitored.contains(addr))
+    }
+
+    pub fn is_to_monitored(&self, monitored: &AHashSet<SmolStr>) -> bool {
+        self.to_address
+            .as_ref()
+            .is_some_and(|addr| monitored.contains(addr))
+    }
+
     pub fn direction(&self, monitored: &AHashSet<SmolStr>) -> TransferDirection {
-        let from_watched = monitored.contains(&self.from_address);
-        let to_watched = monitored.contains(&self.to_address);
+        let from_watched = self.is_from_monitored(monitored);
+        let to_watched = self.is_to_monitored(monitored);
         match (from_watched, to_watched) {
             (false, true) => TransferDirection::Incoming,
             (true, false) => TransferDirection::Outgoing,
@@ -131,21 +132,27 @@ impl TransferItem {
         }
     }
 
-    pub fn primary_address(&self, monitored: &AHashSet<SmolStr>) -> &SmolStr {
-        if monitored.contains(&self.from_address) {
-            &self.from_address
-        } else if monitored.contains(&self.to_address) {
-            &self.to_address
-        } else {
-            &self.from_address
+    pub fn primary_address(&self, monitored: &AHashSet<SmolStr>) -> Option<&SmolStr> {
+        if let Some(from) = self.from_address.as_ref()
+            && monitored.contains(from)
+        {
+            return Some(from);
         }
+        if let Some(to) = self.to_address.as_ref()
+            && monitored.contains(to)
+        {
+            return Some(to);
+        }
+        self.from_address.as_ref().or(self.to_address.as_ref())
     }
 
     pub fn explorer_url(&self, monitored: &AHashSet<SmolStr>) -> SmolStr {
-        if let Some(tx_hash) = extract_tx_hash(&self.event_id) {
-            format_smolstr!("https://etherscan.io/tx/{tx_hash}")
+        if !self.tx_hash.is_empty() {
+            explorer_url_for_tx(&self.tx_hash)
+        } else if let Some(addr) = self.primary_address(monitored) {
+            explorer_url_for_address(addr)
         } else {
-            explorer_url_for_address(self.primary_address(monitored))
+            SmolStr::new_static("https://etherscan.io")
         }
     }
 }
@@ -231,14 +238,13 @@ impl TransferFeed {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelectionData {
     selections: Arc<[WalletSelection]>,
-    limit: usize,
 }
 
 impl SelectionData {
-    pub fn from_page(page: WalletSelectionsPage) -> Self {
+    pub fn from_vec(mut selections: Vec<WalletSelection>) -> Self {
+        selections.sort_by(compare_wallet_selections);
         Self {
-            selections: page.selections.into(),
-            limit: page.limit,
+            selections: selections.into(),
         }
     }
 
@@ -254,10 +260,6 @@ impl SelectionData {
         self.selections.is_empty()
     }
 
-    pub const fn limit(&self) -> usize {
-        self.limit
-    }
-
     pub fn contains(&self, address: &str) -> bool {
         self.selections
             .iter()
@@ -271,50 +273,6 @@ impl SelectionData {
         }
         set
     }
-
-    pub fn with_added(
-        &self,
-        requested: &str,
-        selection: WalletSelection,
-        effective_limit: usize,
-    ) -> Result<Self, SelectionDataError> {
-        if selection.address != requested
-            || self.selections.len() >= effective_limit
-            || self.contains(&selection.address)
-        {
-            return Err(SelectionDataError::InconsistentSelections);
-        }
-        let mut next = Vec::with_capacity(self.selections.len() + 1);
-        next.extend(self.selections.iter().cloned());
-        next.push(selection);
-        next.sort_by(compare_wallet_selections);
-        Ok(Self {
-            selections: next.into(),
-            limit: self.limit,
-        })
-    }
-
-    pub fn with_deleted(&self, address: &str) -> Self {
-        let next: Vec<WalletSelection> = self
-            .selections
-            .iter()
-            .filter(|current| current.address != address)
-            .cloned()
-            .collect();
-        if next.len() == self.selections.len() {
-            return self.clone();
-        }
-        Self {
-            selections: next.into(),
-            limit: self.limit,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub enum SelectionDataError {
-    #[error("the confirmed Ethereum wallet address does not fit the list it was added to")]
-    InconsistentSelections,
 }
 
 #[derive(Clone, Debug)]
@@ -322,7 +280,6 @@ pub struct EthereumWalletWarm {
     pub account_id: SmolStr,
     pub selections: Option<SelectionData>,
     pub session_limit: Option<u32>,
-    pub session_limit_override: Option<u32>,
     pub transfers: Vec<Arc<TransferItem>>,
     pub scroll_y: f32,
 }
@@ -389,7 +346,6 @@ pub enum DialogError {
     InvalidAddress,
     Duplicate,
     QuotaFull { current: usize, limit: usize },
-    InconsistentSelections,
     Service(KytrixError),
     Unknown(MutationUnknown),
     StreamUnavailable,
@@ -401,9 +357,6 @@ impl DialogError {
             Self::InvalidAddress => lang.text("widget.ethereum_wallet.invalid_address"),
             Self::Duplicate | Self::QuotaFull { .. } => {
                 lang.text("widget.ethereum_wallet.conflict")
-            }
-            Self::InconsistentSelections => {
-                lang.text("widget.ethereum_wallet.inconsistent_selections")
             }
             Self::Service(error) => lang.text(error.i18n_key()),
             Self::Unknown(error) => lang.text(error.i18n_key()),

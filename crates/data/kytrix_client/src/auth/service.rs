@@ -2,10 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use config::secret::{SecretKey, SecretStore};
-use data_core::{
-    address::{EvmAddress, SolanaAddress},
-    download::BoxFuture,
-};
+use data_core::download::BoxFuture;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
     header::{AUTHORIZATION, CONTENT_TYPE},
@@ -13,7 +10,7 @@ use http::{
 use kytrix_model::{
     error::KytrixError,
     ports::{KytrixAuthService, LoginCompletion},
-    session::{AccountIdentity, AuthSessionState, LoginFlowStarted, PlanCode, WalletKind},
+    session::{AccountIdentity, AuthSessionState, LinkedIdentity, LoginFlowStarted, PlanCode},
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -37,7 +34,8 @@ use crate::{
         dpop::{B64URL_32_LEN, DpopKey, PkceChallenge, unix_now_secs},
         loopback::{DEFAULT_ATTEMPT_TTL, DEFAULT_CONN_READ_TIMEOUT, LoopbackCallbackServer},
     },
-    endpoints::{CLIENT_ID, KytrixEndpoints, ROUTE_KEY_ACCOUNT, ROUTE_KEY_KYTRIX, SCOPE},
+    endpoints::{CLIENT_ID, KytrixEndpoints, ROUTE_KEY_KYTRIX, SCOPE},
+    wire::schema::{MAX_DISPLAY_HANDLE_LEN, MAX_DISPLAY_NAME_LEN, MAX_LINKED_IDENTITIES},
 };
 
 pub const MAX_OAUTH_BODY_BYTES: usize = 16_384;
@@ -74,14 +72,21 @@ struct TokenResponseDto {
     refresh_token: Zeroizing<String>,
     scope: SmolStr,
     kytrix_user_id: SmolStr,
-    kytrix_wallet_kind: WalletKind,
-    kytrix_wallet_address: SmolStr,
+    kytrix_display_name: SmolStr,
     kytrix_plan_code: PlanCode,
+    kytrix_identities: Vec<LinkedIdentity>,
 }
 
 #[derive(Deserialize)]
-struct OAuthErrorDto {
-    error: SmolStr,
+struct ApiErrorEnvelope {
+    error: ApiErrorDetail,
+}
+
+#[derive(Deserialize)]
+struct ApiErrorDetail {
+    code: SmolStr,
+    #[serde(default)]
+    message: SmolStr,
 }
 
 #[derive(Deserialize)]
@@ -312,6 +317,41 @@ impl AuthClient {
             .refresh_locked(user_id, refresh_token, dpop_key)
             .await
     }
+
+    pub fn apply_live_identity(&self, identity: AccountIdentity) {
+        let is_active_user = matches!(
+            &*self.shared.state.read(),
+            InnerState::Active(creds) if creds.user_id == identity.user_id
+        );
+        if !is_active_user {
+            return;
+        }
+        self.shared.session_tx.send_if_modified(|current| {
+            let next = AuthSessionState::SignedIn(identity);
+            if *current == next {
+                false
+            } else {
+                *current = next;
+                true
+            }
+        });
+    }
+
+    pub async fn invalidate_session(&self) {
+        let _guard = self.shared.refresh_gate.lock().await;
+        let _ = self
+            .shared
+            .persist_record(&PersistedAuthRecord::Invalidated)
+            .await;
+        self.shared
+            .set_terminal_state(InnerState::Invalidated, AuthSessionState::Invalidated);
+    }
+
+    pub(crate) fn clear_cached_access_token(&self) {
+        if let InnerState::Active(creds) = &mut *self.shared.state.write() {
+            creds.access = None;
+        }
+    }
 }
 
 impl AuthShared {
@@ -375,7 +415,6 @@ impl AuthShared {
                 .append_pair("code", code.as_str())
                 .append_pair("redirect_uri", redirect_uri.as_str())
                 .append_pair("code_verifier", code_verifier.as_str())
-                .append_pair("resource", self.endpoints.api_resource.as_str())
                 .finish(),
         );
 
@@ -395,7 +434,7 @@ impl AuthShared {
             .http()
             .send(
                 HttpRequest {
-                    route_key: ROUTE_KEY_ACCOUNT,
+                    route_key: ROUTE_KEY_KYTRIX,
                     method: Method::POST,
                     url: token_url,
                     profile: HttpProfile::api(),
@@ -414,7 +453,7 @@ impl AuthShared {
             .map_err(map_transport_error)?;
 
         if status != StatusCode::OK {
-            return Err(map_oauth_error_status(status, &body));
+            return Err(map_api_error_status(status, &body));
         }
 
         let validated = parse_token_response(&body)?;
@@ -468,7 +507,6 @@ impl AuthShared {
                 .append_pair("grant_type", "refresh_token")
                 .append_pair("client_id", CLIENT_ID)
                 .append_pair("refresh_token", prior_refresh_token.as_str())
-                .append_pair("resource", self.endpoints.api_resource.as_str())
                 .finish(),
         );
 
@@ -488,7 +526,7 @@ impl AuthShared {
             .http()
             .send(
                 HttpRequest {
-                    route_key: ROUTE_KEY_ACCOUNT,
+                    route_key: ROUTE_KEY_KYTRIX,
                     method: Method::POST,
                     url: token_url,
                     profile: HttpProfile::api(),
@@ -583,14 +621,14 @@ impl AuthShared {
             return Err(KytrixError::Authentication);
         }
 
-        if is_invalid_grant(&body) {
+        if is_invalidation_error(&body) {
             let _ = self.persist_record(&PersistedAuthRecord::Invalidated).await;
             self.set_terminal_state(InnerState::Invalidated, AuthSessionState::Invalidated);
             return Err(KytrixError::Authentication);
         }
 
         if self.persist_record(&prior_record).await.is_ok() {
-            return Err(map_non_ok_status(status));
+            return Err(map_api_error_status(status, &body));
         }
 
         self.set_terminal_state(
@@ -620,7 +658,7 @@ impl AuthShared {
             .http()
             .send(
                 HttpRequest {
-                    route_key: ROUTE_KEY_ACCOUNT,
+                    route_key: ROUTE_KEY_KYTRIX,
                     method: Method::POST,
                     url: revoke_url,
                     profile: HttpProfile::api(),
@@ -750,7 +788,11 @@ impl KytrixAuthService for AuthClient {
                 .map_err(map_transport_error)?;
 
             if status != StatusCode::OK {
-                return Err(map_non_ok_status(status));
+                if is_invalidation_error(&body) {
+                    self.invalidate_session().await;
+                    return Err(KytrixError::Authentication);
+                }
+                return Err(map_api_error_status(status, &body));
             }
 
             let dto: DashboardHandoffResponseDto =
@@ -816,10 +858,15 @@ pub(crate) fn is_valid_handoff_code(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn is_invalid_grant(body: &[u8]) -> bool {
-    serde_json::from_slice::<OAuthErrorDto>(body)
+fn is_invalidation_error(body: &[u8]) -> bool {
+    serde_json::from_slice::<ApiErrorEnvelope>(body)
         .ok()
-        .is_some_and(|dto| dto.error.as_str() == "invalid_grant")
+        .is_some_and(|env| {
+            matches!(
+                env.error.code.as_str(),
+                "INVALID_GRANT" | "TOKEN_REUSE_DETECTED" | "USER_DISABLED"
+            )
+        })
 }
 
 fn parse_token_response(body: &[u8]) -> Result<ValidatedToken, KytrixError> {
@@ -828,6 +875,7 @@ fn parse_token_response(body: &[u8]) -> Result<ValidatedToken, KytrixError> {
             reason: SmolStr::new_static("invalid oauth token response json"),
         })?;
 
+    let display_name = dto.kytrix_display_name.trim();
     if dto.access_token.is_empty()
         || !dto.access_token.bytes().all(|b| b.is_ascii_graphic())
         || dto.refresh_token.is_empty()
@@ -835,22 +883,24 @@ fn parse_token_response(body: &[u8]) -> Result<ValidatedToken, KytrixError> {
         || dto.expires_in == 0
         || dto.scope.as_str() != SCOPE
         || !is_valid_lowercase_uuid(dto.kytrix_user_id.as_str())
+        || display_name.is_empty()
+        || display_name.len() > MAX_DISPLAY_NAME_LEN
+        || display_name.chars().any(char::is_control)
+        || dto.kytrix_identities.len() > MAX_LINKED_IDENTITIES
     {
         return Err(KytrixError::Protocol {
             reason: SmolStr::new_static("invalid oauth token response fields"),
         });
     }
 
-    let valid_wallet = match dto.kytrix_wallet_kind {
-        WalletKind::Ethereum => EvmAddress::parse(dto.kytrix_wallet_address.as_str()).is_ok(),
-        WalletKind::Solana => SolanaAddress::parse(dto.kytrix_wallet_address.as_str())
-            .ok()
-            .is_some_and(|addr| addr.to_base58() == dto.kytrix_wallet_address),
-    };
-    if !valid_wallet {
-        return Err(KytrixError::Protocol {
-            reason: SmolStr::new_static("invalid oauth wallet address"),
-        });
+    for linked in &dto.kytrix_identities {
+        if let Some(handle) = &linked.display_handle
+            && (handle.len() > MAX_DISPLAY_HANDLE_LEN || handle.chars().any(char::is_control))
+        {
+            return Err(KytrixError::Protocol {
+                reason: SmolStr::new_static("invalid oauth linked identity"),
+            });
+        }
     }
 
     Ok(ValidatedToken {
@@ -859,9 +909,9 @@ fn parse_token_response(body: &[u8]) -> Result<ValidatedToken, KytrixError> {
         refresh_token: dto.refresh_token,
         identity: AccountIdentity {
             user_id: dto.kytrix_user_id,
-            wallet_kind: dto.kytrix_wallet_kind,
-            wallet_address: dto.kytrix_wallet_address,
+            display_name: SmolStr::new(display_name),
             plan: dto.kytrix_plan_code,
+            identities: dto.kytrix_identities,
         },
     })
 }
@@ -870,9 +920,27 @@ pub(crate) fn is_replay_safe_transport_error(err: &TransportError) -> bool {
     err.is_connect_only() || matches!(err, TransportError::Closed)
 }
 
-fn map_oauth_error_status(status: StatusCode, body: &[u8]) -> KytrixError {
-    if is_invalid_grant(body) {
+fn map_api_error_status(status: StatusCode, body: &[u8]) -> KytrixError {
+    if is_invalidation_error(body) {
         return KytrixError::Authentication;
+    }
+    if let Ok(env) = serde_json::from_slice::<ApiErrorEnvelope>(body) {
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return KytrixError::Authentication;
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return KytrixError::RateLimited;
+        }
+        if status.is_server_error() {
+            return KytrixError::UpstreamUnavailable;
+        }
+        return KytrixError::Protocol {
+            reason: if env.error.message.is_empty() {
+                env.error.code
+            } else {
+                format_smolstr!("{}: {}", env.error.code, env.error.message)
+            },
+        };
     }
     map_non_ok_status(status)
 }

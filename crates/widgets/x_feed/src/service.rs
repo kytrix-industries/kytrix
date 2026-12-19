@@ -3,7 +3,7 @@ use std::{collections::VecDeque, sync::Arc};
 use ahash::{AHashMap, AHashSet};
 use data_core::stream::{StreamCloseReason, StreamEvent, StreamState};
 use kytrix_model::{
-    domains::{XPostsBatch, XSelection, XStreamEvent, XUserProfile},
+    domains::{XFeedEvent, XPostsBatch, XSelection, XUserProfile},
     error::{KytrixError, MutationOutcome},
     ports::{KytrixDataSource, MediaStore},
     session::SessionEntitlements,
@@ -25,7 +25,7 @@ use widget::async_bridge::{
 
 use crate::{
     media::{DecodedMediaAsset, XMediaError, fetch_and_decode, plausible_media_url},
-    model::{EntitlementQuota, SelectionData, XFeedError, extract_entitlement_quota},
+    model::{MAX_TWEETS, SelectionData, XFeedError, extract_entitlement_quota},
 };
 
 const TIMELINE_EVENT_CAPACITY: usize = 256;
@@ -54,19 +54,20 @@ pub enum XRpcOutput {
         result: Result<Arc<[XUserProfile]>, KytrixError>,
     },
     Added {
+        x_user_id: u64,
         username: SmolStr,
-        outcome: MutationOutcome<XSelection>,
+        outcome: MutationOutcome<Vec<XSelection>>,
     },
     Deleted {
-        x_user_id: SmolStr,
-        outcome: MutationOutcome<()>,
+        x_user_id: u64,
+        outcome: MutationOutcome<Vec<XSelection>>,
     },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EntitlementSnapshot {
     pub revision: u64,
-    pub quota: Option<EntitlementQuota>,
+    pub quota: u32,
 }
 
 pub enum TimelineEvent {
@@ -74,7 +75,7 @@ pub enum TimelineEvent {
     Subscribed,
     History(XPostsBatch),
     Active,
-    Event(XStreamEvent),
+    Event(XFeedEvent),
     Failed(XFeedError),
 }
 
@@ -222,7 +223,7 @@ impl XService {
                     () = token.cancelled() => return XRpcOutput::Selections(Err(KytrixError::Cancelled)),
                     result = source.x_selections() => result,
                 };
-                XRpcOutput::Selections(response.map(SelectionData::from_page))
+                XRpcOutput::Selections(response.map(SelectionData::from_vec))
             });
     }
 
@@ -244,29 +245,31 @@ impl XService {
             });
     }
 
-    pub fn add_selection(&mut self, username: SmolStr) {
+    pub fn add_selection(&mut self, x_user_id: u64, username: SmolStr) {
         let source = Arc::clone(&self.source);
         self.rpc
             .call(XRpcSlot::MutateSelection, move |token| async move {
-                let target = username.clone();
                 let outcome = tokio::select! {
                     biased;
                     () = token.cancelled() => MutationOutcome::Rejected(KytrixError::Cancelled),
-                    outcome = source.add_x_selection(target) => outcome,
+                    outcome = source.add_x_selection(x_user_id) => outcome,
                 };
-                XRpcOutput::Added { username, outcome }
+                XRpcOutput::Added {
+                    x_user_id,
+                    username,
+                    outcome,
+                }
             });
     }
 
-    pub fn delete_selection(&mut self, x_user_id: SmolStr) {
+    pub fn delete_selection(&mut self, x_user_id: u64) {
         let source = Arc::clone(&self.source);
         self.rpc
             .call(XRpcSlot::MutateSelection, move |token| async move {
-                let target = x_user_id.clone();
                 let outcome = tokio::select! {
                     biased;
                     () = token.cancelled() => MutationOutcome::Rejected(KytrixError::Cancelled),
-                    outcome = source.remove_x_selection(target) => outcome,
+                    outcome = source.remove_x_selection(x_user_id) => outcome,
                 };
                 XRpcOutput::Deleted { x_user_id, outcome }
             });
@@ -378,10 +381,11 @@ async fn run_timeline_stream(
         return;
     }
 
+    let history_limit = Some(MAX_TWEETS as u16);
     let history_result = tokio::select! {
         biased;
         () = token.cancelled() => return,
-        result = source.fetch_x_posts() => result,
+        result = source.fetch_x_posts(None, history_limit) => result,
     };
     match history_result {
         Ok(batch) => {
@@ -428,7 +432,7 @@ async fn run_timeline_stream(
                 let resync_result = tokio::select! {
                     biased;
                     () = token.cancelled() => return,
-                    result = source.fetch_x_posts() => result,
+                    result = source.fetch_x_posts(None, history_limit) => result,
                 };
                 match resync_result {
                     Ok(batch) => {

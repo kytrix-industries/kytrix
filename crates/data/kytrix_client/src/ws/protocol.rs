@@ -2,25 +2,20 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kytrix_model::{
-    domains::{
-        CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar, FinancialIndicesCatalog,
-        PentagonPizzaIndex, ShippingArea, WalletChain, WalletSelection, WalletSelectionsPage,
-        XPostsBatch, XSelection, XSelectionsPage, XUserProfile,
-    },
+    domains::{ShippingArea, WalletChain, WalletSelection, XPostsBatch, XSelection, XUserProfile},
     error::{KytrixError, MutationOutcome, MutationUnknown},
 };
-use kytrix_proto as proto;
-use prost::Message as _;
 use smol_str::SmolStr;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-use crate::ws::codec::{
-    decode_cryptocurrency_etf, decode_error_code, decode_eth_wallet_selection,
-    decode_eth_wallet_selections, decode_fear_and_greed, decode_financial_calendar,
-    decode_financial_indices, decode_pentagon_pizza, decode_sol_wallet_selection,
-    decode_sol_wallet_selections, decode_topic, decode_x_posts, decode_x_search_users,
-    decode_x_selection, decode_x_selections, encode_topic, protocol_err,
+use crate::{
+    wire::{codec::encode_client_frame_into, schema as wire},
+    ws::codec::{
+        decode_error_code, decode_topic, decode_topic_error, decode_wallet_selections,
+        decode_x_posts_batch, decode_x_selections, decode_x_user_profiles, encode_topic,
+        encode_wallet_chain, protocol_err,
+    },
 };
 
 pub const DEFAULT_IDLE_GRACE: Duration = Duration::from_secs(30);
@@ -37,11 +32,16 @@ pub const DEFAULT_STREAM_CAPACITY: usize = 128;
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum SubscriptionTopic {
     News,
-    FinancialIndex(SmolStr),
-    X,
+    MarketIndicesCatalog,
+    MarketIndex(SmolStr),
+    CryptoEtf,
+    EconomicCalendar,
+    FearAndGreed,
+    PentagonPizzaIndex,
+    ShippingChokepoints(ShippingArea),
     EthereumWallet,
-    GlobalShippingChokepoint(ShippingArea),
     SolanaWallet,
+    XFeed,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -136,192 +136,134 @@ impl RpcFailure {
     }
 }
 
+pub(crate) struct DecodedSubscriptionsAck {
+    pub accepted: Vec<SubscriptionTopic>,
+    pub rejected: Vec<(SubscriptionTopic, KytrixError)>,
+}
+
 pub(crate) enum ExternalRpc {
-    GetCryptocurrencyEtf(oneshot::Sender<Result<CryptocurrencyEtf, KytrixError>>),
-    GetFinancialIndices(oneshot::Sender<Result<FinancialIndicesCatalog, KytrixError>>),
-    GetFinancialCalendar(oneshot::Sender<Result<FinancialCalendar, KytrixError>>),
-    GetFearAndGreed(oneshot::Sender<Result<FearAndGreedIndex, KytrixError>>),
-    GetPentagonPizza(oneshot::Sender<Result<PentagonPizzaIndex, KytrixError>>),
     GetWalletSelections(
         WalletChain,
-        oneshot::Sender<Result<WalletSelectionsPage, KytrixError>>,
+        oneshot::Sender<Result<Vec<WalletSelection>, KytrixError>>,
     ),
     AddWalletSelection(
         WalletChain,
         SmolStr,
-        oneshot::Sender<MutationOutcome<WalletSelection>>,
+        oneshot::Sender<MutationOutcome<Vec<WalletSelection>>>,
     ),
-    RemoveWalletSelection(WalletChain, SmolStr, oneshot::Sender<MutationOutcome<()>>),
+    RemoveWalletSelection(
+        WalletChain,
+        SmolStr,
+        oneshot::Sender<MutationOutcome<Vec<WalletSelection>>>,
+    ),
     SearchXUsers(
         SmolStr,
         oneshot::Sender<Result<Vec<XUserProfile>, KytrixError>>,
     ),
-    GetXSelections(oneshot::Sender<Result<XSelectionsPage, KytrixError>>),
-    AddXSelection(SmolStr, oneshot::Sender<MutationOutcome<XSelection>>),
-    RemoveXSelection(SmolStr, oneshot::Sender<MutationOutcome<()>>),
-    GetXPosts(oneshot::Sender<Result<XPostsBatch, KytrixError>>),
+    GetXSelections(oneshot::Sender<Result<Vec<XSelection>, KytrixError>>),
+    AddXSelection(u64, oneshot::Sender<MutationOutcome<Vec<XSelection>>>),
+    RemoveXSelection(u64, oneshot::Sender<MutationOutcome<Vec<XSelection>>>),
+    GetXPosts(
+        Option<u64>,
+        Option<u16>,
+        oneshot::Sender<Result<XPostsBatch, KytrixError>>,
+    ),
 }
 
 impl ExternalRpc {
-    pub(crate) fn into_wire_and_waiter(self, id: u32) -> (Bytes, ExternalWaiter) {
+    pub(crate) fn into_wire_and_waiter(
+        self,
+        id: u32,
+        buf: &mut bitcode::Buffer,
+    ) -> Result<(Bytes, ExternalWaiter), KytrixError> {
         let (req, waiter) = match self {
-            Self::GetCryptocurrencyEtf(tx) => (
-                proto::request::Request::GetCryptocurrencyEtfRequest(
-                    proto::GetCryptocurrencyEtfRequest {},
-                ),
-                ExternalWaiter::GetCryptocurrencyEtf(tx),
+            Self::GetWalletSelections(chain, tx) => (
+                wire::ClientRequest::ListWalletSelections {
+                    chain: encode_wallet_chain(chain),
+                },
+                ExternalWaiter::GetWalletSelections(chain, tx),
             ),
-            Self::GetFinancialIndices(tx) => (
-                proto::request::Request::GetFinancialIndicesRequest(
-                    proto::GetFinancialIndicesRequest {},
-                ),
-                ExternalWaiter::GetFinancialIndices(tx),
+            Self::AddWalletSelection(chain, address, tx) => (
+                wire::ClientRequest::AddWalletSelection {
+                    chain: encode_wallet_chain(chain),
+                    address: address.to_string(),
+                },
+                ExternalWaiter::AddWalletSelection(chain, tx),
             ),
-            Self::GetFinancialCalendar(tx) => (
-                proto::request::Request::GetFinancialCalendarRequest(
-                    proto::GetFinancialCalendarRequest {},
-                ),
-                ExternalWaiter::GetFinancialCalendar(tx),
-            ),
-            Self::GetFearAndGreed(tx) => (
-                proto::request::Request::GetCoinMarketCapFearAndGreedIndexRequest(
-                    proto::GetCoinMarketCapFearAndGreedIndexRequest {},
-                ),
-                ExternalWaiter::GetFearAndGreed(tx),
-            ),
-            Self::GetPentagonPizza(tx) => (
-                proto::request::Request::GetPentagonPizzaIndexRequest(
-                    proto::GetPentagonPizzaIndexRequest {},
-                ),
-                ExternalWaiter::GetPentagonPizza(tx),
-            ),
-            Self::GetWalletSelections(WalletChain::Ethereum, tx) => (
-                proto::request::Request::GetEthereumWalletSelectionsRequest(
-                    proto::GetEthereumWalletSelectionsRequest {},
-                ),
-                ExternalWaiter::GetWalletSelections(WalletChain::Ethereum, tx),
-            ),
-            Self::GetWalletSelections(WalletChain::Solana, tx) => (
-                proto::request::Request::GetSolanaWalletSelectionsRequest(
-                    proto::GetSolanaWalletSelectionsRequest {},
-                ),
-                ExternalWaiter::GetWalletSelections(WalletChain::Solana, tx),
-            ),
-            Self::AddWalletSelection(WalletChain::Ethereum, address, tx) => (
-                proto::request::Request::AddEthereumWalletSelectionRequest(
-                    proto::AddEthereumWalletSelectionRequest {
-                        address: address.to_string(),
-                    },
-                ),
-                ExternalWaiter::AddWalletSelection(WalletChain::Ethereum, tx),
-            ),
-            Self::AddWalletSelection(WalletChain::Solana, address, tx) => (
-                proto::request::Request::AddSolanaWalletSelectionRequest(
-                    proto::AddSolanaWalletSelectionRequest {
-                        address: address.to_string(),
-                    },
-                ),
-                ExternalWaiter::AddWalletSelection(WalletChain::Solana, tx),
-            ),
-            Self::RemoveWalletSelection(WalletChain::Ethereum, address, tx) => (
-                proto::request::Request::RemoveEthereumWalletSelectionRequest(
-                    proto::RemoveEthereumWalletSelectionRequest {
-                        address: address.to_string(),
-                    },
-                ),
-                ExternalWaiter::RemoveWalletSelection(WalletChain::Ethereum, tx),
-            ),
-            Self::RemoveWalletSelection(WalletChain::Solana, address, tx) => (
-                proto::request::Request::RemoveSolanaWalletSelectionRequest(
-                    proto::RemoveSolanaWalletSelectionRequest {
-                        address: address.to_string(),
-                    },
-                ),
-                ExternalWaiter::RemoveWalletSelection(WalletChain::Solana, tx),
+            Self::RemoveWalletSelection(chain, address, tx) => (
+                wire::ClientRequest::RemoveWalletSelection {
+                    chain: encode_wallet_chain(chain),
+                    address: address.to_string(),
+                },
+                ExternalWaiter::RemoveWalletSelection(chain, tx),
             ),
             Self::SearchXUsers(query, tx) => (
-                proto::request::Request::SearchXUserRequest(proto::SearchXUserRequest {
+                wire::ClientRequest::SearchXUsers {
                     query: query.to_string(),
-                }),
+                },
                 ExternalWaiter::SearchXUsers(tx),
             ),
             Self::GetXSelections(tx) => (
-                proto::request::Request::GetXUserSelectionsRequest(
-                    proto::GetXUserSelectionsRequest {},
-                ),
+                wire::ClientRequest::ListXSelections,
                 ExternalWaiter::GetXSelections(tx),
             ),
-            Self::AddXSelection(username, tx) => (
-                proto::request::Request::AddXUserSelectionRequest(
-                    proto::AddXUserSelectionRequest {
-                        username: username.to_string(),
-                    },
-                ),
+            Self::AddXSelection(x_user_id, tx) => (
+                wire::ClientRequest::AddXSelection { x_user_id },
                 ExternalWaiter::AddXSelection(tx),
             ),
             Self::RemoveXSelection(x_user_id, tx) => (
-                proto::request::Request::RemoveXUserSelectionRequest(
-                    proto::RemoveXUserSelectionRequest {
-                        x_user_id: x_user_id.to_string(),
-                    },
-                ),
+                wire::ClientRequest::RemoveXSelection { x_user_id },
                 ExternalWaiter::RemoveXSelection(tx),
             ),
-            Self::GetXPosts(tx) => (
-                proto::request::Request::GetXPostsRequest(proto::GetXPostsRequest {}),
+            Self::GetXPosts(x_user_id, limit, tx) => (
+                wire::ClientRequest::GetXPosts { x_user_id, limit },
                 ExternalWaiter::GetXPosts(tx),
             ),
         };
-        let bytes = encode_request(id, req);
-        (bytes, waiter)
+        let bytes = encode_client_request(id, req, buf)?;
+        Ok((bytes, waiter))
     }
 
     pub(crate) fn fail(self, failure: RpcFailure) {
-        let (_, waiter) = self.into_wire_and_waiter(1);
+        let waiter = match self {
+            Self::GetWalletSelections(chain, tx) => ExternalWaiter::GetWalletSelections(chain, tx),
+            Self::AddWalletSelection(chain, _, tx) => ExternalWaiter::AddWalletSelection(chain, tx),
+            Self::RemoveWalletSelection(chain, _, tx) => {
+                ExternalWaiter::RemoveWalletSelection(chain, tx)
+            }
+            Self::SearchXUsers(_, tx) => ExternalWaiter::SearchXUsers(tx),
+            Self::GetXSelections(tx) => ExternalWaiter::GetXSelections(tx),
+            Self::AddXSelection(_, tx) => ExternalWaiter::AddXSelection(tx),
+            Self::RemoveXSelection(_, tx) => ExternalWaiter::RemoveXSelection(tx),
+            Self::GetXPosts(_, _, tx) => ExternalWaiter::GetXPosts(tx),
+        };
         waiter.fail(failure);
     }
 }
 
 pub(crate) enum ExternalWaiter {
-    GetCryptocurrencyEtf(oneshot::Sender<Result<CryptocurrencyEtf, KytrixError>>),
-    GetFinancialIndices(oneshot::Sender<Result<FinancialIndicesCatalog, KytrixError>>),
-    GetFinancialCalendar(oneshot::Sender<Result<FinancialCalendar, KytrixError>>),
-    GetFearAndGreed(oneshot::Sender<Result<FearAndGreedIndex, KytrixError>>),
-    GetPentagonPizza(oneshot::Sender<Result<PentagonPizzaIndex, KytrixError>>),
     GetWalletSelections(
         WalletChain,
-        oneshot::Sender<Result<WalletSelectionsPage, KytrixError>>,
+        oneshot::Sender<Result<Vec<WalletSelection>, KytrixError>>,
     ),
     AddWalletSelection(
         WalletChain,
-        oneshot::Sender<MutationOutcome<WalletSelection>>,
+        oneshot::Sender<MutationOutcome<Vec<WalletSelection>>>,
     ),
-    RemoveWalletSelection(WalletChain, oneshot::Sender<MutationOutcome<()>>),
+    RemoveWalletSelection(
+        WalletChain,
+        oneshot::Sender<MutationOutcome<Vec<WalletSelection>>>,
+    ),
     SearchXUsers(oneshot::Sender<Result<Vec<XUserProfile>, KytrixError>>),
-    GetXSelections(oneshot::Sender<Result<XSelectionsPage, KytrixError>>),
-    AddXSelection(oneshot::Sender<MutationOutcome<XSelection>>),
-    RemoveXSelection(oneshot::Sender<MutationOutcome<()>>),
+    GetXSelections(oneshot::Sender<Result<Vec<XSelection>, KytrixError>>),
+    AddXSelection(oneshot::Sender<MutationOutcome<Vec<XSelection>>>),
+    RemoveXSelection(oneshot::Sender<MutationOutcome<Vec<XSelection>>>),
     GetXPosts(oneshot::Sender<Result<XPostsBatch, KytrixError>>),
 }
 
 impl ExternalWaiter {
     pub(crate) fn fail(self, failure: RpcFailure) {
         match self {
-            Self::GetCryptocurrencyEtf(tx) => {
-                let _ = tx.send(Err(failure.into_kytrix_error()));
-            }
-            Self::GetFinancialIndices(tx) => {
-                let _ = tx.send(Err(failure.into_kytrix_error()));
-            }
-            Self::GetFinancialCalendar(tx) => {
-                let _ = tx.send(Err(failure.into_kytrix_error()));
-            }
-            Self::GetFearAndGreed(tx) => {
-                let _ = tx.send(Err(failure.into_kytrix_error()));
-            }
-            Self::GetPentagonPizza(tx) => {
-                let _ = tx.send(Err(failure.into_kytrix_error()));
-            }
             Self::GetWalletSelections(_, tx) => {
                 let _ = tx.send(Err(failure.into_kytrix_error()));
             }
@@ -349,113 +291,63 @@ impl ExternalWaiter {
         }
     }
 
-    pub(crate) fn resolve(self, payload: proto::response::Response) {
-        if let proto::response::Response::Error(err) = payload {
-            self.fail(decode_error_code(err.code));
-            return;
-        }
+    pub(crate) fn resolve(self, result: Result<wire::ResponsePayload, wire::ErrorCode>) {
+        let payload = match result {
+            Ok(payload) => payload,
+            Err(code) => {
+                self.fail(decode_error_code(code));
+                return;
+            }
+        };
         match (self, payload) {
             (
-                Self::GetCryptocurrencyEtf(tx),
-                proto::response::Response::GetCryptocurrencyEtfResponse(resp),
+                Self::GetWalletSelections(expected_chain, tx),
+                wire::ResponsePayload::WalletSelections(items),
             ) => {
-                let _ = tx.send(decode_cryptocurrency_etf(resp));
+                let _ = tx.send(decode_wallet_selections(expected_chain, items));
             }
             (
-                Self::GetFinancialIndices(tx),
-                proto::response::Response::GetFinancialIndicesResponse(resp),
+                Self::AddWalletSelection(expected_chain, tx),
+                wire::ResponsePayload::WalletSelections(items),
             ) => {
-                let _ = tx.send(decode_financial_indices(resp));
-            }
-            (
-                Self::GetFinancialCalendar(tx),
-                proto::response::Response::GetFinancialCalendar(resp),
-            ) => {
-                let _ = tx.send(decode_financial_calendar(resp));
-            }
-            (
-                Self::GetFearAndGreed(tx),
-                proto::response::Response::GetCoinMarketCapFearAndGreedIndex(resp),
-            ) => {
-                let _ = tx.send(decode_fear_and_greed(resp));
-            }
-            (
-                Self::GetPentagonPizza(tx),
-                proto::response::Response::GetPentagonPizzaIndex(resp),
-            ) => {
-                let _ = tx.send(decode_pentagon_pizza(resp));
-            }
-            (
-                Self::GetWalletSelections(WalletChain::Ethereum, tx),
-                proto::response::Response::GetEthereumWalletSelectionsResponse(resp),
-            ) => {
-                let _ = tx.send(decode_eth_wallet_selections(resp));
-            }
-            (
-                Self::GetWalletSelections(WalletChain::Solana, tx),
-                proto::response::Response::GetSolanaWalletSelectionsResponse(resp),
-            ) => {
-                let _ = tx.send(decode_sol_wallet_selections(resp));
-            }
-            (
-                Self::AddWalletSelection(WalletChain::Ethereum, tx),
-                proto::response::Response::AddEthereumWalletSelectionResponse(resp),
-            ) => {
-                let out = match decode_eth_wallet_selection(resp) {
-                    Ok(sel) => MutationOutcome::Confirmed(sel),
+                let out = match decode_wallet_selections(expected_chain, items) {
+                    Ok(sels) => MutationOutcome::Confirmed(sels),
                     Err(_) => MutationOutcome::Unknown(MutationUnknown::Protocol),
                 };
                 let _ = tx.send(out);
             }
             (
-                Self::AddWalletSelection(WalletChain::Solana, tx),
-                proto::response::Response::AddSolanaWalletSelectionResponse(resp),
+                Self::RemoveWalletSelection(expected_chain, tx),
+                wire::ResponsePayload::WalletSelections(items),
             ) => {
-                let out = match decode_sol_wallet_selection(resp) {
-                    Ok(sel) => MutationOutcome::Confirmed(sel),
+                let out = match decode_wallet_selections(expected_chain, items) {
+                    Ok(sels) => MutationOutcome::Confirmed(sels),
                     Err(_) => MutationOutcome::Unknown(MutationUnknown::Protocol),
                 };
                 let _ = tx.send(out);
             }
-            (
-                Self::RemoveWalletSelection(WalletChain::Ethereum, tx),
-                proto::response::Response::RemoveEthereumWalletSelectionResponse(_),
-            ) => {
-                let _ = tx.send(MutationOutcome::Confirmed(()));
+            (Self::SearchXUsers(tx), wire::ResponsePayload::XUsers(profiles)) => {
+                let _ = tx.send(decode_x_user_profiles(profiles));
             }
-            (
-                Self::RemoveWalletSelection(WalletChain::Solana, tx),
-                proto::response::Response::RemoveSolanaWalletSelectionResponse(_),
-            ) => {
-                let _ = tx.send(MutationOutcome::Confirmed(()));
+            (Self::GetXSelections(tx), wire::ResponsePayload::XSelections(selections)) => {
+                let _ = tx.send(decode_x_selections(selections));
             }
-            (Self::SearchXUsers(tx), proto::response::Response::SearchXUserResponse(resp)) => {
-                let _ = tx.send(decode_x_search_users(resp));
-            }
-            (
-                Self::GetXSelections(tx),
-                proto::response::Response::GetXUserSelectionsResponse(resp),
-            ) => {
-                let _ = tx.send(decode_x_selections(resp));
-            }
-            (
-                Self::AddXSelection(tx),
-                proto::response::Response::AddXUserSelectionResponse(resp),
-            ) => {
-                let out = match decode_x_selection(resp) {
-                    Ok(sel) => MutationOutcome::Confirmed(sel),
+            (Self::AddXSelection(tx), wire::ResponsePayload::XSelections(selections)) => {
+                let out = match decode_x_selections(selections) {
+                    Ok(sels) => MutationOutcome::Confirmed(sels),
                     Err(_) => MutationOutcome::Unknown(MutationUnknown::Protocol),
                 };
                 let _ = tx.send(out);
             }
-            (
-                Self::RemoveXSelection(tx),
-                proto::response::Response::RemoveXUserSelectionResponse(_),
-            ) => {
-                let _ = tx.send(MutationOutcome::Confirmed(()));
+            (Self::RemoveXSelection(tx), wire::ResponsePayload::XSelections(selections)) => {
+                let out = match decode_x_selections(selections) {
+                    Ok(sels) => MutationOutcome::Confirmed(sels),
+                    Err(_) => MutationOutcome::Unknown(MutationUnknown::Protocol),
+                };
+                let _ = tx.send(out);
             }
-            (Self::GetXPosts(tx), proto::response::Response::GetXPostsResponse(resp)) => {
-                let _ = tx.send(decode_x_posts(resp));
+            (Self::GetXPosts(tx), wire::ResponsePayload::XPosts(batch)) => {
+                let _ = tx.send(decode_x_posts_batch(batch));
             }
             (waiter, _) => {
                 waiter.fail(RpcFailure::Unknown(MutationUnknown::Protocol));
@@ -464,12 +356,17 @@ impl ExternalWaiter {
     }
 }
 
-pub(crate) fn encode_set_subscriptions(id: u32, topics: &[SubscriptionTopic]) -> Bytes {
-    encode_request(
+pub(crate) fn encode_set_subscriptions(
+    id: u32,
+    topics: &[SubscriptionTopic],
+    buf: &mut bitcode::Buffer,
+) -> Result<Bytes, KytrixError> {
+    encode_client_request(
         id,
-        proto::request::Request::SetSubscriptionsRequest(proto::SetSubscriptionsRequest {
+        wire::ClientRequest::SetSubscriptions {
             topics: topics.iter().map(encode_topic).collect(),
-        }),
+        },
+        buf,
     )
 }
 
@@ -477,50 +374,56 @@ pub(crate) fn encode_reauthenticate(
     id: u32,
     access_token: &Zeroizing<String>,
     dpop_proof: String,
-) -> Bytes {
-    encode_request(
+    buf: &mut bitcode::Buffer,
+) -> Result<Bytes, KytrixError> {
+    encode_client_request(
         id,
-        proto::request::Request::ReauthenticateRequest(proto::ReauthenticateRequest {
+        wire::ClientRequest::Reauthenticate {
             access_token: access_token.as_str().to_owned(),
             dpop_proof,
-        }),
+        },
+        buf,
     )
 }
 
 pub(crate) fn decode_set_subscriptions_response(
-    payload: proto::response::Response,
-) -> Result<Vec<SubscriptionTopic>, KytrixError> {
-    match payload {
-        proto::response::Response::Error(err) => {
-            Err(decode_error_code(err.code).into_kytrix_error())
-        }
-        proto::response::Response::SetSubscriptionsResponse(resp) => {
-            let mut topics = Vec::with_capacity(resp.topics.len());
-            for topic in resp.topics {
-                topics.push(decode_topic(topic)?);
+    result: Result<wire::ResponsePayload, wire::ErrorCode>,
+) -> Result<DecodedSubscriptionsAck, KytrixError> {
+    match result {
+        Err(code) => Err(decode_error_code(code).into_kytrix_error()),
+        Ok(wire::ResponsePayload::SubscriptionsAck { accepted, rejected }) => {
+            let mut decoded_accepted = Vec::with_capacity(accepted.len());
+            for topic in accepted {
+                decoded_accepted.push(decode_topic(topic)?);
             }
-            Ok(topics)
+            let mut decoded_rejected = Vec::with_capacity(rejected.len());
+            for item in rejected {
+                decoded_rejected.push((decode_topic(item.topic)?, decode_topic_error(item.error)));
+            }
+            Ok(DecodedSubscriptionsAck {
+                accepted: decoded_accepted,
+                rejected: decoded_rejected,
+            })
         }
-        _ => Err(protocol_err("unexpected set subscriptions response")),
+        Ok(_) => Err(protocol_err("unexpected set subscriptions response")),
     }
 }
 
 pub(crate) fn decode_reauthenticate_response(
-    payload: proto::response::Response,
+    result: Result<wire::ResponsePayload, wire::ErrorCode>,
 ) -> Result<(), KytrixError> {
-    match payload {
-        proto::response::Response::Error(err) => {
-            Err(decode_error_code(err.code).into_kytrix_error())
-        }
-        proto::response::Response::ReauthenticateResponse(_) => Ok(()),
-        _ => Err(protocol_err("unexpected reauthenticate response")),
+    match result {
+        Err(code) => Err(decode_error_code(code).into_kytrix_error()),
+        Ok(wire::ResponsePayload::Ack) => Ok(()),
+        Ok(_) => Err(protocol_err("unexpected reauthenticate response")),
     }
 }
 
-fn encode_request(id: u32, request: proto::request::Request) -> Bytes {
-    let envelope = proto::Request {
-        id,
-        request: Some(request),
-    };
-    Bytes::from(envelope.encode_to_vec())
+pub(crate) fn encode_client_request(
+    id: u32,
+    request: wire::ClientRequest,
+    buf: &mut bitcode::Buffer,
+) -> Result<Bytes, KytrixError> {
+    let frame = wire::ClientFrame { id, request };
+    encode_client_frame_into(&frame, buf).map_err(|_| protocol_err("client frame encode failed"))
 }

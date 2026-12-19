@@ -12,55 +12,65 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     domains::{
-        CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar, FinancialIndexTick,
-        FinancialIndicesCatalog, NewsItem, PentagonPizzaIndex, ShippingArea, ShippingUpdate,
-        WalletChain, WalletSelection, WalletSelectionsPage, WalletTransfer, XPostsBatch,
-        XSelection, XSelectionStatus, XSelectionsPage, XStreamEvent, XUserProfile,
+        CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote,
+        MarketIndicesCatalog, NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate,
+        WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection,
+        XSelectionStatus, XUserProfile, compare_wallet_selections,
     },
     error::{KytrixError, MutationOutcome},
     ports::{KytrixAuthService, KytrixDataSource, LoginCompletion, MediaStore},
     session::{
-        AccountIdentity, AuthSessionState, LoginFlowStarted, PlanCode, SessionEntitlements,
-        WalletKind,
+        AccountIdentity, AuthSessionState, LinkedIdentity, LoginFlowStarted, OAuthProvider,
+        PlanCode, SessionEntitlements,
     },
 };
 
 pub struct InMemoryKytrixState {
     pub portal_url: SmolStr,
-    pub etf: Result<CryptocurrencyEtf, KytrixError>,
-    pub indices: Result<FinancialIndicesCatalog, KytrixError>,
-    pub calendar: Result<FinancialCalendar, KytrixError>,
-    pub fear_and_greed: Result<FearAndGreedIndex, KytrixError>,
-    pub pizza: Result<PentagonPizzaIndex, KytrixError>,
-    pub eth_selections: Result<WalletSelectionsPage, KytrixError>,
-    pub sol_selections: Result<WalletSelectionsPage, KytrixError>,
-    pub x_selections: Result<XSelectionsPage, KytrixError>,
+    pub etf: Result<Option<CryptoEtfSnapshot>, KytrixError>,
+    pub market_indices_catalog: Result<Option<MarketIndicesCatalog>, KytrixError>,
+    pub calendar: Result<Option<EconomicCalendarSnapshot>, KytrixError>,
+    pub fear_and_greed: Result<Option<FearAndGreedSnapshot>, KytrixError>,
+    pub pizza: Result<Option<PentagonPizzaIndexSnapshot>, KytrixError>,
+    pub eth_selections: Result<Vec<WalletSelection>, KytrixError>,
+    pub sol_selections: Result<Vec<WalletSelection>, KytrixError>,
+    pub x_selections: Result<Vec<XSelection>, KytrixError>,
     pub x_search: Result<Vec<XUserProfile>, KytrixError>,
     pub x_posts: Result<XPostsBatch, KytrixError>,
     pub media: AHashMap<SmolStr, Bytes>,
-    pub news_producers: Vec<StreamProducer<NewsItem>>,
-    pub index_producers: Vec<StreamProducer<FinancialIndexTick>>,
+    pub etf_producers: Vec<StreamProducer<CryptoEtfSnapshot>>,
+    pub market_indices_catalog_producers: Vec<StreamProducer<MarketIndicesCatalog>>,
+    pub calendar_producers: Vec<StreamProducer<EconomicCalendarSnapshot>>,
+    pub fear_and_greed_producers: Vec<StreamProducer<FearAndGreedSnapshot>>,
+    pub pizza_producers: Vec<StreamProducer<PentagonPizzaIndexSnapshot>>,
+    pub news_producers: Vec<StreamProducer<NewsEvent>>,
+    pub index_producers: Vec<StreamProducer<MarketIndexQuote>>,
     pub shipping_producers: Vec<StreamProducer<ShippingUpdate>>,
     pub eth_producers: Vec<StreamProducer<WalletTransfer>>,
     pub sol_producers: Vec<StreamProducer<WalletTransfer>>,
-    pub x_producers: Vec<StreamProducer<XStreamEvent>>,
+    pub x_producers: Vec<StreamProducer<XFeedEvent>>,
 }
 
 impl Default for InMemoryKytrixState {
     fn default() -> Self {
         Self {
             portal_url: SmolStr::new_static("https://account.kytrix.xyz"),
-            etf: Ok(CryptocurrencyEtf::default()),
-            indices: Ok(FinancialIndicesCatalog::default()),
-            calendar: Ok(FinancialCalendar::default()),
-            fear_and_greed: Ok(FearAndGreedIndex::default()),
-            pizza: Ok(PentagonPizzaIndex::default()),
-            eth_selections: Ok(WalletSelectionsPage::default()),
-            sol_selections: Ok(WalletSelectionsPage::default()),
-            x_selections: Ok(XSelectionsPage::default()),
+            etf: Ok(None),
+            market_indices_catalog: Ok(None),
+            calendar: Ok(None),
+            fear_and_greed: Ok(None),
+            pizza: Ok(None),
+            eth_selections: Ok(Vec::new()),
+            sol_selections: Ok(Vec::new()),
+            x_selections: Ok(Vec::new()),
             x_search: Ok(Vec::new()),
             x_posts: Ok(XPostsBatch::default()),
             media: AHashMap::new(),
+            etf_producers: Vec::new(),
+            market_indices_catalog_producers: Vec::new(),
+            calendar_producers: Vec::new(),
+            fear_and_greed_producers: Vec::new(),
+            pizza_producers: Vec::new(),
             news_producers: Vec::new(),
             index_producers: Vec::new(),
             shipping_producers: Vec::new(),
@@ -124,9 +134,12 @@ impl KytrixAuthService for InMemoryKytrixHub {
         let url = SmolStr::new(format!("{}/login", self.portal_url));
         let identity = AccountIdentity {
             user_id: SmolStr::new_static("00000000-0000-0000-0000-000000000001"),
-            wallet_kind: WalletKind::Ethereum,
-            wallet_address: SmolStr::new_static("0x0000000000000000000000000000000000000001"),
+            display_name: SmolStr::new_static("Kytrix Test User"),
             plan: PlanCode::Pro,
+            identities: vec![LinkedIdentity {
+                provider: OAuthProvider::Google,
+                display_handle: Some(SmolStr::new_static("user@example.com")),
+            }],
         };
         let tx = self.session_tx.clone();
         Box::pin(async move {
@@ -148,7 +161,7 @@ impl KytrixAuthService for InMemoryKytrixHub {
     }
 
     fn dashboard_handoff_url(&self) -> BoxFuture<'_, Result<SmolStr, KytrixError>> {
-        let url = SmolStr::new(format!("{}/dashboard#test", self.portal_url));
+        let url = SmolStr::new(format!("{}/account#test", self.portal_url));
         Box::pin(async move { Ok(url) })
     }
 
@@ -156,6 +169,19 @@ impl KytrixAuthService for InMemoryKytrixHub {
         let _ = self.session_tx.send_replace(AuthSessionState::SignedOut);
         Box::pin(async { Ok(()) })
     }
+}
+
+fn subscribe_snapshot_stream<T: Clone>(
+    slot: &Result<Option<T>, KytrixError>,
+    producers: &mut Vec<StreamProducer<T>>,
+) -> Result<DataStream<T>, KytrixError> {
+    let initial = slot.as_ref().map_err(Clone::clone)?;
+    let (prod, stream) = data_stream_channel(64);
+    if let Some(snapshot) = initial {
+        let _ = prod.try_push(snapshot.clone());
+    }
+    producers.push(prod);
+    Ok(stream)
 }
 
 impl KytrixDataSource for InMemoryKytrixHub {
@@ -167,43 +193,80 @@ impl KytrixDataSource for InMemoryKytrixHub {
         self.entitlements_tx.subscribe()
     }
 
-    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>> {
-        let res = self.state.read().etf.clone();
-        Box::pin(async move { res })
-    }
-
-    fn fetch_financial_indices(
+    fn subscribe_crypto_etf(
         &self,
-    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>> {
-        let res = self.state.read().indices.clone();
+    ) -> BoxFuture<'_, Result<DataStream<CryptoEtfSnapshot>, KytrixError>> {
+        let mut st = self.state.write();
+        let InMemoryKytrixState {
+            etf, etf_producers, ..
+        } = &mut *st;
+        let res = subscribe_snapshot_stream(etf, etf_producers);
         Box::pin(async move { res })
     }
 
-    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>> {
-        let res = self.state.read().calendar.clone();
+    fn subscribe_market_indices_catalog(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndicesCatalog>, KytrixError>> {
+        let mut st = self.state.write();
+        let InMemoryKytrixState {
+            market_indices_catalog,
+            market_indices_catalog_producers,
+            ..
+        } = &mut *st;
+        let res =
+            subscribe_snapshot_stream(market_indices_catalog, market_indices_catalog_producers);
         Box::pin(async move { res })
     }
 
-    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>> {
-        let res = self.state.read().fear_and_greed.clone();
+    fn subscribe_economic_calendar(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>> {
+        let mut st = self.state.write();
+        let InMemoryKytrixState {
+            calendar,
+            calendar_producers,
+            ..
+        } = &mut *st;
+        let res = subscribe_snapshot_stream(calendar, calendar_producers);
         Box::pin(async move { res })
     }
 
-    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>> {
-        let res = self.state.read().pizza.clone();
+    fn subscribe_fear_and_greed(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>> {
+        let mut st = self.state.write();
+        let InMemoryKytrixState {
+            fear_and_greed,
+            fear_and_greed_producers,
+            ..
+        } = &mut *st;
+        let res = subscribe_snapshot_stream(fear_and_greed, fear_and_greed_producers);
         Box::pin(async move { res })
     }
 
-    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsItem>, KytrixError>> {
+    fn subscribe_pentagon_pizza_index(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>> {
+        let mut st = self.state.write();
+        let InMemoryKytrixState {
+            pizza,
+            pizza_producers,
+            ..
+        } = &mut *st;
+        let res = subscribe_snapshot_stream(pizza, pizza_producers);
+        Box::pin(async move { res })
+    }
+
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
         let (prod, stream) = data_stream_channel(64);
         self.state.write().news_producers.push(prod);
         Box::pin(async move { Ok(stream) })
     }
 
-    fn subscribe_financial_indices(
+    fn subscribe_market_indices(
         &self,
         _codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>> {
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexQuote>, KytrixError>> {
         let (prod, stream) = data_stream_channel(64);
         self.state.write().index_producers.push(prod);
         Box::pin(async move { Ok(stream) })
@@ -221,7 +284,7 @@ impl KytrixDataSource for InMemoryKytrixHub {
     fn wallet_selections(
         &self,
         chain: WalletChain,
-    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>> {
+    ) -> BoxFuture<'_, Result<Vec<WalletSelection>, KytrixError>> {
         let res = match chain {
             WalletChain::Ethereum => self.state.read().eth_selections.clone(),
             WalletChain::Solana => self.state.read().sol_selections.clone(),
@@ -233,36 +296,47 @@ impl KytrixDataSource for InMemoryKytrixHub {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         let item = WalletSelection {
-            address,
-            created_at: UnixMillis::new(1_700_000_000_000).unwrap_or(UnixMillis::ZERO),
+            address: address.clone(),
+            created_at_ms: UnixMillis::new(1_700_000_000_000).unwrap_or(UnixMillis::ZERO),
         };
         let mut st = self.state.write();
         let target = match chain {
             WalletChain::Ethereum => &mut st.eth_selections,
             WalletChain::Solana => &mut st.sol_selections,
         };
-        if let Ok(page) = target {
-            page.selections.push(item.clone());
-        }
-        Box::pin(async move { MutationOutcome::Confirmed(item) })
+        let outcome = match target {
+            Ok(list) => {
+                if !list.iter().any(|s| s.address == address) {
+                    list.push(item);
+                    list.sort_by(compare_wallet_selections);
+                }
+                list.clone()
+            }
+            Err(_) => vec![item],
+        };
+        Box::pin(async move { MutationOutcome::Confirmed(outcome) })
     }
 
     fn remove_wallet_selection(
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<()>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         let mut st = self.state.write();
         let target = match chain {
             WalletChain::Ethereum => &mut st.eth_selections,
             WalletChain::Solana => &mut st.sol_selections,
         };
-        if let Ok(page) = target {
-            page.selections.retain(|s| s.address != address);
-        }
-        Box::pin(async { MutationOutcome::Confirmed(()) })
+        let outcome = match target {
+            Ok(list) => {
+                list.retain(|s| s.address != address);
+                list.clone()
+            }
+            Err(_) => Vec::new(),
+        };
+        Box::pin(async move { MutationOutcome::Confirmed(outcome) })
     }
 
     fn subscribe_wallet_transfers(
@@ -285,38 +359,66 @@ impl KytrixDataSource for InMemoryKytrixHub {
         Box::pin(async move { res })
     }
 
-    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>> {
+    fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
         let res = self.state.read().x_selections.clone();
         Box::pin(async move { res })
     }
 
-    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>> {
+    fn add_x_selection(&self, x_user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
+        let now = UnixMillis::new(1_700_000_000_000).unwrap_or(UnixMillis::ZERO);
         let item = XSelection {
-            x_user_id: username,
+            x_user_id,
             status: XSelectionStatus::Pending,
-            created_at: UnixMillis::new(1_700_000_000_000).unwrap_or(UnixMillis::ZERO),
-            updated_at: UnixMillis::new(1_700_000_000_000).unwrap_or(UnixMillis::ZERO),
+            created_at_ms: now,
+            updated_at_ms: now,
             profile: None,
         };
-        if let Ok(page) = &mut self.state.write().x_selections {
-            page.selections.push(item.clone());
-        }
-        Box::pin(async move { MutationOutcome::Confirmed(item) })
+        let mut st = self.state.write();
+        let outcome = match &mut st.x_selections {
+            Ok(list) => {
+                if !list.iter().any(|s| s.x_user_id == x_user_id) {
+                    list.push(item);
+                }
+                list.clone()
+            }
+            Err(_) => vec![item],
+        };
+        Box::pin(async move { MutationOutcome::Confirmed(outcome) })
     }
 
-    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>> {
-        if let Ok(page) = &mut self.state.write().x_selections {
-            page.selections.retain(|s| s.x_user_id != x_user_id);
-        }
-        Box::pin(async { MutationOutcome::Confirmed(()) })
+    fn remove_x_selection(
+        &self,
+        x_user_id: u64,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
+        let mut st = self.state.write();
+        let outcome = match &mut st.x_selections {
+            Ok(list) => {
+                list.retain(|s| s.x_user_id != x_user_id);
+                list.clone()
+            }
+            Err(_) => Vec::new(),
+        };
+        Box::pin(async move { MutationOutcome::Confirmed(outcome) })
     }
 
-    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
-        let res = self.state.read().x_posts.clone();
+    fn fetch_x_posts(
+        &self,
+        x_user_id: Option<u64>,
+        limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        let res = self.state.read().x_posts.clone().map(|mut batch| {
+            if let Some(uid) = x_user_id {
+                batch.posts.retain(|p| p.content.x_user_id == uid);
+            }
+            if let Some(lim) = limit {
+                batch.posts.truncate(usize::from(lim));
+            }
+            batch
+        });
         Box::pin(async move { res })
     }
 
-    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>> {
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XFeedEvent>, KytrixError>> {
         let (prod, stream) = data_stream_channel(64);
         self.state.write().x_producers.push(prod);
         Box::pin(async move { Ok(stream) })

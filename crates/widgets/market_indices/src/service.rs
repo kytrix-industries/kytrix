@@ -7,28 +7,26 @@ use smol_str::SmolStr;
 use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::CancellationToken;
 use ui::runtime::types::Dispatcher;
-use widget::async_bridge::{
-    ChannelSender, KeyedRpcRunner, RpcCompletion, StreamScope, WidgetChannel,
-};
+use widget::async_bridge::{ChannelSender, StreamScope, WidgetChannel};
 
 use crate::model::{
     MAX_SELECTED_INDICES, MarketIndexQuote, MarketIndexTopic, MarketIndicesCatalog,
     MarketIndicesError, extract_session_limit, prepare_catalog,
 };
 
+const CATALOG_EVENT_CAPACITY: usize = 16;
 const QUOTE_EVENT_CAPACITY: usize = 32;
 const SESSION_EVENT_CAPACITY: usize = 16;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum ManifestSlot {
-    Reconcile,
-    Selector,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ManifestPayload {
-    pub catalog: MarketIndicesCatalog,
-    pub limit: Option<u32>,
+pub enum CatalogStreamEvent {
+    Connecting,
+    Active,
+    Catalog {
+        catalog: MarketIndicesCatalog,
+        limit: Option<u32>,
+    },
+    Failed(MarketIndicesError),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,13 +39,14 @@ pub enum QuoteStreamEvent {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum StreamSlot {
     Session,
+    Catalog,
     Quotes,
 }
 
 pub struct MarketIndicesService {
     source: Arc<dyn KytrixDataSource>,
-    rpc: KeyedRpcRunner<ManifestSlot, Result<ManifestPayload, MarketIndicesError>>,
     streams: StreamScope<StreamSlot>,
+    catalog_channel: WidgetChannel<CatalogStreamEvent, (), ()>,
     quote_channel: WidgetChannel<QuoteStreamEvent, MarketIndexTopic, MarketIndexQuote>,
     session_channel: WidgetChannel<Option<u32>, (), ()>,
 }
@@ -56,8 +55,8 @@ impl MarketIndicesService {
     pub fn new(source: Arc<dyn KytrixDataSource>, runtime: Handle, dispatcher: Dispatcher) -> Self {
         Self {
             source,
-            rpc: KeyedRpcRunner::new(runtime.clone(), dispatcher.clone()),
             streams: StreamScope::new(runtime),
+            catalog_channel: WidgetChannel::new(CATALOG_EVENT_CAPACITY, dispatcher.clone()),
             quote_channel: WidgetChannel::new(QUOTE_EVENT_CAPACITY, dispatcher.clone()),
             session_channel: WidgetChannel::new(SESSION_EVENT_CAPACITY, dispatcher),
         }
@@ -81,28 +80,24 @@ impl MarketIndicesService {
             });
     }
 
-    pub fn fetch_manifest(&mut self, slot: ManifestSlot) {
+    pub fn start_catalog(&mut self) {
+        self.stop_catalog();
+        let epoch = self.catalog_channel.advance_epoch();
+        let sender = self.catalog_channel.sender_for_epoch(epoch);
         let source = Arc::clone(&self.source);
-        self.rpc.call(slot, move |token| async move {
-            let result = tokio::select! {
-                biased;
-                () = token.cancelled() => return Err(MarketIndicesError::Unavailable),
-                result = source.fetch_financial_indices() => result,
-            };
-            let session_rx = source.subscribe_entitlements();
-            let limit = read_session_limit(&session_rx);
-            let wire = result.map_err(|err| MarketIndicesError::from_service(err, limit))?;
-            let catalog = prepare_catalog(wire)?;
-            let fresh_limit = read_session_limit(&session_rx).or(limit);
-            Ok(ManifestPayload {
-                catalog,
-                limit: fresh_limit,
-            })
-        });
+        self.streams
+            .start_or_replace(StreamSlot::Catalog, move |_epoch, token| async move {
+                run_catalog_stream(source, sender, token).await;
+            });
     }
 
-    pub fn cancel_manifest(&mut self, slot: ManifestSlot) {
-        self.rpc.cancel_slot(&slot);
+    pub fn stop_catalog(&mut self) {
+        self.streams.stop(&StreamSlot::Catalog);
+        let _ = self.catalog_channel.advance_epoch();
+    }
+
+    pub fn is_catalog_active(&mut self) -> bool {
+        self.streams.is_active(&StreamSlot::Catalog)
     }
 
     pub fn start_quotes(&mut self, topics: Arc<[MarketIndexTopic]>) {
@@ -124,17 +119,19 @@ impl MarketIndicesService {
         let _ = self.quote_channel.advance_epoch();
     }
 
+    pub fn is_quotes_active(&mut self) -> bool {
+        self.streams.is_active(&StreamSlot::Quotes)
+    }
+
     pub fn stop_all(&mut self) {
-        self.rpc.cancel_all();
         self.streams.stop_all();
+        let _ = self.catalog_channel.advance_epoch();
         let _ = self.quote_channel.advance_epoch();
         let _ = self.session_channel.advance_epoch();
     }
 
-    pub fn drain_manifest_results(
-        &mut self,
-    ) -> Vec<RpcCompletion<ManifestSlot, Result<ManifestPayload, MarketIndicesError>>> {
-        self.rpc.drain()
+    pub fn drain_catalog_events(&mut self) -> Vec<CatalogStreamEvent> {
+        self.catalog_channel.drain_events()
     }
 
     pub fn drain_quote_events(&mut self) -> Vec<QuoteStreamEvent> {
@@ -189,6 +186,140 @@ async fn run_session_watch(
     }
 }
 
+async fn run_catalog_stream(
+    source: Arc<dyn KytrixDataSource>,
+    sender: ChannelSender<CatalogStreamEvent, (), ()>,
+    token: CancellationToken,
+) {
+    loop {
+        if sender
+            .send_event(CatalogStreamEvent::Connecting)
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        let session_rx = source.subscribe_entitlements();
+        let setup = tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            result = source.subscribe_market_indices_catalog() => result,
+        };
+
+        let mut stream = match setup {
+            Ok(stream) => stream,
+            Err(error) => {
+                let limit = read_session_limit(&session_rx);
+                let _ = sender
+                    .send_event(CatalogStreamEvent::Failed(
+                        MarketIndicesError::from_service(error, limit),
+                    ))
+                    .await;
+                return;
+            }
+        };
+
+        let mut published_active = false;
+        if !handle_catalog_stream_state(stream.state(), &sender, &mut published_active).await {
+            return;
+        }
+
+        loop {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => return,
+                event = stream.recv() => {
+                    match event {
+                        None => {
+                            let reason = match stream.state() {
+                                StreamState::Closed(reason) => reason,
+                                _ => StreamCloseReason::Disconnected,
+                            };
+                            let _ = sender
+                                .send_event(CatalogStreamEvent::Failed(
+                                    MarketIndicesError::from_stream_closed(reason),
+                                ))
+                                .await;
+                            return;
+                        }
+                        Some(StreamEvent::Status(state)) => {
+                            if !handle_catalog_stream_state(
+                                state,
+                                &sender,
+                                &mut published_active,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                        }
+                        Some(StreamEvent::GapDetected) => {
+                            break;
+                        }
+                        Some(StreamEvent::Item(wire)) => {
+                            match prepare_catalog(wire) {
+                                Ok(catalog) => {
+                                    let limit = read_session_limit(&session_rx);
+                                    if sender
+                                        .send_event(CatalogStreamEvent::Catalog { catalog, limit })
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = sender
+                                        .send_event(CatalogStreamEvent::Failed(
+                                            MarketIndicesError::Data(err),
+                                        ))
+                                        .await;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn handle_catalog_stream_state(
+    state: StreamState,
+    sender: &ChannelSender<CatalogStreamEvent, (), ()>,
+    published_active: &mut bool,
+) -> bool {
+    match state {
+        StreamState::Connecting | StreamState::Reconnecting { .. } | StreamState::Resyncing => {
+            if *published_active {
+                *published_active = false;
+                return sender
+                    .send_event(CatalogStreamEvent::Connecting)
+                    .await
+                    .is_ok();
+            }
+            true
+        }
+        StreamState::Live => {
+            if !*published_active {
+                *published_active = true;
+                return sender.send_event(CatalogStreamEvent::Active).await.is_ok();
+            }
+            true
+        }
+        StreamState::Closed(reason) => {
+            let _ = sender
+                .send_event(CatalogStreamEvent::Failed(
+                    MarketIndicesError::from_stream_closed(reason),
+                ))
+                .await;
+            false
+        }
+    }
+}
+
 async fn run_quote_stream(
     source: Arc<dyn KytrixDataSource>,
     topics: Arc<[MarketIndexTopic]>,
@@ -211,7 +342,7 @@ async fn run_quote_stream(
     let setup = tokio::select! {
         biased;
         () = token.cancelled() => return,
-        result = source.subscribe_financial_indices(codes) => result,
+        result = source.subscribe_market_indices(codes) => result,
     };
 
     let mut stream = match setup {
@@ -232,7 +363,7 @@ async fn run_quote_stream(
         AHashMap::with_capacity(topics.len());
     let mut published_active = false;
 
-    if !handle_stream_state(stream.state(), &sender, &mut published_active).await {
+    if !handle_quote_stream_state(stream.state(), &sender, &mut published_active).await {
         return;
     }
 
@@ -243,17 +374,19 @@ async fn run_quote_stream(
             event = stream.recv() => {
                 match event {
                     None => {
+                        let reason = match stream.state() {
+                            StreamState::Closed(reason) => reason,
+                            _ => StreamCloseReason::Disconnected,
+                        };
                         let _ = sender
                             .send_event(QuoteStreamEvent::Failed(
-                                MarketIndicesError::from_stream_closed(
-                                    StreamCloseReason::Disconnected,
-                                ),
+                                MarketIndicesError::from_stream_closed(reason),
                             ))
                             .await;
                         return;
                     }
                     Some(StreamEvent::Status(state)) => {
-                        if !handle_stream_state(state, &sender, &mut published_active).await {
+                        if !handle_quote_stream_state(state, &sender, &mut published_active).await {
                             return;
                         }
                     }
@@ -267,7 +400,9 @@ async fn run_quote_stream(
                         if !membership.contains(&topic) {
                             continue;
                         }
-                        let quote = MarketIndexQuote::from_tick(&tick);
+                        let Some(quote) = MarketIndexQuote::from_wire(&tick) else {
+                            continue;
+                        };
                         match last_quotes.get(&topic) {
                             Some(previous) if previous.timestamp > quote.timestamp => continue,
                             Some(previous) if *previous == quote => continue,
@@ -282,7 +417,7 @@ async fn run_quote_stream(
     }
 }
 
-async fn handle_stream_state(
+async fn handle_quote_stream_state(
     state: StreamState,
     sender: &ChannelSender<QuoteStreamEvent, MarketIndexTopic, MarketIndexQuote>,
     published_active: &mut bool,

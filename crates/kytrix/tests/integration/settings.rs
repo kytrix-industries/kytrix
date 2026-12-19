@@ -12,14 +12,14 @@ use jiff::Timestamp;
 use kytrix::{
     app::services::build_proxy_table,
     settings::{
-        account::{generate_gaze_avatar_svg, rasterize_svg_rgba, shorten_wallet_address},
+        account::{generate_gaze_avatar_svg, rasterize_svg_rgba},
         search::{SettingsPageId, filter_nav_items, page_label},
     },
     updater::controller::{UpdaterPhase, current_platform_key},
 };
 use kytrix_model::session::{
-    AccountIdentity, AuthSessionState, EntitlementFeature, EntitlementValue, PlanCode,
-    SessionEntitlements, WalletKind,
+    AccountIdentity, AuthSessionState, LinkedIdentity, OAuthProvider, PlanCode, PlanFeatures,
+    SessionEntitlements,
 };
 use semver::Version;
 use smol_str::SmolStr;
@@ -159,17 +159,6 @@ fn settings_search_live_theme_proxy_venues_and_account() {
 
     h.shell.services().config.bump_longbridge_credentials();
 
-    let eth_short = shorten_wallet_address(
-        WalletKind::Ethereum,
-        "0x1234567890abcdef1234567890abcdef12345678",
-    );
-    assert_eq!(eth_short.as_str(), "0x12345678...12345678");
-    let sol_short = shorten_wallet_address(
-        WalletKind::Solana,
-        "So11111111111111111111111111111111111111112",
-    );
-    assert_eq!(sol_short.as_str(), "So111111...11111112");
-
     let svg = generate_gaze_avatar_svg("user-42");
     assert!(svg.contains("<svg"));
     let (rw, rh, rgba) = rasterize_svg_rgba(&svg, 64).expect("rasterize avatar");
@@ -179,41 +168,129 @@ fn settings_search_live_theme_proxy_venues_and_account() {
 
     let identity = AccountIdentity {
         user_id: SmolStr::new_static("user-42"),
-        wallet_kind: WalletKind::Ethereum,
-        wallet_address: SmolStr::new_static("0x1234567890abcdef1234567890abcdef12345678"),
+        display_name: SmolStr::new_static("Alice Trader"),
         plan: PlanCode::Pro,
+        identities: vec![
+            LinkedIdentity {
+                provider: OAuthProvider::Google,
+                display_handle: Some(SmolStr::new_static("alice@example.com")),
+            },
+            LinkedIdentity {
+                provider: OAuthProvider::X,
+                display_handle: Some(SmolStr::new_static("@alice_trades")),
+            },
+        ],
     };
     h.kytrix.set_session(AuthSessionState::SignedIn(identity));
-    let mut values = BTreeMap::new();
-    values.insert(SmolStr::new_static("x"), EntitlementValue::Limit(50));
     h.kytrix.set_entitlements(Some(SessionEntitlements {
         revision: 1,
         plan: PlanCode::Pro,
-        values,
-        catalog: vec![EntitlementFeature {
-            key: SmolStr::new_static("x"),
-            display_name_en: SmolStr::new_static("X Accounts"),
-            display_name_zh: SmolStr::new_static("X 账号跟踪"),
-            description: SmolStr::new_static("Tracked X profiles"),
-            unit: SmolStr::new_static("accounts"),
-            min_value: 0,
-            max_value: 100,
-            sort_order: 1,
-        }],
+        features: PlanFeatures {
+            news: true,
+            crypto_etf: true,
+            economic_calendar: true,
+            fear_and_greed: true,
+            pentagon_pizza_index: true,
+            shipping_chokepoints: true,
+            market_indices: 25,
+            ethereum_wallet: 10,
+            solana_wallet: 10,
+            x_feed: 50,
+        },
         next_change_at: None,
     }));
     h.shell.settings_modal_mut().open(SettingsPageId::Account);
     h.step_ms(16.0);
     assert_eq!(h.shell.host().account.current().as_deref(), Some("user-42"));
-    assert_eq!(
-        h.shell
-            .services()
-            .config
-            .current()
-            .account
-            .as_ref()
-            .map(|a| a.user_id.as_str()),
-        Some("user-42")
+    {
+        let cfg = h.shell.services().config.current();
+        let meta = cfg.account.as_ref().expect("cached account meta");
+        assert_eq!(meta.user_id.as_str(), "user-42");
+        assert_eq!(meta.display_name.as_str(), "Alice Trader");
+        assert_eq!(meta.plan.as_str(), "pro");
+        assert_eq!(meta.identities.len(), 2);
+    }
+
+    let modal_id = h.shell.settings_modal().active_modal_node().expect("modal");
+    let initial_texts: Vec<SmolStr> = h
+        .collect_subtree_texts(modal_id)
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect();
+    assert!(initial_texts.iter().any(|t| t == "Alice Trader"));
+    assert!(initial_texts.iter().any(|t| t == "Pro"));
+    assert!(
+        initial_texts
+            .iter()
+            .any(|t| t == "Google: alice@example.com")
+    );
+    assert!(initial_texts.iter().any(|t| t == "X: @alice_trades"));
+    assert!(
+        initial_texts
+            .iter()
+            .any(|t| t == &tr_zh.text("shell.settings.linked_accounts"))
+    );
+    assert!(
+        initial_texts
+            .iter()
+            .any(|t| t == &tr_zh.text("shell.settings.features.x_feed.name"))
+    );
+    assert!(initial_texts.iter().any(|t| t == "50"));
+
+    h.kytrix
+        .set_session(AuthSessionState::SignedIn(AccountIdentity {
+            user_id: SmolStr::new_static("user-42"),
+            display_name: SmolStr::new_static("Alice Pro"),
+            plan: PlanCode::Pro,
+            identities: vec![
+                LinkedIdentity {
+                    provider: OAuthProvider::Google,
+                    display_handle: Some(SmolStr::new_static("alice@example.com")),
+                },
+                LinkedIdentity {
+                    provider: OAuthProvider::GitHub,
+                    display_handle: Some(SmolStr::new_static("alice-gh")),
+                },
+            ],
+        }));
+    h.step_ms(16.0);
+    assert_eq!(h.shell.settings_modal().active_modal_node(), Some(modal_id));
+    {
+        let cfg = h.shell.services().config.current();
+        let meta = cfg.account.as_ref().expect("updated account meta");
+        assert_eq!(meta.display_name.as_str(), "Alice Pro");
+        assert_eq!(meta.identities.len(), 2);
+        assert_eq!(meta.identities[1].provider.as_str(), "github");
+        assert_eq!(
+            meta.identities[1].display_handle.as_deref(),
+            Some("alice-gh")
+        );
+    }
+    let updated_texts: Vec<SmolStr> = h
+        .collect_subtree_texts(modal_id)
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect();
+    assert!(updated_texts.iter().any(|t| t == "Alice Pro"));
+    assert!(updated_texts.iter().any(|t| t == "GitHub: alice-gh"));
+
+    h.kytrix
+        .set_session(AuthSessionState::SignedIn(AccountIdentity {
+            user_id: SmolStr::new_static("user-42"),
+            display_name: SmolStr::new_static("Alice Pro"),
+            plan: PlanCode::Free,
+            identities: Vec::new(),
+        }));
+    h.step_ms(16.0);
+    let empty_id_texts: Vec<SmolStr> = h
+        .collect_subtree_texts(modal_id)
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect();
+    assert!(
+        empty_id_texts
+            .iter()
+            .any(|t| t == &tr_zh.text("shell.settings.no_linked_accounts"))
     );
 
     h.kytrix.set_session(AuthSessionState::SignedOut);

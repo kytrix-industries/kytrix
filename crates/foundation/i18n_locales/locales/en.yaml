@@ -186,15 +186,25 @@ error:
     account_changed: The Kytrix account session changed
     authentication: 'Kytrix service authentication failed: %{detail}'
     closed: The Kytrix service connector is closed
+    conflict: This entry already exists or conflicts with current state
     connect: 'The Kytrix service connection failed: %{detail}'
     disconnected: The Kytrix service connection disconnected
+    entitlement_required: Your current plan does not include this feature
+    internal: Kytrix service encountered an internal error
+    invalid_argument: A request argument is invalid
     invalid_url: 'The Kytrix service URL is invalid: %{detail}'
+    mutation_unknown: The mutation outcome is unknown
+    not_found: The requested resource was not found
+    protected_account: Protected accounts are not supported
     protocol: 'Kytrix service protocol error: %{detail}'
+    quota_exceeded: Your current account quota is full
+    rate_limit: Rate limit reached. Please try again later
     read: 'Reading from the Kytrix service failed: %{detail}'
     route_changed: The Kytrix service route changed
     server_authentication_unavailable: Authentication is temporarily unavailable
+    server_conflict: The entry already exists or conflicts with current state
     server_entitlement_required: The current account is not entitled to this feature
-    server_index_limit: The selected indices exceed the current limit
+    server_internal: The server encountered an internal error
     server_invalid_argument: A request argument is invalid
     server_invalid_request: The service request is invalid
     server_invalid_topic: The requested data topic is invalid
@@ -206,10 +216,13 @@ error:
     server_quota_exceeded: The current account quota is full
     server_rate_limit: The request rate limit was reached
     server_timeout: The server operation timed out
+    server_unauthorized: Authentication is required or has expired
     server_unspecified: The Kytrix service returned an unspecified error
     server_upstream_unavailable: The upstream service is unavailable
     slow_subscriber: The Kytrix service subscriber fell behind
     timeout: The Kytrix service operation timed out
+    unauthorized: Authentication is required or has expired
+    upstream_unavailable: The upstream service is temporarily unavailable
     write: 'Writing to the Kytrix service failed: %{detail}'
   listing_identifier:
     ambiguous: A native identifier names several listings on route %{route}
@@ -671,10 +684,12 @@ widget:
     hint: Select a widget from the gallery to populate this pane.
     title: Empty Pane
   economic_calendar:
+    actual: Actual
     all: ALL
     country: Country
     day_label: '%{weekday}, %{month} %{day}, %{year}'
     filter_choice: '%{filter}: %{value}'
+    forecast: Forecast
     importance: Importance
     importance_level:
       high: High
@@ -696,6 +711,7 @@ widget:
       october: October
       september: September
     name: Name
+    previous: Previous
     refresh: Refresh
     reset: Reset
     weekday:
@@ -1364,9 +1380,6 @@ widget_gallery:
   title: Widget Gallery
 window:
   account:
-    authorization_complete: Authorization complete
-    authorization_complete_message: <p align="center">Authorized wallet %{kind} %{wallet}</p>
-    authorized_wallet: Authorized wallet
     awaiting_authorization: <p align="center">Finish signing in and authorizing in your browser. Choosing “Cancel sign-in” gives up this attempt.</p>
     cancel_sign_in: Cancel sign-in
     copy_wallet_address: Copy wallet address
@@ -1705,8 +1718,46 @@ shell:
     account_card_signed_out: Sign in to Kytrix
     account_card_signed_out_sub: Unlock cloud intelligence & entitlements
     entitlements_title: Active Entitlements
-    copy_address: Copy address
-    copied: Copied
+    linked_accounts: Linked accounts
+    no_linked_accounts: No linked accounts
+    oauth_providers:
+      discord: Discord
+      github: GitHub
+      google: Google
+      microsoft: Microsoft
+      telegram: Telegram
+      x: X
+    features:
+      crypto_etf:
+        desc: Daily net flows for BTC, ETH, SOL, and HYPE spot ETFs
+        name: Crypto ETF Flows
+      economic_calendar:
+        desc: Global macro economic releases and forecasts
+        name: Economic Calendar
+      ethereum_wallet:
+        desc: Maximum monitored Ethereum wallet addresses
+        name: Ethereum Wallet
+      fear_and_greed:
+        desc: Crypto market sentiment index and historical extremes
+        name: Fear & Greed Index
+      market_indices:
+        desc: Maximum simultaneous market index subscriptions
+        name: Market Indices
+      news:
+        desc: Real-time financial and crypto news wire
+        name: News
+      pentagon_pizza_index:
+        desc: Geopolitical readiness activity indicator
+        name: Pentagon Pizza Index
+      shipping_chokepoints:
+        desc: Live AIS vessel tracking across strategic maritime chokepoints
+        name: Shipping Chokepoints
+      solana_wallet:
+        desc: Maximum monitored Solana wallet addresses
+        name: Solana Wallet
+      x_feed:
+        desc: Maximum monitored X accounts
+        name: X Feed
     sign_in_browser: Sign in with browser
     cancel_sign_in: Cancel sign-in
     sign_in_waiting: Finish signing in and authorizing in your browser.

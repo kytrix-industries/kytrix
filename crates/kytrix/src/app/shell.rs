@@ -8,13 +8,10 @@ use std::{
     time::Duration,
 };
 
-use config::{
-    hub::VenuesSnapshot,
-    schema::{AccountMeta, AccountWalletKind, AppConfig},
-};
+use config::{hub::VenuesSnapshot, schema::AppConfig};
 use data_core::download::DownloadTask;
 use i18n::{locale::Locale, translate::Translate};
-use kytrix_model::session::{AuthSessionState, SessionEntitlements, WalletKind};
+use kytrix_model::session::{AuthSessionState, SessionEntitlements};
 use market_model::{
     error::VenueLoadState,
     venue::{VenueId, VenueMask},
@@ -63,6 +60,7 @@ use crate::{
     },
     selector::{modal::InstrumentSelectorModal, venue_connect::SelectorShellRequest},
     settings::{
+        account::{account_meta_from_identity, generate_gaze_avatar_svg},
         modal::{SettingsContext, SettingsEvent, SettingsModal},
         search::SettingsPageId,
     },
@@ -1151,23 +1149,26 @@ impl ShellApp {
         match auth {
             AuthSessionState::SignedIn(identity) => {
                 self.host.account.set(Some(identity.user_id.clone()));
-                let wallet_kind = match identity.wallet_kind {
-                    WalletKind::Ethereum => AccountWalletKind::Ethereum,
-                    WalletKind::Solana => AccountWalletKind::Solana,
-                };
+                let meta = account_meta_from_identity(identity);
                 let cur = self.services.config.current();
-                let needs_update = cur
+                let user_changed = cur
                     .account
                     .as_ref()
                     .is_none_or(|a| a.user_id != identity.user_id);
+                let needs_avatar = user_changed || cur.avatar.is_none();
+                let needs_update = cur.account.as_ref() != Some(&meta) || needs_avatar;
                 if needs_update {
-                    let meta = AccountMeta {
-                        user_id: identity.user_id.clone(),
-                        wallet_address: identity.wallet_address.clone(),
-                        wallet_kind,
+                    let avatar_opt = if needs_avatar {
+                        let svg = generate_gaze_avatar_svg(identity.user_id.as_str());
+                        (!svg.is_empty()).then_some(svg)
+                    } else {
+                        None
                     };
                     let _ = self.services.config.update(|cfg: &mut AppConfig| {
                         cfg.account = Some(meta);
+                        if needs_avatar {
+                            cfg.avatar = avatar_opt;
+                        }
                         Ok(())
                     });
                 }

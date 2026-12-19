@@ -12,15 +12,15 @@ use data_core::{
 use i18n::locale::Locale;
 use kytrix_model::{
     domains::{
-        CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar, FinancialIndexTick,
-        FinancialIndicesCatalog, NewsItem, PentagonPizzaIndex, ShippingArea, ShippingPosition,
-        ShippingShip, ShippingUpdate, WalletChain, WalletSelection, WalletSelectionsPage,
-        WalletTransfer, XPostsBatch, XSelection, XSelectionsPage, XStreamEvent, XUserProfile,
+        CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote,
+        MarketIndicesCatalog, NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea,
+        ShippingPosition, ShippingShip, ShippingUpdate, WalletChain, WalletSelection,
+        WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     memory::InMemoryKytrixHub,
     ports::KytrixDataSource,
-    session::SessionEntitlements,
+    session::{PlanCode, PlanFeatures, SessionEntitlements},
 };
 use proptest::prelude::*;
 use smol_str::SmolStr;
@@ -55,10 +55,10 @@ use widget_shipping_chokepoints::{
     config::ShippingChokepointsConfig,
     map::build_vessels_mesh,
     model::{
-        ATTRIBUTION_URL, COG_UNAVAILABLE, Camera, ChokepointError, GRID_COLS, GRID_ROWS,
-        HEADING_UNAVAILABLE, HIT_RADIUS_PX, ITU_MID_FLAGS, LAND_TIERS, MAX_ZOOM, MIN_ZOOM,
-        Projection, STALE_AFTER, Vessel, VesselStore, flag_for_mid, format_timestamp, hit_test,
-        land_tier, mercator_bounds, nav_status_of, project, strip_paragraph_markup,
+        ATTRIBUTION_URL, Camera, ChokepointError, GRID_COLS, GRID_ROWS, HIT_RADIUS_PX,
+        ITU_MID_FLAGS, LAND_TIERS, MAX_ZOOM, MIN_ZOOM, Projection, STALE_AFTER, Vessel,
+        VesselDetails, VesselStore, flag_for_mid, format_timestamp, hit_test, land_tier,
+        mercator_bounds, project, strip_paragraph_markup,
     },
     palette::MapPalette,
     scene::{MapScene, SceneError, map_scene},
@@ -113,6 +113,18 @@ impl TestDataSource {
         }
     }
 
+    fn push_entitlement(&self, revision: u64, enabled: bool) {
+        self.hub.set_entitlements(Some(SessionEntitlements {
+            revision,
+            plan: PlanCode::Pro,
+            features: PlanFeatures {
+                shipping_chokepoints: enabled,
+                ..PlanFeatures::default()
+            },
+            next_change_at: None,
+        }));
+    }
+
     fn producer_count(&self) -> usize {
         self.hub.state.read().shipping_producers.len()
     }
@@ -127,37 +139,45 @@ impl KytrixDataSource for TestDataSource {
         self.hub.subscribe_entitlements()
     }
 
-    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>> {
-        self.hub.fetch_cryptocurrency_etf()
-    }
-
-    fn fetch_financial_indices(
+    fn subscribe_crypto_etf(
         &self,
-    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>> {
-        self.hub.fetch_financial_indices()
+    ) -> BoxFuture<'_, Result<DataStream<CryptoEtfSnapshot>, KytrixError>> {
+        self.hub.subscribe_crypto_etf()
     }
 
-    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>> {
-        self.hub.fetch_financial_calendar()
+    fn subscribe_market_indices_catalog(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndicesCatalog>, KytrixError>> {
+        self.hub.subscribe_market_indices_catalog()
     }
 
-    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>> {
-        self.hub.fetch_fear_and_greed()
+    fn subscribe_economic_calendar(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>> {
+        self.hub.subscribe_economic_calendar()
     }
 
-    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>> {
-        self.hub.fetch_pentagon_pizza()
+    fn subscribe_fear_and_greed(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>> {
+        self.hub.subscribe_fear_and_greed()
     }
 
-    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsItem>, KytrixError>> {
+    fn subscribe_pentagon_pizza_index(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>> {
+        self.hub.subscribe_pentagon_pizza_index()
+    }
+
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
         self.hub.subscribe_news()
     }
 
-    fn subscribe_financial_indices(
+    fn subscribe_market_indices(
         &self,
         codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>> {
-        self.hub.subscribe_financial_indices(codes)
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexQuote>, KytrixError>> {
+        self.hub.subscribe_market_indices(codes)
     }
 
     fn subscribe_shipping_chokepoint(
@@ -178,7 +198,7 @@ impl KytrixDataSource for TestDataSource {
     fn wallet_selections(
         &self,
         chain: WalletChain,
-    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>> {
+    ) -> BoxFuture<'_, Result<Vec<WalletSelection>, KytrixError>> {
         self.hub.wallet_selections(chain)
     }
 
@@ -186,7 +206,7 @@ impl KytrixDataSource for TestDataSource {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         self.hub.add_wallet_selection(chain, address)
     }
 
@@ -194,7 +214,7 @@ impl KytrixDataSource for TestDataSource {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<()>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         self.hub.remove_wallet_selection(chain, address)
     }
 
@@ -212,23 +232,30 @@ impl KytrixDataSource for TestDataSource {
         self.hub.search_x_users(query)
     }
 
-    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>> {
+    fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
         self.hub.x_selections()
     }
 
-    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>> {
-        self.hub.add_x_selection(username)
+    fn add_x_selection(&self, x_user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
+        self.hub.add_x_selection(x_user_id)
     }
 
-    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>> {
+    fn remove_x_selection(
+        &self,
+        x_user_id: u64,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
         self.hub.remove_x_selection(x_user_id)
     }
 
-    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
-        self.hub.fetch_x_posts()
+    fn fetch_x_posts(
+        &self,
+        x_user_id: Option<u64>,
+        limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        self.hub.fetch_x_posts(x_user_id, limit)
     }
 
-    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>> {
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XFeedEvent>, KytrixError>> {
         self.hub.subscribe_x()
     }
 }
@@ -251,6 +278,10 @@ impl TestRig {
         self.source.mark_gap_all();
     }
 
+    fn push_entitlement(&self, revision: u64, enabled: bool) {
+        self.source.push_entitlement(revision, enabled);
+    }
+
     fn producer_count(&self) -> usize {
         self.source.producer_count()
     }
@@ -263,55 +294,37 @@ impl TestRig {
 fn make_ship(
     mmsi: u32,
     name: &str,
-    ship_type: u32,
-    flag_mid: u32,
+    ship_type: u8,
+    flag: Option<&str>,
     destination: &str,
 ) -> ShippingShip {
     ShippingShip {
         mmsi,
-        imo: 9_074_729,
-        call_sign: SmolStr::new_static("A8AB2"),
+        imo: Some(9_074_729),
+        callsign: Some(SmolStr::new_static("A8AB2")),
         name: SmolStr::new(name),
-        destination: SmolStr::new(destination),
+        destination: Some(SmolStr::new(destination)),
         ship_type,
-        flag_mid,
-        draught: 92,
-        dim_to_bow: 120,
-        dim_to_stern: 30,
-        dim_to_port: 15,
-        dim_to_starboard: 17,
-        eta_month: 3,
-        eta_day: 14,
-        eta_hour: 9,
-        eta_minute: 5,
-        static_updated_at: unix_ms(STATIC_UPDATED_AT_MS),
+        flag: flag.map(SmolStr::new),
+        length_m: Some(150),
+        width_m: Some(32),
+        static_updated_at_ms: unix_ms(STATIC_UPDATED_AT_MS),
     }
 }
 
-fn make_position(
-    mmsi: u32,
-    lat_deg: f32,
-    lon_deg: f32,
-    sog: u32,
-    cog: u32,
-    heading: u32,
-    nav_status: u32,
-) -> ShippingPosition {
+fn make_position(mmsi: u32, lat_deg: f32, lon_deg: f32, heading: Option<u16>) -> ShippingPosition {
     ShippingPosition {
         mmsi,
-        latitude_microdeg: (lat_deg * 1_000_000.0) as i32,
-        longitude_microdeg: (lon_deg * 1_000_000.0) as i32,
-        sog,
-        cog,
+        lat_microdeg: (lat_deg * 1_000_000.0) as i32,
+        lon_microdeg: (lon_deg * 1_000_000.0) as i32,
         heading,
-        nav_status,
-        last_update: unix_ms(UPDATED_AT_MS),
+        updated_at_ms: unix_ms(UPDATED_AT_MS),
     }
 }
 
 fn make_keyframe(
     epoch: u64,
-    sequence: u64,
+    seq: u64,
     ships: Vec<ShippingShip>,
     positions: Vec<ShippingPosition>,
 ) -> ShippingUpdate {
@@ -319,19 +332,19 @@ fn make_keyframe(
         area: ShippingArea::Hormuz,
         epoch,
         keyframe: true,
-        sequence,
-        base: 0,
+        seq,
+        base_seq: 0,
         ships,
         positions,
         removed: Vec::new(),
-        timestamp: unix_ms(UPDATED_AT_MS),
+        timestamp_ms: unix_ms(UPDATED_AT_MS),
     }
 }
 
 fn make_delta(
     epoch: u64,
-    base: u64,
-    sequence: u64,
+    base_seq: u64,
+    seq: u64,
     ships: Vec<ShippingShip>,
     positions: Vec<ShippingPosition>,
     removed: Vec<u32>,
@@ -340,36 +353,28 @@ fn make_delta(
         area: ShippingArea::Hormuz,
         epoch,
         keyframe: false,
-        sequence,
-        base,
+        seq,
+        base_seq,
         ships,
         positions,
         removed,
-        timestamp: unix_ms(UPDATED_AT_MS + 10_000),
+        timestamp_ms: unix_ms(UPDATED_AT_MS + 10_000),
     }
 }
 
-fn sample_keyframe(epoch: u64, sequence: u64) -> ShippingUpdate {
+fn sample_keyframe(epoch: u64, seq: u64) -> ShippingUpdate {
     make_keyframe(
         epoch,
-        sequence,
+        seq,
         vec![
-            make_ship(636_000_001, "SEA JEWEL", 80, 636, "FUJAIRAH"),
-            make_ship(470_000_002, "GULF CARRIER", 70, 470, "JEBEL ALI"),
-            make_ship(422_000_003, "HORMUZ ANCHOR", 30, 422, "BANDAR ABBAS"),
+            make_ship(636_000_001, "SEA JEWEL", 80, None, "FUJAIRAH"),
+            make_ship(470_000_002, "GULF CARRIER", 70, Some("AE"), "JEBEL ALI"),
+            make_ship(422_000_003, "HORMUZ ANCHOR", 30, None, "BANDAR ABBAS"),
         ],
         vec![
-            make_position(636_000_001, 26.35, 56.25, 123, 456, 87, 1),
-            make_position(470_000_002, 25.55, 55.10, 95, 1800, 180, 0),
-            make_position(
-                422_000_003,
-                26.85,
-                54.60,
-                0,
-                COG_UNAVAILABLE,
-                HEADING_UNAVAILABLE,
-                1,
-            ),
+            make_position(636_000_001, 26.35, 56.25, Some(87)),
+            make_position(470_000_002, 25.55, 55.10, Some(180)),
+            make_position(422_000_003, 26.85, 54.60, None),
         ],
     )
 }
@@ -548,8 +553,6 @@ fn binary_map_model_ships_mid_flags_config_and_geometry_invariants() {
     assert_eq!(flag_for_mid(351), Some("PA"));
     assert_eq!(flag_for_mid(0), None);
     assert_eq!(flag_for_mid(999), None);
-    assert_eq!(nav_status_of(0).map(|s| s.index()), Some(0));
-    assert_eq!(nav_status_of(15), None);
     assert_eq!(STALE_AFTER, Duration::from_secs(300));
     assert_eq!(
         strip_paragraph_markup("<p align=\"center\">Sign in</p>"),
@@ -585,19 +588,22 @@ fn binary_map_model_ships_mid_flags_config_and_geometry_invariants() {
         mmsi: 1,
         ship_type: ShipType::Tanker,
         position: project(56.25, 26.35),
-        sog: 120,
-        cog: 450,
-        heading: 45,
+        heading: Some(45),
+    };
+    let unknown_type = Vessel {
+        mmsi: 3,
+        ship_type: ShipType::Unknown,
+        position: project(56.10, 26.10),
+        heading: Some(45),
     };
     let stationary = Vessel {
         mmsi: 2,
         ship_type: ShipType::Fishing,
         position: project(55.50, 25.80),
-        sog: 0,
-        cog: COG_UNAVAILABLE,
-        heading: HEADING_UNAVAILABLE,
+        heading: None,
     };
     assert!(moving.is_directional());
+    assert!(!unknown_type.is_directional());
     assert!(!stationary.is_directional());
     let moving_mesh = build_vessels_mesh(&[moving], proj, &palette);
     assert_eq!(moving_mesh.indices.len(), 3);
@@ -606,44 +612,64 @@ fn binary_map_model_ships_mid_flags_config_and_geometry_invariants() {
 
     let mut store = VesselStore::new();
     let ship_1 = ShippingShip {
-        mmsi: 1,
-        imo: 100,
-        call_sign: SmolStr::new_static("CALL1"),
+        mmsi: 636_000_001,
+        imo: Some(100),
+        callsign: Some(SmolStr::new_static("CALL1")),
         name: SmolStr::new_static("VESSEL ONE"),
-        destination: SmolStr::new_static("PORT"),
+        destination: Some(SmolStr::new_static("PORT")),
         ship_type: 80,
-        flag_mid: 636,
-        draught: 85,
-        dim_to_bow: 100,
-        dim_to_stern: 50,
-        dim_to_port: 10,
-        dim_to_starboard: 10,
-        eta_month: 5,
-        eta_day: 6,
-        eta_hour: 7,
-        eta_minute: 8,
-        static_updated_at: unix_ms(STATIC_UPDATED_AT_MS),
+        flag: None,
+        length_m: Some(150),
+        width_m: Some(20),
+        static_updated_at_ms: unix_ms(STATIC_UPDATED_AT_MS),
+    };
+    let ship_2 = ShippingShip {
+        mmsi: 470_000_002,
+        imo: None,
+        callsign: None,
+        name: SmolStr::new_static("VESSEL TWO"),
+        destination: None,
+        ship_type: 70,
+        flag: Some(SmolStr::new_static("SG")),
+        length_m: Some(200),
+        width_m: Some(32),
+        static_updated_at_ms: unix_ms(STATIC_UPDATED_AT_MS),
     };
     let pos_1 = ShippingPosition {
-        mmsi: 1,
-        latitude_microdeg: 26_350_000,
-        longitude_microdeg: 56_250_000,
-        sog: 100,
-        cog: 900,
-        heading: 90,
-        nav_status: 0,
-        last_update: unix_ms(UPDATED_AT_MS),
+        mmsi: 636_000_001,
+        lat_microdeg: 26_350_000,
+        lon_microdeg: 56_250_000,
+        heading: Some(90),
+        updated_at_ms: unix_ms(UPDATED_AT_MS),
     };
+    let pos_2 = ShippingPosition {
+        mmsi: 470_000_002,
+        lat_microdeg: 25_550_000,
+        lon_microdeg: 55_100_000,
+        heading: None,
+        updated_at_ms: unix_ms(UPDATED_AT_MS),
+    };
+    let details_mid = VesselDetails::new(636_000_001, Some(&ship_1), &pos_1, UtcOffset::UTC);
+    assert_eq!(details_mid.flag, Some(SmolStr::new_static("LR")));
+    assert_eq!(
+        details_mid.dimensions,
+        Some(SmolStr::new_static("150 × 20 m"))
+    );
+    let details_explicit = VesselDetails::new(470_000_002, Some(&ship_2), &pos_2, UtcOffset::UTC);
+    assert_eq!(details_explicit.flag, Some(SmolStr::new_static("SG")));
+    let details_no_ship = VesselDetails::new(422_000_003, None, &pos_2, UtcOffset::UTC);
+    assert_eq!(details_no_ship.flag, Some(SmolStr::new_static("IR")));
+
     store.apply(&ShippingUpdate {
         area: ShippingArea::Hormuz,
         epoch: 7,
         keyframe: true,
-        sequence: 10,
-        base: 0,
+        seq: 10,
+        base_seq: 0,
         ships: vec![ship_1],
         positions: vec![pos_1],
         removed: Vec::new(),
-        timestamp: unix_ms(UPDATED_AT_MS),
+        timestamp_ms: unix_ms(UPDATED_AT_MS),
     });
     assert!(store.has_state());
     assert!(!store.has_gap());
@@ -653,12 +679,12 @@ fn binary_map_model_ships_mid_flags_config_and_geometry_invariants() {
         area: ShippingArea::Hormuz,
         epoch: 7,
         keyframe: false,
-        sequence: 12,
-        base: 11,
+        seq: 12,
+        base_seq: 11,
         ships: Vec::new(),
         positions: Vec::new(),
         removed: Vec::new(),
-        timestamp: unix_ms(UPDATED_AT_MS + 1000),
+        timestamp_ms: unix_ms(UPDATED_AT_MS + 1000),
     });
     assert!(store.has_gap());
     assert!(store.has_state());
@@ -799,8 +825,14 @@ fn signed_out_sign_in_keyframe_delta_filter_zoom_pan_attribution_and_hover_card(
         1,
         10,
         11,
-        vec![make_ship(351_000_004, "PANAMA EXPRESS", 60, 351, "MUSCAT")],
-        vec![make_position(351_000_004, 24.40, 58.10, 150, 1200, 120, 0)],
+        vec![make_ship(
+            351_000_004,
+            "PANAMA EXPRESS",
+            60,
+            Some("PA"),
+            "MUSCAT",
+        )],
+        vec![make_position(351_000_004, 24.40, 58.10, Some(120))],
         vec![422_000_003],
     ));
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -835,13 +867,8 @@ fn signed_out_sign_in_keyframe_delta_filter_zoom_pan_attribution_and_hover_card(
     assert_contains_text(harness.window(), "A8AB2");
     assert_contains_text(harness.window(), "LR");
     assert_contains_text(harness.window(), "FUJAIRAH");
-    assert_contains_text(harness.window(), "03-14 09:05");
-    assert_contains_text(harness.window(), "9.2 m");
     assert_contains_text(harness.window(), "150 × 32 m");
-    assert_contains_text(harness.window(), "12.3 kn");
-    assert_contains_text(harness.window(), "45.6°");
     assert_contains_text(harness.window(), "87°");
-    assert_contains_text(harness.window(), "At anchor");
     assert_contains_text(harness.window(), "2023-11-14 22:13:20");
     assert_contains_text(harness.window(), "2023-11-14 21:13:20");
     assert_no_visible_text_overlap(harness.window());
@@ -970,12 +997,12 @@ fn sequence_gap_entitlement_view_plans_and_rpc_error_retry_recovery() {
         2,
         20,
         vec![
-            make_ship(636_000_001, "SEA JEWEL", 80, 636, "FUJAIRAH"),
-            make_ship(470_000_002, "GULF CARRIER", 70, 470, "JEBEL ALI"),
+            make_ship(636_000_001, "SEA JEWEL", 80, None, "FUJAIRAH"),
+            make_ship(470_000_002, "GULF CARRIER", 70, Some("AE"), "JEBEL ALI"),
         ],
         vec![
-            make_position(636_000_001, 26.35, 56.25, 123, 456, 87, 1),
-            make_position(470_000_002, 25.55, 55.10, 95, 1800, 180, 0),
+            make_position(636_000_001, 26.35, 56.25, Some(87)),
+            make_position(470_000_002, 25.55, 55.10, Some(180)),
         ],
     );
     wait_for_keyframe_delivery(&mut harness, &rig, &resync_kf, "2");
@@ -1005,6 +1032,19 @@ fn sequence_gap_entitlement_view_plans_and_rpc_error_retry_recovery() {
     });
     assert_contains_text(harness.window(), "Vessel count");
     assert_no_visible_text_overlap(harness.window());
+
+    rig.push_entitlement(2, false);
+    harness.pump_until(Duration::from_secs(5), |h| {
+        h.visible_texts()
+            .iter()
+            .any(|t| t.contains("This account does not include the AIS vessel feed"))
+    });
+    assert_has_a11y_role(harness.window(), accesskit::Role::Button, "View plans");
+    assert_not_contains_text(harness.window(), "Vessel count");
+
+    rig.push_entitlement(3, true);
+    let kf3 = sample_keyframe(4, 1);
+    wait_for_keyframe_delivery(&mut harness, &rig, &kf3, "3");
     assert!(harness.pump_until_idle(60).idle);
 }
 

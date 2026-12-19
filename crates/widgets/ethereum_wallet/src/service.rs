@@ -34,14 +34,8 @@ pub enum SelectionRpcSlot {
 
 pub enum SelectionRpcOutput {
     Fetched(Result<SelectionData, KytrixError>),
-    Added {
-        requested: SmolStr,
-        outcome: MutationOutcome<WalletSelection>,
-    },
-    Deleted {
-        requested: SmolStr,
-        outcome: MutationOutcome<()>,
-    },
+    Added(MutationOutcome<Vec<WalletSelection>>),
+    Deleted(MutationOutcome<Vec<WalletSelection>>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,7 +113,7 @@ impl EthereumWalletService {
                 () = token.cancelled() => return SelectionRpcOutput::Fetched(Err(KytrixError::Closed)),
                 result = source.wallet_selections(WalletChain::Ethereum) => result,
             };
-            SelectionRpcOutput::Fetched(response.map(SelectionData::from_page))
+            SelectionRpcOutput::Fetched(response.map(SelectionData::from_vec))
         });
     }
 
@@ -129,12 +123,9 @@ impl EthereumWalletService {
             let outcome = tokio::select! {
                 biased;
                 () = token.cancelled() => MutationOutcome::Rejected(KytrixError::Closed),
-                outcome = source.add_wallet_selection(WalletChain::Ethereum, address.clone()) => outcome,
+                outcome = source.add_wallet_selection(WalletChain::Ethereum, address) => outcome,
             };
-            SelectionRpcOutput::Added {
-                requested: address,
-                outcome,
-            }
+            SelectionRpcOutput::Added(outcome)
         });
     }
 
@@ -144,12 +135,9 @@ impl EthereumWalletService {
             let outcome = tokio::select! {
                 biased;
                 () = token.cancelled() => MutationOutcome::Rejected(KytrixError::Closed),
-                outcome = source.remove_wallet_selection(WalletChain::Ethereum, address.clone()) => outcome,
+                outcome = source.remove_wallet_selection(WalletChain::Ethereum, address) => outcome,
             };
-            SelectionRpcOutput::Deleted {
-                requested: address,
-                outcome,
-            }
+            SelectionRpcOutput::Deleted(outcome)
         });
     }
 

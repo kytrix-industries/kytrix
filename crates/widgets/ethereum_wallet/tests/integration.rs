@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -14,15 +13,15 @@ use data_core::{
 use i18n::locale::Locale;
 use kytrix_model::{
     domains::{
-        CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar, FinancialIndexTick,
-        FinancialIndicesCatalog, NewsItem, PentagonPizzaIndex, ShippingArea, ShippingUpdate,
-        WalletChain, WalletSelection, WalletSelectionsPage, WalletTransfer, XPostsBatch,
-        XSelection, XSelectionsPage, XStreamEvent, XUserProfile,
+        CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote,
+        MarketIndicesCatalog, NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate,
+        WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection,
+        XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     memory::InMemoryKytrixHub,
     ports::KytrixDataSource,
-    session::{EntitlementValue, PlanCode, SessionEntitlements},
+    session::{PlanCode, PlanFeatures, SessionEntitlements},
 };
 use proptest::prelude::*;
 use smol_str::{SmolStr, format_smolstr};
@@ -56,9 +55,9 @@ use widget::{
 use widget_ethereum_wallet::{
     config::EthereumWalletConfig,
     model::{
-        AddressValidationError, ETHEREUM_WALLET_ENTITLEMENT_KEY, MAX_TRANSFERS, SelectionData,
-        SelectionDataError, TransferDirection, TransferFeed, TransferItem,
-        canonicalize_ethereum_address, explorer_url_for_address, extract_tx_hash, format_time,
+        AddressValidationError, MAX_TRANSFERS, SelectionData, TransferDirection, TransferFeed,
+        TransferItem, canonicalize_ethereum_address, explorer_url_for_address, explorer_url_for_tx,
+        format_time,
     },
     widget::EthereumWalletWidget,
 };
@@ -72,22 +71,19 @@ const SAMPLE_TX_HASH: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 fn wallet_selection(address: &str, created_at: i64) -> WalletSelection {
     WalletSelection {
         address: SmolStr::new(address),
-        created_at: UnixMillis::new(created_at).expect("valid created_at"),
+        created_at_ms: UnixMillis::new(created_at).expect("valid created_at"),
     }
 }
 
 fn entitlements_with_limit(revision: u64, limit: u32) -> SessionEntitlements {
-    let mut values = BTreeMap::new();
-    values.insert(SmolStr::new_static("news"), EntitlementValue::Enabled(true));
-    values.insert(
-        SmolStr::new_static(ETHEREUM_WALLET_ENTITLEMENT_KEY),
-        EntitlementValue::Limit(limit),
-    );
     SessionEntitlements {
         revision,
         plan: PlanCode::Plus,
-        values,
-        catalog: Vec::new(),
+        features: PlanFeatures {
+            news: true,
+            ethereum_wallet: limit,
+            ..PlanFeatures::default()
+        },
         next_change_at: None,
     }
 }
@@ -109,7 +105,7 @@ impl TestSource {
     ) -> Self {
         let hub = InMemoryKytrixHub::new();
         let entitlements_guard = hub.subscribe_entitlements();
-        hub.state.write().eth_selections = Ok(WalletSelectionsPage { selections, limit });
+        hub.state.write().eth_selections = Ok(selections);
         hub.set_entitlements(Some(entitlements_with_limit(1, limit as u32)));
         Self {
             hub,
@@ -132,8 +128,8 @@ impl TestSource {
     fn push_transfer(
         &self,
         event_id: &str,
-        from_address: &str,
-        to_address: &str,
+        tx_hash: &str,
+        addrs: (Option<&str>, Option<&str>),
         amount: &str,
         token_symbol: &str,
         timestamp_secs: i64,
@@ -141,11 +137,12 @@ impl TestSource {
         let transfer = WalletTransfer {
             chain: WalletChain::Ethereum,
             event_id: SmolStr::new(event_id),
-            from_address: SmolStr::new(from_address),
-            to_address: SmolStr::new(to_address),
+            tx_hash: SmolStr::new(tx_hash),
+            from_address: addrs.0.map(SmolStr::new),
+            to_address: addrs.1.map(SmolStr::new),
             amount: SmolStr::new(amount),
             token_symbol: SmolStr::new(token_symbol),
-            timestamp: UnixMillis::from_secs(timestamp_secs).expect("valid ts"),
+            timestamp_ms: UnixMillis::from_secs(timestamp_secs).expect("valid ts"),
         };
         let state = self.hub.state.read();
         for producer in &state.eth_producers {
@@ -180,8 +177,8 @@ impl TestSource {
             .read()
             .eth_selections
             .as_ref()
-            .map(|page| {
-                page.selections
+            .map(|selections| {
+                selections
                     .iter()
                     .map(|sel| sel.address.to_string())
                     .collect()
@@ -199,37 +196,45 @@ impl KytrixDataSource for TestSource {
         self.hub.subscribe_entitlements()
     }
 
-    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>> {
-        self.hub.fetch_cryptocurrency_etf()
-    }
-
-    fn fetch_financial_indices(
+    fn subscribe_crypto_etf(
         &self,
-    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>> {
-        self.hub.fetch_financial_indices()
+    ) -> BoxFuture<'_, Result<DataStream<CryptoEtfSnapshot>, KytrixError>> {
+        self.hub.subscribe_crypto_etf()
     }
 
-    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>> {
-        self.hub.fetch_financial_calendar()
+    fn subscribe_market_indices_catalog(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndicesCatalog>, KytrixError>> {
+        self.hub.subscribe_market_indices_catalog()
     }
 
-    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>> {
-        self.hub.fetch_fear_and_greed()
+    fn subscribe_economic_calendar(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>> {
+        self.hub.subscribe_economic_calendar()
     }
 
-    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>> {
-        self.hub.fetch_pentagon_pizza()
+    fn subscribe_fear_and_greed(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>> {
+        self.hub.subscribe_fear_and_greed()
     }
 
-    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsItem>, KytrixError>> {
+    fn subscribe_pentagon_pizza_index(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>> {
+        self.hub.subscribe_pentagon_pizza_index()
+    }
+
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
         self.hub.subscribe_news()
     }
 
-    fn subscribe_financial_indices(
+    fn subscribe_market_indices(
         &self,
         codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>> {
-        self.hub.subscribe_financial_indices(codes)
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexQuote>, KytrixError>> {
+        self.hub.subscribe_market_indices(codes)
     }
 
     fn subscribe_shipping_chokepoint(
@@ -242,7 +247,7 @@ impl KytrixDataSource for TestSource {
     fn wallet_selections(
         &self,
         chain: WalletChain,
-    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>> {
+    ) -> BoxFuture<'_, Result<Vec<WalletSelection>, KytrixError>> {
         let gate = if chain == WalletChain::Ethereum {
             self.selections_gate
                 .lock()
@@ -274,7 +279,7 @@ impl KytrixDataSource for TestSource {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         if chain == WalletChain::Ethereum
             && let Some(error) = self
                 .eth_error
@@ -291,7 +296,7 @@ impl KytrixDataSource for TestSource {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<()>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         if chain == WalletChain::Ethereum
             && let Some(error) = self
                 .eth_error
@@ -333,23 +338,30 @@ impl KytrixDataSource for TestSource {
         self.hub.search_x_users(query)
     }
 
-    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>> {
+    fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
         self.hub.x_selections()
     }
 
-    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>> {
-        self.hub.add_x_selection(username)
+    fn add_x_selection(&self, x_user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
+        self.hub.add_x_selection(x_user_id)
     }
 
-    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>> {
+    fn remove_x_selection(
+        &self,
+        x_user_id: u64,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
         self.hub.remove_x_selection(x_user_id)
     }
 
-    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
-        self.hub.fetch_x_posts()
+    fn fetch_x_posts(
+        &self,
+        x_user_id: Option<u64>,
+        limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        self.hub.fetch_x_posts(x_user_id, limit)
     }
 
-    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>> {
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XFeedEvent>, KytrixError>> {
         self.hub.subscribe_x()
     }
 }
@@ -367,16 +379,16 @@ impl TestRig {
     fn push_transfer(
         &self,
         event_id: &str,
-        from_address: &str,
-        to_address: &str,
+        tx_hash: &str,
+        addrs: (Option<&str>, Option<&str>),
         amount: &str,
         token_symbol: &str,
         timestamp_secs: i64,
     ) {
         self.source.push_transfer(
             event_id,
-            from_address,
-            to_address,
+            tx_hash,
+            addrs,
             amount,
             token_symbol,
             timestamp_secs,
@@ -541,36 +553,25 @@ fn descriptor_config_canonicalization_feed_and_formatting_invariants() {
         Err(AddressValidationError::InvalidFormat)
     );
 
-    let sel_data = SelectionData::from_page(WalletSelectionsPage {
-        selections: vec![wallet_selection(ADDR_CANON_A, 1)],
-        limit: 2,
-    });
-    assert_eq!(
-        sel_data.with_added(ADDR_CANON_B, wallet_selection(ADDR_CANON_A, 2), 2),
-        Err(SelectionDataError::InconsistentSelections)
-    );
-    let added = sel_data
-        .with_added(ADDR_CANON_B, wallet_selection(ADDR_CANON_B, 2), 2)
-        .expect("valid add");
-    assert_eq!(added.len(), 2);
-    assert_eq!(
-        added.with_added(ADDR_PEER, wallet_selection(ADDR_PEER, 3), 2),
-        Err(SelectionDataError::InconsistentSelections)
-    );
-    let deleted = added.with_deleted(ADDR_CANON_A);
-    assert_eq!(deleted.len(), 1);
-    assert!(deleted.contains(ADDR_CANON_B));
+    let sel_data = SelectionData::from_vec(vec![
+        wallet_selection(ADDR_CANON_B, 2),
+        wallet_selection(ADDR_CANON_A, 1),
+    ]);
+    assert_eq!(sel_data.len(), 2);
+    assert!(sel_data.contains(ADDR_CANON_A));
+    assert!(sel_data.contains(ADDR_CANON_B));
 
     let mut feed = TransferFeed::new();
     for i in 0..55_i64 {
         let inserted = feed.push(WalletTransfer {
             chain: WalletChain::Ethereum,
             event_id: format_smolstr!("ev-{i:03}"),
-            from_address: SmolStr::new_static(ADDR_PEER),
-            to_address: SmolStr::new_static(ADDR_CANON_A),
+            tx_hash: format_smolstr!("{SAMPLE_TX_HASH}"),
+            from_address: Some(SmolStr::new_static(ADDR_PEER)),
+            to_address: Some(SmolStr::new_static(ADDR_CANON_A)),
             amount: format_smolstr!("{i}"),
             token_symbol: SmolStr::new_static("ETH"),
-            timestamp: UnixMillis::new(1_700_000_000_000 + i * 1_000).expect("valid ts"),
+            timestamp_ms: UnixMillis::new(1_700_000_000_000 + i * 1_000).expect("valid ts"),
         });
         assert!(inserted.is_some());
     }
@@ -587,11 +588,12 @@ fn descriptor_config_canonicalization_feed_and_formatting_invariants() {
         feed.push(WalletTransfer {
             chain: WalletChain::Ethereum,
             event_id: SmolStr::new_static("ev-054"),
-            from_address: SmolStr::new_static(ADDR_PEER),
-            to_address: SmolStr::new_static(ADDR_CANON_A),
+            tx_hash: SmolStr::new_static(SAMPLE_TX_HASH),
+            from_address: Some(SmolStr::new_static(ADDR_PEER)),
+            to_address: Some(SmolStr::new_static(ADDR_CANON_A)),
             amount: SmolStr::new_static("999"),
             token_symbol: SmolStr::new_static("ETH"),
-            timestamp: UnixMillis::new(1_800_000_000_000).expect("valid ts"),
+            timestamp_ms: UnixMillis::new(1_800_000_000_000).expect("valid ts"),
         })
         .is_none()
     );
@@ -599,11 +601,12 @@ fn descriptor_config_canonicalization_feed_and_formatting_invariants() {
         feed.push(WalletTransfer {
             chain: WalletChain::Ethereum,
             event_id: SmolStr::new_static("ev-old"),
-            from_address: SmolStr::new_static(ADDR_PEER),
-            to_address: SmolStr::new_static(ADDR_CANON_A),
+            tx_hash: SmolStr::new_static(SAMPLE_TX_HASH),
+            from_address: Some(SmolStr::new_static(ADDR_PEER)),
+            to_address: Some(SmolStr::new_static(ADDR_CANON_A)),
             amount: SmolStr::new_static("1"),
             token_symbol: SmolStr::new_static("ETH"),
-            timestamp: UnixMillis::new(1_000).expect("valid ts"),
+            timestamp_ms: UnixMillis::new(1_000).expect("valid ts"),
         })
         .is_none()
     );
@@ -623,10 +626,9 @@ fn descriptor_config_canonicalization_feed_and_formatting_invariants() {
     assert_eq!(format_time(i64::MAX, UtcOffset::UTC).as_str(), "--");
 
     assert_eq!(
-        extract_tx_hash(&format!("ethereum:{SAMPLE_TX_HASH}:0")),
-        Some(SmolStr::new_static(SAMPLE_TX_HASH))
+        explorer_url_for_tx(SAMPLE_TX_HASH).as_str(),
+        format!("https://etherscan.io/tx/{SAMPLE_TX_HASH}")
     );
-    assert_eq!(extract_tx_hash("ethereum:short:0"), None);
     assert_eq!(
         explorer_url_for_address(ADDR_CANON_A).as_str(),
         format!("https://etherscan.io/address/{ADDR_CANON_A}")
@@ -635,23 +637,29 @@ fn descriptor_config_canonicalization_feed_and_formatting_invariants() {
     let mut monitored = AHashSet::new();
     monitored.insert(SmolStr::new_static(ADDR_CANON_A));
     let incoming = TransferItem {
-        event_id: format_smolstr!("ethereum:{SAMPLE_TX_HASH}:1"),
+        event_id: SmolStr::new_static("evt-1"),
+        tx_hash: SmolStr::new_static(SAMPLE_TX_HASH),
         timestamp: 1_700_000_000_000,
-        from_address: SmolStr::new_static(ADDR_PEER),
-        to_address: SmolStr::new_static(ADDR_CANON_A),
+        from_address: None,
+        to_address: Some(SmolStr::new_static(ADDR_CANON_A)),
         amount: SmolStr::new_static("2.5"),
         token_symbol: SmolStr::new_static("ETH"),
     };
     assert_eq!(incoming.direction(&monitored), TransferDirection::Incoming);
+    assert_eq!(
+        incoming.primary_address(&monitored),
+        Some(&SmolStr::new_static(ADDR_CANON_A))
+    );
     assert_eq!(
         incoming.explorer_url(&monitored).as_str(),
         format!("https://etherscan.io/tx/{SAMPLE_TX_HASH}")
     );
     let outgoing = TransferItem {
         event_id: SmolStr::new_static("evt-2"),
+        tx_hash: SmolStr::default(),
         timestamp: 1_700_000_000_000,
-        from_address: SmolStr::new_static(ADDR_CANON_A),
-        to_address: SmolStr::new_static(ADDR_PEER),
+        from_address: Some(SmolStr::new_static(ADDR_CANON_A)),
+        to_address: None,
         amount: SmolStr::new_static("1.0"),
         token_symbol: SmolStr::new_static("USDC"),
     };
@@ -694,11 +702,12 @@ proptest! {
             let _ = feed.push(WalletTransfer {
                 chain: WalletChain::Ethereum,
                 event_id: format_smolstr!("ev-{idx:03}"),
-                from_address: SmolStr::new_static(ADDR_PEER),
-                to_address: SmolStr::new_static(ADDR_CANON_A),
+                tx_hash: format_smolstr!("0x{idx:064x}"),
+                from_address: Some(SmolStr::new_static(ADDR_PEER)),
+                to_address: Some(SmolStr::new_static(ADDR_CANON_A)),
                 amount: SmolStr::new_static("1.0"),
                 token_symbol: SmolStr::new_static("ETH"),
-                timestamp: UnixMillis::new(*ts).expect("valid ts"),
+                timestamp_ms: UnixMillis::new(*ts).expect("valid ts"),
             });
         }
         prop_assert!(feed.len() <= MAX_TRANSFERS);
@@ -895,51 +904,65 @@ fn live_transfers_newest_first_cap_50_virtual_scroll_and_host_spy_actions() {
 
     for i in 1_i64..=55_i64 {
         let peer = format!("0x{:040x}", 0x1000_0000_u64 + (i as u64) * 7_919);
-        let (from, to, symbol, event_id, amount) = if i == 55 {
+        let (from, to, symbol, event_id, tx_hash, amount) = if i == 55 {
             (
-                ADDR_PEER.to_owned(),
-                ADDR_CANON_A.to_owned(),
+                Some(ADDR_PEER.to_owned()),
+                Some(ADDR_CANON_A.to_owned()),
                 "ETH",
                 format!("ethereum:{SAMPLE_TX_HASH}:55"),
+                SAMPLE_TX_HASH.to_owned(),
                 "1055.5".to_owned(),
+            )
+        } else if i == 54 {
+            (
+                None,
+                Some(ADDR_CANON_A.to_owned()),
+                "USDC",
+                format!("evt-{i:03}"),
+                format!("0x{i:064x}"),
+                "1054.5".to_owned(),
             )
         } else if i == 53 {
             (
-                ADDR_CANON_A.to_owned(),
-                ADDR_CANON_A.to_owned(),
+                Some(ADDR_CANON_A.to_owned()),
+                Some(ADDR_CANON_A.to_owned()),
                 "WETH",
                 format!("evt-{i:03}"),
+                format!("0x{i:064x}"),
                 "1053.5".to_owned(),
             )
         } else if i <= 20 {
             (
-                ADDR_CANON_A.to_owned(),
-                peer,
+                Some(ADDR_CANON_A.to_owned()),
+                Some(peer),
                 "CHAINLINK",
                 format!("evt-{i:03}"),
+                format!("0x{i:064x}"),
                 format!("{}.123456", 1000 + i),
             )
         } else if i % 2 == 0 {
             (
-                ADDR_CANON_A.to_owned(),
-                peer,
+                Some(ADDR_CANON_A.to_owned()),
+                Some(peer),
                 "USDC",
                 format!("evt-{i:03}"),
+                format!("0x{i:064x}"),
                 format!("{}.5", 1000 + i),
             )
         } else {
             (
-                peer,
-                ADDR_CANON_A.to_owned(),
+                Some(peer),
+                Some(ADDR_CANON_A.to_owned()),
                 "ETH",
                 format!("evt-{i:03}"),
+                format!("0x{i:064x}"),
                 format!("{}.5", 1000 + i),
             )
         };
         rig.push_transfer(
             &event_id,
-            &from,
-            &to,
+            &tx_hash,
+            (from.as_deref(), to.as_deref()),
             &amount,
             symbol,
             1_700_000_000 + i * 37,
@@ -961,6 +984,7 @@ fn live_transfers_newest_first_cap_50_virtual_scroll_and_host_spy_actions() {
     assert_contains_text(harness.window(), "ETH");
     assert_contains_text(harness.window(), "USDC");
     assert_contains_text(harness.window(), "WETH");
+    assert_contains_text(harness.window(), "--");
     assert_has_a11y_role(
         harness.window(),
         accesskit::Role::List,
@@ -1165,8 +1189,8 @@ fn rpc_error_and_entitlement_required_recover_on_retry() {
     });
     ent_rig.push_transfer(
         "evt-recovered",
-        ADDR_PEER,
-        ADDR_CANON_A,
+        SAMPLE_TX_HASH,
+        (Some(ADDR_PEER), Some(ADDR_CANON_A)),
         "42.25",
         "ETH",
         1_700_000_000,
@@ -1252,8 +1276,8 @@ fn timezone_locale_reduce_motion_standard_gates_and_warm_cache_restore() {
 
     rig.push_transfer(
         "evt-tz-1",
-        ADDR_PEER,
-        ADDR_CANON_A,
+        SAMPLE_TX_HASH,
+        (Some(ADDR_PEER), Some(ADDR_CANON_A)),
         "7.75",
         "ETH",
         1_700_000_000,
@@ -1300,8 +1324,8 @@ fn timezone_locale_reduce_motion_standard_gates_and_warm_cache_restore() {
     harness.set_reduce_motion(true);
     rig.push_transfer(
         "evt-reduce-motion",
-        ADDR_CANON_A,
-        ADDR_PEER,
+        SAMPLE_TX_HASH,
+        (Some(ADDR_CANON_A), Some(ADDR_PEER)),
         "12.5",
         "USDC",
         1_700_000_060,

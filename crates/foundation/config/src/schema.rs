@@ -54,19 +54,19 @@ impl<'de> Deserialize<'de> for DataTimeZone {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum AccountWalletKind {
-    #[serde(rename = "ethereum")]
-    Ethereum,
-    #[serde(rename = "solana")]
-    Solana,
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LinkedAccountMeta {
+    pub provider: SmolStr,
+    pub display_handle: Option<SmolStr>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AccountMeta {
     pub user_id: SmolStr,
-    pub wallet_address: SmolStr,
-    pub wallet_kind: AccountWalletKind,
+    pub display_name: SmolStr,
+    pub plan: SmolStr,
+    #[serde(default)]
+    pub identities: Vec<LinkedAccountMeta>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

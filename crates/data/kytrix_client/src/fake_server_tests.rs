@@ -22,17 +22,11 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use kytrix_model::session::{PlanCode, WalletKind};
-use kytrix_proto as proto;
+use kytrix_model::session::{LinkedIdentity, OAuthProvider, PlanCode};
 use parking_lot::Mutex;
-use prost::Message as _;
 use serde::Serialize;
 use smol_str::{SmolStr, format_smolstr};
-use tokio::{
-    net::TcpListener,
-    runtime::Handle,
-    sync::{broadcast, watch},
-};
+use tokio::{net::TcpListener, runtime::Handle, sync::broadcast};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use yawc::{
@@ -41,7 +35,13 @@ use yawc::{
     frame::{Frame, OpCode},
 };
 
-use crate::endpoints::KytrixEndpoints;
+use crate::{
+    endpoints::KytrixEndpoints,
+    wire::{
+        codec::{decode_client_frame_with, encode_server_frame_into},
+        schema::{self as wire, WS_SUBPROTOCOL_V1},
+    },
+};
 
 pub struct BytesBody {
     data: Option<Bytes>,
@@ -115,20 +115,18 @@ impl FakeHttpReply {
 
 #[derive(Clone, Debug)]
 pub enum ServerPush {
-    Proto(proto::ServerMessage),
+    Wire(wire::ServerFrame),
     RawBinary(Bytes),
     Text(String),
-    Ping(Bytes),
-    Pong(Bytes),
     Close,
 }
 
 pub enum WsAction {
-    Reply(proto::response::Response),
+    Reply(Result<wire::ResponsePayload, wire::ErrorCode>),
     Ignore,
 }
 
-pub type WsHandler = Arc<dyn Fn(proto::Request) -> WsAction + Send + Sync>;
+pub type WsHandler = Arc<dyn Fn(wire::ClientFrame) -> WsAction + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub struct RecordedHttpRequest {
@@ -139,9 +137,9 @@ pub struct RecordedHttpRequest {
 
 pub struct FakeServerState {
     pub default_user_id: SmolStr,
-    pub default_wallet_kind: WalletKind,
-    pub default_wallet_address: SmolStr,
+    pub default_display_name: SmolStr,
     pub default_plan: PlanCode,
+    pub default_identities: Vec<LinkedIdentity>,
     pub default_expires_in: u64,
     pub token_responses: VecDeque<FakeHttpReply>,
     pub handoff_responses: VecDeque<FakeHttpReply>,
@@ -150,7 +148,8 @@ pub struct FakeServerState {
     pub token_requests: Vec<RecordedHttpRequest>,
     pub handoff_requests: Vec<RecordedHttpRequest>,
     pub ws_reject_connect_count: usize,
-    pub ws_send_session_state_on_connect: Option<proto::SessionState>,
+    pub ws_subprotocols: Vec<Option<String>>,
+    pub ws_send_session_state_on_connect: Option<wire::SessionState>,
     pub ws_handler: Option<WsHandler>,
 }
 
@@ -158,11 +157,12 @@ impl Default for FakeServerState {
     fn default() -> Self {
         Self {
             default_user_id: SmolStr::new_static("11111111-2222-3333-4444-555555555555"),
-            default_wallet_kind: WalletKind::Ethereum,
-            default_wallet_address: SmolStr::new_static(
-                "0x0123456789abcdef0123456789abcdef01234567",
-            ),
+            default_display_name: SmolStr::new_static("Alice"),
             default_plan: PlanCode::Pro,
+            default_identities: vec![LinkedIdentity {
+                provider: OAuthProvider::GitHub,
+                display_handle: Some(SmolStr::new_static("alice")),
+            }],
             default_expires_in: 600,
             token_responses: VecDeque::new(),
             handoff_responses: VecDeque::new(),
@@ -171,6 +171,7 @@ impl Default for FakeServerState {
             token_requests: Vec::new(),
             handoff_requests: Vec::new(),
             ws_reject_connect_count: 0,
+            ws_subprotocols: Vec::new(),
             ws_send_session_state_on_connect: None,
             ws_handler: None,
         }
@@ -185,9 +186,9 @@ struct DefaultTokenPayload<'a> {
     refresh_token: String,
     scope: &'static str,
     kytrix_user_id: &'a str,
-    kytrix_wallet_kind: WalletKind,
-    kytrix_wallet_address: &'a str,
+    kytrix_display_name: &'a str,
     kytrix_plan_code: PlanCode,
+    kytrix_identities: Vec<LinkedIdentity>,
 }
 
 #[derive(Serialize)]
@@ -200,7 +201,6 @@ pub struct FakeKytrixServer {
     ws_addr: SocketAddr,
     state: Arc<Mutex<FakeServerState>>,
     push_tx: broadcast::Sender<ServerPush>,
-    auto_pong_tx: watch::Sender<bool>,
     ws_connections: Arc<AtomicUsize>,
     shutdown: CancellationToken,
 }
@@ -219,7 +219,6 @@ impl FakeKytrixServer {
 
         let state = Arc::new(Mutex::new(FakeServerState::default()));
         let (push_tx, _) = broadcast::channel(128);
-        let (auto_pong_tx, _) = watch::channel(true);
         let ws_connections = Arc::new(AtomicUsize::new(0));
         let token_seq = Arc::new(AtomicU64::new(1));
         let shutdown = CancellationToken::new();
@@ -266,7 +265,6 @@ impl FakeKytrixServer {
         {
             let state = Arc::clone(&state);
             let push_tx = push_tx.clone();
-            let auto_pong_tx = auto_pong_tx.clone();
             let ws_connections = Arc::clone(&ws_connections);
             let shutdown = shutdown.clone();
             let rt = runtime.clone();
@@ -281,7 +279,6 @@ impl FakeKytrixServer {
                             };
                             let state = Arc::clone(&state);
                             let push_tx = push_tx.clone();
-                            let auto_pong_tx = auto_pong_tx.clone();
                             let ws_connections = Arc::clone(&ws_connections);
                             let shutdown = shutdown.clone();
                             let inner_rt = rt.clone();
@@ -293,13 +290,23 @@ impl FakeKytrixServer {
                                         service_fn(move |mut req: Request<Incoming>| {
                                             let state = Arc::clone(&state);
                                             let push_tx = push_tx.clone();
-                                            let auto_pong_tx = auto_pong_tx.clone();
                                             let ws_connections = Arc::clone(&ws_connections);
                                             let shutdown = shutdown.clone();
                                             let inner_rt = inner_rt.clone();
                                             async move {
+                                                let subprotocol = req
+                                                    .headers()
+                                                    .get("sec-websocket-protocol")
+                                                    .and_then(|v| v.to_str().ok())
+                                                    .map(str::to_owned);
+                                                let has_v1 = subprotocol
+                                                    .as_deref()
+                                                    .is_some_and(|raw| {
+                                                        raw.split(',').any(|p| p.trim() == WS_SUBPROTOCOL_V1)
+                                                    });
                                                 let reject = {
                                                     let mut st = state.lock();
+                                                    st.ws_subprotocols.push(subprotocol);
                                                     if st.ws_reject_connect_count > 0 {
                                                         st.ws_reject_connect_count -= 1;
                                                         true
@@ -307,6 +314,14 @@ impl FakeKytrixServer {
                                                         false
                                                     }
                                                 };
+                                                if !has_v1 {
+                                                    return Ok::<_, hyper::Error>(
+                                                        Response::builder()
+                                                            .status(StatusCode::BAD_REQUEST)
+                                                            .body(BytesBody::empty())
+                                                            .expect("valid 400"),
+                                                    );
+                                                }
                                                 if reject {
                                                     return Ok::<_, hyper::Error>(
                                                         Response::builder()
@@ -315,18 +330,20 @@ impl FakeKytrixServer {
                                                             .expect("valid 503"),
                                                     );
                                                 }
-                                                let (resp, fut) = WebSocket::upgrade(&mut req)
+                                                let (mut resp, fut) = WebSocket::upgrade(&mut req)
                                                     .expect("valid ws upgrade");
+                                                resp.headers_mut().insert(
+                                                    HeaderName::from_static("sec-websocket-protocol"),
+                                                    HeaderValue::from_static(WS_SUBPROTOCOL_V1),
+                                                );
                                                 ws_connections.fetch_add(1, Ordering::AcqRel);
                                                 let push_rx = push_tx.subscribe();
-                                                let auto_pong_rx = auto_pong_tx.subscribe();
                                                 inner_rt.spawn(async move {
                                                     if let Ok(ws) = fut.await {
                                                         serve_ws_connection(
                                                             ws,
                                                             state,
                                                             push_rx,
-                                                            auto_pong_rx,
                                                             shutdown,
                                                         )
                                                         .await;
@@ -350,7 +367,6 @@ impl FakeKytrixServer {
             ws_addr,
             state,
             push_tx,
-            auto_pong_tx,
             ws_connections,
             shutdown,
         }
@@ -360,8 +376,8 @@ impl FakeKytrixServer {
         KytrixEndpoints {
             account_origin: Url::parse(&format!("http://{}", self.http_addr))
                 .expect("valid fake account origin"),
-            api_resource: Url::parse(&format!("http://{}/", self.http_addr))
-                .expect("valid fake api resource"),
+            api_origin: Url::parse(&format!("http://{}", self.http_addr))
+                .expect("valid fake api origin"),
             ws_url: Url::parse(&format!("ws://{}/ws", self.ws_addr)).expect("valid fake ws url"),
         }
     }
@@ -378,8 +394,8 @@ impl FakeKytrixServer {
         self.ws_connections.load(Ordering::Acquire)
     }
 
-    pub fn push_server_message(&self, msg: proto::ServerMessage) {
-        let _ = self.push_tx.send(ServerPush::Proto(msg));
+    pub fn push_server_frame(&self, frame: wire::ServerFrame) {
+        let _ = self.push_tx.send(ServerPush::Wire(frame));
     }
 
     pub fn push_raw_binary(&self, bytes: Bytes) {
@@ -388,18 +404,6 @@ impl FakeKytrixServer {
 
     pub fn push_text(&self, text: impl Into<String>) {
         let _ = self.push_tx.send(ServerPush::Text(text.into()));
-    }
-
-    pub fn push_ping(&self, payload: Bytes) {
-        let _ = self.push_tx.send(ServerPush::Ping(payload));
-    }
-
-    pub fn push_pong(&self, payload: Bytes) {
-        let _ = self.push_tx.send(ServerPush::Pong(payload));
-    }
-
-    pub fn set_ws_auto_echo_pong(&self, enabled: bool) {
-        let _ = self.auto_pong_tx.send_replace(enabled);
     }
 
     pub fn close_ws_connections(&self) {
@@ -460,9 +464,9 @@ async fn handle_http(
                     refresh_token: format!("refresh_tok_{seq}"),
                     scope: "realtime",
                     kytrix_user_id: st.default_user_id.as_str(),
-                    kytrix_wallet_kind: st.default_wallet_kind,
-                    kytrix_wallet_address: st.default_wallet_address.as_str(),
+                    kytrix_display_name: st.default_display_name.as_str(),
                     kytrix_plan_code: st.default_plan,
+                    kytrix_identities: st.default_identities.clone(),
                 };
                 let json = serde_json::to_vec(&payload).expect("valid token json");
                 FakeHttpReply::ok_json(json)
@@ -516,31 +520,26 @@ async fn serve_ws_connection(
     ws: yawc::HttpWebSocket,
     state: Arc<Mutex<FakeServerState>>,
     mut push_rx: broadcast::Receiver<ServerPush>,
-    mut auto_pong_rx: watch::Receiver<bool>,
     shutdown: CancellationToken,
 ) {
+    let mut wire_buf = bitcode::Buffer::new();
     let initial_state = state.lock().ws_send_session_state_on_connect.clone();
 
     let mut stream = ws.into_streaming();
     if let Some(ss) = initial_state {
-        let msg = proto::ServerMessage {
-            message: Some(proto::server_message::Message::SessionState(ss)),
-        };
-        let _ = stream.send(Frame::binary(msg.encode_to_vec())).await;
+        let bytes = encode_server_frame_into(&wire::ServerFrame::SessionState(ss), &mut wire_buf);
+        let _ = stream.send(Frame::binary(bytes)).await;
     }
 
     loop {
-        let reading_enabled = *auto_pong_rx.borrow();
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
-            _ = auto_pong_rx.changed() => {
-                let _ = auto_pong_rx.borrow_and_update();
-            }
             pushed = push_rx.recv() => {
                 match pushed {
-                    Ok(ServerPush::Proto(msg)) => {
-                        if stream.send(Frame::binary(msg.encode_to_vec())).await.is_err() {
+                    Ok(ServerPush::Wire(frame)) => {
+                        let bytes = encode_server_frame_into(&frame, &mut wire_buf);
+                        if stream.send(Frame::binary(bytes)).await.is_err() {
                             break;
                         }
                     }
@@ -554,16 +553,6 @@ async fn serve_ws_connection(
                             break;
                         }
                     }
-                    Ok(ServerPush::Ping(payload)) => {
-                        if stream.send(Frame::ping(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(ServerPush::Pong(payload)) => {
-                        if stream.send(Frame::pong(payload)).await.is_err() {
-                            break;
-                        }
-                    }
                     Ok(ServerPush::Close) => {
                         let _ = stream.send(Frame::close(CloseCode::Normal, [])).await;
                         break;
@@ -572,7 +561,7 @@ async fn serve_ws_connection(
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            next = stream.next(), if reading_enabled => {
+            next = stream.next() => {
                 let Some(frame) = next else {
                     break;
                 };
@@ -584,7 +573,7 @@ async fn serve_ws_connection(
                         break;
                     }
                     OpCode::Binary => {
-                        let Ok(req) = proto::Request::decode(frame.into_payload().as_ref()) else {
+                        let Ok(req) = decode_client_frame_with(frame.into_payload().as_ref(), &mut wire_buf) else {
                             break;
                         };
                         let id = req.id;
@@ -594,16 +583,12 @@ async fn serve_ws_connection(
                             None => default_ws_action(req),
                         };
                         match action {
-                            WsAction::Reply(payload) => {
-                                let msg = proto::ServerMessage {
-                                    message: Some(proto::server_message::Message::Response(
-                                        proto::Response {
-                                            id,
-                                            response: Some(payload),
-                                        },
-                                    )),
-                                };
-                                if stream.send(Frame::binary(msg.encode_to_vec())).await.is_err() {
+                            WsAction::Reply(result) => {
+                                let bytes = encode_server_frame_into(
+                                    &wire::ServerFrame::Response { id, result },
+                                    &mut wire_buf,
+                                );
+                                if stream.send(Frame::binary(bytes)).await.is_err() {
                                     break;
                                 }
                             }
@@ -617,265 +602,129 @@ async fn serve_ws_connection(
     }
 }
 
-pub fn default_ws_action(req: proto::Request) -> WsAction {
-    let Some(inner) = req.request else {
-        return WsAction::Reply(proto::response::Response::Error(proto::ErrorResponse {
-            code: proto::ErrorCode::InvalidRequest as i32,
-        }));
-    };
-    let payload = match inner {
-        proto::request::Request::SetSubscriptionsRequest(sub) => {
-            proto::response::Response::SetSubscriptionsResponse(proto::SetSubscriptionsResponse {
-                topics: sub.topics,
+pub fn default_ws_action(req: wire::ClientFrame) -> WsAction {
+    let payload = match req.request {
+        wire::ClientRequest::SetSubscriptions { topics } => {
+            Ok(wire::ResponsePayload::SubscriptionsAck {
+                accepted: topics,
+                rejected: Vec::new(),
             })
         }
-        proto::request::Request::ReauthenticateRequest(_) => {
-            proto::response::Response::ReauthenticateResponse(proto::ReauthenticateResponse {})
-        }
-        proto::request::Request::GetCryptocurrencyEtfRequest(_) => {
-            proto::response::Response::GetCryptocurrencyEtfResponse(
-                proto::GetCryptocurrencyEtfResponse {
-                    cryptocurrency_etf: Some(proto::types::v1::CryptocurrencyEtf {
-                        btc: [(
-                            "2026-01-01".to_owned(),
-                            proto::types::v1::cryptocurrency_etf::Btc {
-                                ibit: "10.5".to_owned(),
-                                ..Default::default()
-                            },
-                        )]
-                        .into_iter()
-                        .collect(),
-                        eth: Default::default(),
-                        sol: Default::default(),
-                        hype: Default::default(),
-                        timestamp: 1_700_000_000_000,
-                    }),
+        wire::ClientRequest::Reauthenticate { .. } => Ok(wire::ResponsePayload::Ack),
+        wire::ClientRequest::ListWalletSelections { chain } => {
+            let addr = match chain {
+                wire::WalletChain::Ethereum => {
+                    "0x0123456789abcdef0123456789abcdef01234567".to_owned()
+                }
+                wire::WalletChain::Solana => {
+                    data_core::address::SolanaAddress::from_bytes([7u8; 32])
+                        .to_base58()
+                        .to_string()
+                }
+            };
+            Ok(wire::ResponsePayload::WalletSelections(vec![
+                wire::WalletSelection {
+                    address: addr,
+                    created_at_ms: 1_700_000_000_000,
                 },
-            )
+            ]))
         }
-        proto::request::Request::GetFinancialIndicesRequest(_) => {
-            proto::response::Response::GetFinancialIndicesResponse(
-                proto::GetFinancialIndicesResponse {
-                    indices: Some(proto::types::v1::FinancialIndices {
-                        categories: vec![proto::types::v1::FinancialIndexCategory {
-                            code: "us".to_owned(),
-                            name: Some(proto::types::v1::FinancialIndexLocalizedName {
-                                en: "US".to_owned(),
-                                zh: "美国".to_owned(),
-                            }),
-                        }],
-                        indices: vec![proto::types::v1::FinancialIndexDefinition {
-                            code: "SPX".to_owned(),
-                            category: "us".to_owned(),
-                            name: Some(proto::types::v1::FinancialIndexLocalizedName {
-                                en: "S&P 500".to_owned(),
-                                zh: "标普500".to_owned(),
-                            }),
-                            request_code: "SPX".to_owned(),
-                        }],
-                    }),
+        wire::ClientRequest::AddWalletSelection { address, .. } => {
+            Ok(wire::ResponsePayload::WalletSelections(vec![
+                wire::WalletSelection {
+                    address,
+                    created_at_ms: 1_700_000_000_000,
                 },
-            )
+            ]))
         }
-        proto::request::Request::GetFinancialCalendarRequest(_) => {
-            proto::response::Response::GetFinancialCalendar(proto::GetFinancialCalendarResponse {
-                financial_calendar: Some(proto::types::v1::FinancialCalendar {
-                    events: vec![proto::types::v1::FinancialCalendarEvent {
-                        year: 2026,
-                        month: 5,
-                        day: 1,
-                        seconds_of_day: Some(45_000),
-                        country_code: "US".to_owned(),
-                        name: "CPI".to_owned(),
-                        importance: proto::types::v1::FinancialCalendarEventImportance::High as i32,
-                        reference: Some("Apr".to_owned()),
-                    }],
-                    timestamp: 1_700_000_000_000,
-                }),
-            })
+        wire::ClientRequest::RemoveWalletSelection { .. } => {
+            Ok(wire::ResponsePayload::WalletSelections(Vec::new()))
         }
-        proto::request::Request::GetCoinMarketCapFearAndGreedIndexRequest(_) => {
-            proto::response::Response::GetCoinMarketCapFearAndGreedIndex(
-                proto::GetCoinMarketCapFearAndGreedIndexResponse {
-                    coin_market_cap_fear_and_greed_index: Some(
-                        proto::types::v1::CoinMarketCapFearAndGreedIndex {
-                            current: 65,
-                            yesterday: Some(
-                                proto::types::v1::CoinMarketCapFearAndGreedIndexPoint {
-                                    date: "2026-04-30".to_owned(),
-                                    score: 60,
-                                },
-                            ),
-                            last_week: None,
-                            last_month: None,
-                            last_year: None,
-                            yearly_high: None,
-                            yearly_low: None,
-                            timestamp: 1_700_000_000_000,
-                        },
-                    ),
-                },
-            )
+        wire::ClientRequest::SearchXUsers { query } => {
+            Ok(wire::ResponsePayload::XUsers(vec![wire::XUserProfile {
+                x_user_id: 1001,
+                username: query,
+                display_name: "Alice".to_owned(),
+                avatar_url: "https://pbs.twimg.com/profile_images/1.jpg".to_owned(),
+                verified: true,
+                revision: 1,
+                description: "bio".to_owned(),
+                followers_count: 100,
+                following_count: 10,
+                protected: false,
+            }]))
         }
-        proto::request::Request::GetPentagonPizzaIndexRequest(_) => {
-            proto::response::Response::GetPentagonPizzaIndex(proto::GetPentagonPizzaIndexResponse {
-                pentagon_pizza_index: Some(proto::types::v1::PentagonPizzaIndex {
-                    defcon_level: 3,
-                    observed_at: 1_700_000_000_000,
-                    timestamp: 1_700_000_001_000,
-                }),
-            })
-        }
-        proto::request::Request::GetEthereumWalletSelectionsRequest(_) => {
-            proto::response::Response::GetEthereumWalletSelectionsResponse(
-                proto::GetEthereumWalletSelectionsResponse {
-                    selections: vec![proto::types::v1::EthereumWalletSelection {
-                        address: "0x0123456789abcdef0123456789abcdef01234567".to_owned(),
-                        created_at: 1_700_000_000_000,
-                    }],
-                    ethereum_wallet_monitor_address_limit: 50,
-                },
-            )
-        }
-        proto::request::Request::AddEthereumWalletSelectionRequest(r) => {
-            proto::response::Response::AddEthereumWalletSelectionResponse(
-                proto::AddEthereumWalletSelectionResponse {
-                    selection: Some(proto::types::v1::EthereumWalletSelection {
-                        address: r.address,
-                        created_at: 1_700_000_000_000,
-                    }),
-                },
-            )
-        }
-        proto::request::Request::RemoveEthereumWalletSelectionRequest(_) => {
-            proto::response::Response::RemoveEthereumWalletSelectionResponse(
-                proto::RemoveEthereumWalletSelectionResponse {},
-            )
-        }
-        proto::request::Request::GetSolanaWalletSelectionsRequest(_) => {
-            proto::response::Response::GetSolanaWalletSelectionsResponse(
-                proto::GetSolanaWalletSelectionsResponse {
-                    selections: vec![proto::types::v1::SolanaWalletSelection {
-                        address: data_core::address::SolanaAddress::from_bytes([7u8; 32])
-                            .to_base58()
-                            .to_string(),
-                        created_at: 1_700_000_000_000,
-                    }],
-                    solana_wallet_monitor_address_limit: 50,
-                },
-            )
-        }
-        proto::request::Request::AddSolanaWalletSelectionRequest(r) => {
-            proto::response::Response::AddSolanaWalletSelectionResponse(
-                proto::AddSolanaWalletSelectionResponse {
-                    selection: Some(proto::types::v1::SolanaWalletSelection {
-                        address: r.address,
-                        created_at: 1_700_000_000_000,
-                    }),
-                },
-            )
-        }
-        proto::request::Request::RemoveSolanaWalletSelectionRequest(_) => {
-            proto::response::Response::RemoveSolanaWalletSelectionResponse(
-                proto::RemoveSolanaWalletSelectionResponse {},
-            )
-        }
-        proto::request::Request::SearchXUserRequest(r) => {
-            proto::response::Response::SearchXUserResponse(proto::SearchXUserResponse {
-                profiles: vec![proto::types::v1::XUserProfile {
-                    x_user_id: "1001".to_owned(),
-                    username: r.query,
+        wire::ClientRequest::ListXSelections => {
+            Ok(wire::ResponsePayload::XSelections(vec![wire::XSelection {
+                x_user_id: 1001,
+                status: wire::XSelectionStatus::Active,
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_001_000,
+                profile: Some(wire::XUserProfile {
+                    x_user_id: 1001,
+                    username: "alice".to_owned(),
                     display_name: "Alice".to_owned(),
-                    avatar_url: "https://pbs.twimg.com/profile_images/1.jpg".to_owned(),
+                    avatar_url: "https://pbs.twimg.com/a.jpg".to_owned(),
                     verified: true,
-                    revision: 1,
-                    description: "bio".to_owned(),
-                    followers_count: 100,
-                    following_count: 10,
+                    revision: 2,
+                    description: "desc".to_owned(),
+                    followers_count: 42,
+                    following_count: 7,
                     protected: false,
-                }],
-            })
-        }
-        proto::request::Request::GetXUserSelectionsRequest(_) => {
-            proto::response::Response::GetXUserSelectionsResponse(
-                proto::GetXUserSelectionsResponse {
-                    selections: vec![proto::types::v1::XUserSelection {
-                        x_user_id: "1001".to_owned(),
-                        selection_status: proto::types::v1::XUserSelectionStatus::Active as i32,
-                        created_at: 1_700_000_000_000,
-                        updated_at: 1_700_000_001_000,
-                        profile: Some(proto::types::v1::XUserProfile {
-                            x_user_id: "1001".to_owned(),
-                            username: "alice".to_owned(),
-                            display_name: "Alice".to_owned(),
-                            avatar_url: "https://pbs.twimg.com/a.jpg".to_owned(),
-                            verified: true,
-                            revision: 2,
-                            description: "desc".to_owned(),
-                            followers_count: 42,
-                            following_count: 7,
-                            protected: false,
-                        }),
-                    }],
-                    x_account_limit: 20,
-                },
-            )
-        }
-        proto::request::Request::AddXUserSelectionRequest(r) => {
-            proto::response::Response::AddXUserSelectionResponse(proto::AddXUserSelectionResponse {
-                selection: Some(proto::types::v1::XUserSelection {
-                    x_user_id: "1001".to_owned(),
-                    selection_status: proto::types::v1::XUserSelectionStatus::Active as i32,
-                    created_at: 1_700_000_000_000,
-                    updated_at: 1_700_000_000_000,
-                    profile: Some(proto::types::v1::XUserProfile {
-                        x_user_id: "1001".to_owned(),
-                        username: r.username,
-                        display_name: "Alice".to_owned(),
-                        avatar_url: String::new(),
-                        verified: false,
-                        revision: 1,
-                        description: String::new(),
-                        followers_count: 0,
-                        following_count: 0,
-                        protected: false,
-                    }),
                 }),
-            })
+            }]))
         }
-        proto::request::Request::RemoveXUserSelectionRequest(_) => {
-            proto::response::Response::RemoveXUserSelectionResponse(
-                proto::RemoveXUserSelectionResponse {},
-            )
+        wire::ClientRequest::AddXSelection { x_user_id } => {
+            Ok(wire::ResponsePayload::XSelections(vec![wire::XSelection {
+                x_user_id,
+                status: wire::XSelectionStatus::Active,
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_000_000,
+                profile: Some(wire::XUserProfile {
+                    x_user_id,
+                    username: "alice".to_owned(),
+                    display_name: "Alice".to_owned(),
+                    avatar_url: String::new(),
+                    verified: false,
+                    revision: 1,
+                    description: String::new(),
+                    followers_count: 0,
+                    following_count: 0,
+                    protected: false,
+                }),
+            }]))
         }
-        proto::request::Request::GetXPostsRequest(_) => {
-            proto::response::Response::GetXPostsResponse(proto::GetXPostsResponse {
-                posts: Some(proto::types::v1::XPosts {
-                    posts: vec![proto::types::v1::XPost {
-                        post_id: "9001".to_owned(),
-                        timestamp: 1_700_000_000,
-                        text_segments: vec![proto::types::v1::XPostTextSegment {
+        wire::ClientRequest::RemoveXSelection { .. } => {
+            Ok(wire::ResponsePayload::XSelections(Vec::new()))
+        }
+        wire::ClientRequest::GetXPosts { .. } => {
+            Ok(wire::ResponsePayload::XPosts(wire::XPostsBatch {
+                posts: vec![wire::XPost {
+                    content: wire::XPostContent {
+                        post_id: 9001,
+                        timestamp_ms: 1_700_000_000_000,
+                        x_user_id: 1001,
+                        text_segments: vec![wire::XTextSegment {
                             text: "hello".to_owned(),
                             url: None,
                         }],
-                        reference: None,
-                        x_user_id: "1001".to_owned(),
                         media: Vec::new(),
-                    }],
-                    profiles: vec![proto::types::v1::XUserProfile {
-                        x_user_id: "1001".to_owned(),
-                        username: "alice".to_owned(),
-                        display_name: "Alice".to_owned(),
-                        avatar_url: String::new(),
-                        verified: true,
-                        revision: 1,
-                        description: String::new(),
-                        followers_count: 10,
-                        following_count: 5,
-                        protected: false,
-                    }],
-                }),
-            })
+                    },
+                    reference: None,
+                }],
+                profiles: vec![wire::XUserProfile {
+                    x_user_id: 1001,
+                    username: "alice".to_owned(),
+                    display_name: "Alice".to_owned(),
+                    avatar_url: String::new(),
+                    verified: true,
+                    revision: 1,
+                    description: String::new(),
+                    followers_count: 10,
+                    following_count: 5,
+                    protected: false,
+                }],
+            }))
         }
     };
     WsAction::Reply(payload)

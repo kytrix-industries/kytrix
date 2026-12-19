@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -13,15 +12,15 @@ use data_core::{
 use i18n::locale::Locale;
 use kytrix_model::{
     domains::{
-        CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar, FinancialIndexTick,
-        FinancialIndicesCatalog, NewsItem, PentagonPizzaIndex, ShippingArea, ShippingUpdate,
-        WalletChain, WalletSelection, WalletSelectionsPage, WalletTransfer, XPostsBatch,
-        XSelection, XSelectionsPage, XStreamEvent, XUserProfile,
+        CryptoEtfSnapshot, EconomicCalendarSnapshot, FearAndGreedSnapshot, MarketIndexQuote,
+        MarketIndicesCatalog, NewsEvent, PentagonPizzaIndexSnapshot, ShippingArea, ShippingUpdate,
+        WalletChain, WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection,
+        XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     memory::InMemoryKytrixHub,
     ports::KytrixDataSource,
-    session::{EntitlementValue, PlanCode, SessionEntitlements},
+    session::{PlanCode, PlanFeatures, SessionEntitlements},
 };
 use proptest::prelude::*;
 use smol_str::{SmolStr, format_smolstr};
@@ -71,21 +70,18 @@ const ADDR_SYSTEM: &str = "11111111111111111111111111111111";
 fn wallet_selection(address: &str, created_at: i64) -> WalletSelection {
     WalletSelection {
         address: SmolStr::new(address),
-        created_at: UnixMillis::new(created_at).expect("valid created_at"),
+        created_at_ms: UnixMillis::new(created_at).expect("valid created_at"),
     }
 }
 
 fn entitlements_with_limit(revision: u64, solana_limit: u32) -> SessionEntitlements {
-    let mut values = BTreeMap::new();
-    values.insert(
-        SmolStr::new_static("solana_wallet_monitoring"),
-        EntitlementValue::Limit(solana_limit),
-    );
     SessionEntitlements {
         revision,
         plan: PlanCode::Pro,
-        values,
-        catalog: Vec::new(),
+        features: PlanFeatures {
+            solana_wallet: solana_limit,
+            ..PlanFeatures::default()
+        },
         next_change_at: None,
     }
 }
@@ -106,7 +102,7 @@ impl TestSource {
     ) -> Self {
         let hub = InMemoryKytrixHub::new();
         let entitlements_guard = hub.subscribe_entitlements();
-        hub.state.write().sol_selections = Ok(WalletSelectionsPage { selections, limit });
+        hub.state.write().sol_selections = Ok(selections);
         hub.set_entitlements(Some(entitlements_with_limit(1, limit as u32)));
         Self {
             hub,
@@ -131,9 +127,7 @@ impl TestSource {
     }
 
     fn set_sol_selections(&self, selections: Vec<WalletSelection>) {
-        let mut st = self.hub.state.write();
-        let limit = st.sol_selections.as_ref().map_or(5, |page| page.limit);
-        st.sol_selections = Ok(WalletSelectionsPage { selections, limit });
+        self.hub.state.write().sol_selections = Ok(selections);
     }
 
     fn current_addresses(&self) -> Vec<String> {
@@ -142,12 +136,7 @@ impl TestSource {
             .read()
             .sol_selections
             .as_ref()
-            .map(|page| {
-                page.selections
-                    .iter()
-                    .map(|s| s.address.to_string())
-                    .collect()
-            })
+            .map(|selections| selections.iter().map(|s| s.address.to_string()).collect())
             .unwrap_or_default()
     }
 
@@ -159,8 +148,8 @@ impl TestSource {
     fn push_transfer(
         &self,
         event_id: &str,
-        from: &str,
-        to: &str,
+        tx_hash: &str,
+        addrs: (Option<&str>, Option<&str>),
         amount: &str,
         token_symbol: &str,
         timestamp_secs: i64,
@@ -168,11 +157,12 @@ impl TestSource {
         let transfer = WalletTransfer {
             chain: WalletChain::Solana,
             event_id: SmolStr::new(event_id),
-            from_address: SmolStr::new(from),
-            to_address: SmolStr::new(to),
+            tx_hash: SmolStr::new(tx_hash),
+            from_address: addrs.0.map(SmolStr::new),
+            to_address: addrs.1.map(SmolStr::new),
             amount: SmolStr::new(amount),
             token_symbol: SmolStr::new(token_symbol),
-            timestamp: UnixMillis::from_secs(timestamp_secs).expect("valid ts"),
+            timestamp_ms: UnixMillis::from_secs(timestamp_secs).expect("valid ts"),
         };
         let state = self.hub.state.read();
         for producer in &state.sol_producers {
@@ -192,37 +182,45 @@ impl KytrixDataSource for TestSource {
         self.hub.subscribe_entitlements()
     }
 
-    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>> {
-        self.hub.fetch_cryptocurrency_etf()
-    }
-
-    fn fetch_financial_indices(
+    fn subscribe_crypto_etf(
         &self,
-    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>> {
-        self.hub.fetch_financial_indices()
+    ) -> BoxFuture<'_, Result<DataStream<CryptoEtfSnapshot>, KytrixError>> {
+        self.hub.subscribe_crypto_etf()
     }
 
-    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>> {
-        self.hub.fetch_financial_calendar()
+    fn subscribe_market_indices_catalog(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndicesCatalog>, KytrixError>> {
+        self.hub.subscribe_market_indices_catalog()
     }
 
-    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>> {
-        self.hub.fetch_fear_and_greed()
+    fn subscribe_economic_calendar(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>> {
+        self.hub.subscribe_economic_calendar()
     }
 
-    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>> {
-        self.hub.fetch_pentagon_pizza()
+    fn subscribe_fear_and_greed(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>> {
+        self.hub.subscribe_fear_and_greed()
     }
 
-    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsItem>, KytrixError>> {
+    fn subscribe_pentagon_pizza_index(
+        &self,
+    ) -> BoxFuture<'_, Result<DataStream<PentagonPizzaIndexSnapshot>, KytrixError>> {
+        self.hub.subscribe_pentagon_pizza_index()
+    }
+
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
         self.hub.subscribe_news()
     }
 
-    fn subscribe_financial_indices(
+    fn subscribe_market_indices(
         &self,
         codes: Vec<SmolStr>,
-    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>> {
-        self.hub.subscribe_financial_indices(codes)
+    ) -> BoxFuture<'_, Result<DataStream<MarketIndexQuote>, KytrixError>> {
+        self.hub.subscribe_market_indices(codes)
     }
 
     fn subscribe_shipping_chokepoint(
@@ -235,7 +233,7 @@ impl KytrixDataSource for TestSource {
     fn wallet_selections(
         &self,
         chain: WalletChain,
-    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>> {
+    ) -> BoxFuture<'_, Result<Vec<WalletSelection>, KytrixError>> {
         if chain == WalletChain::Solana
             && let Some(error) = self
                 .sol_error
@@ -252,7 +250,7 @@ impl KytrixDataSource for TestSource {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         if chain == WalletChain::Solana
             && let Some(error) = self
                 .sol_error
@@ -269,7 +267,7 @@ impl KytrixDataSource for TestSource {
         &self,
         chain: WalletChain,
         address: SmolStr,
-    ) -> BoxFuture<'_, MutationOutcome<()>> {
+    ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
         if chain == WalletChain::Solana
             && let Some(error) = self
                 .sol_error
@@ -311,23 +309,30 @@ impl KytrixDataSource for TestSource {
         self.hub.search_x_users(query)
     }
 
-    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>> {
+    fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
         self.hub.x_selections()
     }
 
-    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>> {
-        self.hub.add_x_selection(username)
+    fn add_x_selection(&self, x_user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
+        self.hub.add_x_selection(x_user_id)
     }
 
-    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>> {
+    fn remove_x_selection(
+        &self,
+        x_user_id: u64,
+    ) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
         self.hub.remove_x_selection(x_user_id)
     }
 
-    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
-        self.hub.fetch_x_posts()
+    fn fetch_x_posts(
+        &self,
+        x_user_id: Option<u64>,
+        limit: Option<u16>,
+    ) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        self.hub.fetch_x_posts(x_user_id, limit)
     }
 
-    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>> {
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XFeedEvent>, KytrixError>> {
         self.hub.subscribe_x()
     }
 }
@@ -361,14 +366,20 @@ impl TestRig {
     fn push_transfer(
         &self,
         event_id: &str,
-        from: &str,
-        to: &str,
+        tx_hash: &str,
+        addrs: (Option<&str>, Option<&str>),
         amount: &str,
         token_symbol: &str,
         timestamp_secs: i64,
     ) {
-        self.source
-            .push_transfer(event_id, from, to, amount, token_symbol, timestamp_secs);
+        self.source.push_transfer(
+            event_id,
+            tx_hash,
+            addrs,
+            amount,
+            token_symbol,
+            timestamp_secs,
+        );
     }
 }
 
@@ -523,11 +534,12 @@ fn descriptor_config_base58_validation_feed_ordering_and_formatting() {
         assert!(feed.push(WalletTransfer {
             chain: WalletChain::Solana,
             event_id: format_smolstr!("tx-{idx:02}"),
-            from_address: SmolStr::new_static(ADDR_1),
-            to_address: SmolStr::new_static(ADDR_2),
+            tx_hash: format_smolstr!("sig-{idx:02}"),
+            from_address: Some(SmolStr::new_static(ADDR_1)),
+            to_address: Some(SmolStr::new_static(ADDR_2)),
             amount: format_smolstr!("{idx}.5"),
             token_symbol: SmolStr::new_static("SOL"),
-            timestamp: UnixMillis::new(idx * 1_000).expect("valid ts"),
+            timestamp_ms: UnixMillis::new(idx * 1_000).expect("valid ts"),
         }));
     }
     assert_eq!(feed.len(), MAX_TRANSFERS);
@@ -536,20 +548,22 @@ fn descriptor_config_base58_validation_feed_ordering_and_formatting() {
     assert!(!feed.push(WalletTransfer {
         chain: WalletChain::Solana,
         event_id: SmolStr::new_static("tx-55"),
-        from_address: SmolStr::new_static(ADDR_1),
-        to_address: SmolStr::new_static(ADDR_2),
+        tx_hash: SmolStr::new_static("sig-55"),
+        from_address: Some(SmolStr::new_static(ADDR_1)),
+        to_address: Some(SmolStr::new_static(ADDR_2)),
         amount: SmolStr::new_static("99"),
         token_symbol: SmolStr::new_static("SOL"),
-        timestamp: UnixMillis::new(999_000).expect("valid ts"),
+        timestamp_ms: UnixMillis::new(999_000).expect("valid ts"),
     }));
     assert!(!feed.push(WalletTransfer {
         chain: WalletChain::Solana,
         event_id: SmolStr::new_static("tx-old"),
-        from_address: SmolStr::new_static(ADDR_1),
-        to_address: SmolStr::new_static(ADDR_2),
+        tx_hash: SmolStr::new_static("sig-old"),
+        from_address: Some(SmolStr::new_static(ADDR_1)),
+        to_address: Some(SmolStr::new_static(ADDR_2)),
         amount: SmolStr::new_static("1"),
         token_symbol: SmolStr::new_static("SOL"),
-        timestamp: UnixMillis::new(1).expect("valid ts"),
+        timestamp_ms: UnixMillis::new(1).expect("valid ts"),
     }));
 
     assert_eq!(
@@ -577,19 +591,27 @@ fn descriptor_config_base58_validation_feed_ordering_and_formatting() {
     let mut monitored = ahash::AHashSet::new();
     monitored.insert(SmolStr::new_static(ADDR_1));
     assert_eq!(
-        TransferDirection::resolve(ADDR_2, ADDR_1, &monitored),
+        TransferDirection::resolve(Some(ADDR_2), Some(ADDR_1), &monitored),
         TransferDirection::Incoming
     );
     assert_eq!(
-        TransferDirection::resolve(ADDR_1, ADDR_2, &monitored),
+        TransferDirection::resolve(None, Some(ADDR_1), &monitored),
+        TransferDirection::Incoming
+    );
+    assert_eq!(
+        TransferDirection::resolve(Some(ADDR_1), Some(ADDR_2), &monitored),
         TransferDirection::Outgoing
     );
     assert_eq!(
-        TransferDirection::resolve(ADDR_1, ADDR_1, &monitored),
+        TransferDirection::resolve(Some(ADDR_1), Some(ADDR_1), &monitored),
         TransferDirection::SelfTransfer
     );
     assert_eq!(
-        TransferDirection::resolve(ADDR_2, ADDR_3, &monitored),
+        TransferDirection::resolve(Some(ADDR_2), Some(ADDR_3), &monitored),
+        TransferDirection::Observed
+    );
+    assert_eq!(
+        TransferDirection::resolve(None, None, &monitored),
         TransferDirection::Observed
     );
 }
@@ -624,16 +646,17 @@ proptest! {
             let _ = feed.push(WalletTransfer {
                 chain: WalletChain::Solana,
                 event_id: format_smolstr!("prop-{idx}"),
-                from_address: SmolStr::new_static(ADDR_1),
-                to_address: SmolStr::new_static(ADDR_2),
+                tx_hash: format_smolstr!("sig-prop-{idx}"),
+                from_address: Some(SmolStr::new_static(ADDR_1)),
+                to_address: Some(SmolStr::new_static(ADDR_2)),
                 amount: SmolStr::new_static("1.0"),
                 token_symbol: SmolStr::new_static("SOL"),
-                timestamp: UnixMillis::new(*ts).expect("valid ts"),
+                timestamp_ms: UnixMillis::new(*ts).expect("valid ts"),
             });
         }
         prop_assert!(feed.len() <= MAX_TRANSFERS);
         for pair in feed.items().windows(2) {
-            prop_assert!(pair[0].timestamp >= pair[1].timestamp);
+            prop_assert!(pair[0].timestamp_ms >= pair[1].timestamp_ms);
         }
     }
 }
@@ -742,7 +765,7 @@ fn signed_out_to_sign_in_manage_dialog_base58_quota_add_and_delete() {
     assert_contains_text(harness.window(), ADDR_2);
     assert_eq!(
         rig.current_addresses(),
-        vec![ADDR_1.to_owned(), ADDR_2.to_owned()]
+        vec![ADDR_2.to_owned(), ADDR_1.to_owned()]
     );
 
     harness.click_a11y(accesskit::Role::TextInput, "Solana address");
@@ -815,17 +838,19 @@ fn live_transfers_cap_50_wheel_scroll_pixels_and_explorer_copy_actions() {
     assert_not_blank(&img_empty);
 
     for idx in 1..=55_i64 {
-        let (from, to, symbol) = if idx % 3 == 0 {
-            (ADDR_1, ADDR_1, "SOL")
+        let (from, to, symbol) = if idx == 54 {
+            (None, Some(ADDR_1), "SOL")
+        } else if idx % 3 == 0 {
+            (Some(ADDR_1), Some(ADDR_1), "SOL")
         } else if idx % 2 == 0 {
-            (ADDR_1, ADDR_3, "USDC")
+            (Some(ADDR_1), Some(ADDR_3), "USDC")
         } else {
-            (ADDR_2, ADDR_1, "SOL")
+            (Some(ADDR_2), Some(ADDR_1), "SOL")
         };
         rig.push_transfer(
+            &format!("evt-{idx:02}"),
             &format!("sig-{idx:02}"),
-            from,
-            to,
+            (from, to),
             &format!("{}.25", 100 + idx),
             symbol,
             1_700_000_000 + idx,
@@ -843,6 +868,7 @@ fn live_transfers_cap_50_wheel_scroll_pixels_and_explorer_copy_actions() {
     assert_contains_text(harness.window(), "SELF");
     assert_contains_text(harness.window(), ADDR_1);
     assert_contains_text(harness.window(), ADDR_2);
+    assert_contains_text(harness.window(), "--");
     assert_has_a11y_role(
         harness.window(),
         accesskit::Role::List,
@@ -902,7 +928,14 @@ fn live_transfers_cap_50_wheel_scroll_pixels_and_explorer_copy_actions() {
     assert_region_changed(&img_populated, &img_scrolled, pane_rect, 0.005);
 
     harness.set_reduce_motion(true);
-    rig.push_transfer("sig-56", ADDR_4, ADDR_1, "99.5", "JUP", 1_700_000_100);
+    rig.push_transfer(
+        "evt-56",
+        "sig-56",
+        (Some(ADDR_4), Some(ADDR_1)),
+        "99.5",
+        "JUP",
+        1_700_000_100,
+    );
     harness.wheel_px(cx, cy, 0.0, -5000.0, Modifiers::empty());
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("99.5 JUP"))
@@ -1012,7 +1045,14 @@ fn rpc_error_entitlement_required_missing_connector_and_retry_recovery() {
     harness.pump_frames(3, 16.6);
     assert_contains_text(harness.window(), "No data");
 
-    rig.push_transfer("sig-recover", ADDR_2, ADDR_1, "7.5", "SOL", 1_700_000_200);
+    rig.push_transfer(
+        "evt-recover",
+        "sig-recover",
+        (Some(ADDR_2), Some(ADDR_1)),
+        "7.5",
+        "SOL",
+        1_700_000_200,
+    );
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("7.5 SOL"))
     });
@@ -1120,7 +1160,14 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
         h.visible_texts().iter().any(|t| t == "No data")
     });
 
-    rig.push_transfer("sig-tz", ADDR_2, ADDR_1, "42.75", "SOL", 1_700_000_000);
+    rig.push_transfer(
+        "evt-tz",
+        "sig-tz",
+        (Some(ADDR_2), Some(ADDR_1)),
+        "42.75",
+        "SOL",
+        1_700_000_000,
+    );
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("42.75 SOL"))
     });
@@ -1199,7 +1246,14 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
         harness.pump_until(Duration::from_secs(5), |h| {
             find_node_by_a11y(h.window(), accesskit::Role::Button, "Retry").is_none()
         });
-        rig.push_transfer("sig-tz", ADDR_2, ADDR_1, "42.75", "SOL", 1_700_000_000);
+        rig.push_transfer(
+            "evt-tz",
+            "sig-tz",
+            (Some(ADDR_2), Some(ADDR_1)),
+            "42.75",
+            "SOL",
+            1_700_000_000,
+        );
         harness.pump_until(Duration::from_secs(5), |h| {
             h.visible_texts().iter().any(|t| t.contains("42.75 SOL"))
         });
