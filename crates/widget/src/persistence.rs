@@ -213,6 +213,21 @@ impl SplitRatio {
     pub const fn get(self) -> f32 {
         self.0 as f32 / 10_000.0
     }
+
+    pub const fn bps(self) -> u16 {
+        self.0
+    }
+
+    pub const fn from_bps_clamped(bps: u16) -> Self {
+        let clamped = if bps < Self::MIN_BPS {
+            Self::MIN_BPS
+        } else if bps > Self::MAX_BPS {
+            Self::MAX_BPS
+        } else {
+            bps
+        };
+        Self(clamped)
+    }
 }
 
 impl Default for SplitRatio {

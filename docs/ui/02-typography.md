@@ -34,12 +34,13 @@ Previously, `mono_ts` coupled `tabular_nums = true` directly to `font_family = "
 
 ---
 
-## 3. Complete 11-Token `TextRole` Scale
+## 3. Complete 12-Token `TextRole` Scale
 
 Every text node in `crates/ui`, `crates/widget`, `crates/widgets/*`, and `crates/kytrix` must resolve its `TextStyle` through `Theme::text_style(role: TextRole, color: Color)` (or `ctx.mount_text(...)` / `TextStyle::from_inherited`; `UiContext::text` is `pub(crate)` inside `crates/ui` and unavailable to upper crates). Direct construction of `TextStyle::default()`, `.with_size(...)`, `.font_size = ...`, or `.font_family = ...` in upper crates is forbidden by `cargo xtask audit`.
 
 | `TextRole` | Size | Weight | `FontFamilyRole` | `tabular_nums` | Line Height | Canonical Usage |
 | --- | --- | --- | --- | --- | --- | --- |
+| `TextRole::DisplayStage` | `32.0px` | `600` (SemiBold) | `Sans` | `true` | `1.15` | Large workspace stage overlay readouts (e.g., sash resize `{N}%`) |
 | `TextRole::DisplayKpi` | `20.0px` | `600` (SemiBold) | `Mono` | `true` | `1.20` | Hero price readout, account equity KPI, primary metric figure |
 | `TextRole::ModalTitle` | `15.0px` | `600` (SemiBold) | `Sans` | `false` | `1.30` | `ModalShell` and `ConfirmDialog` header titles |
 | `TextRole::SectionTitle` | `13.0px` | `600` (SemiBold) | `Sans` | `false` | `1.30` | `SectionCard` headers, settings group titles, popover titles |
@@ -57,7 +58,7 @@ Every text node in `crates/ui`, `crates/widget`, `crates/widgets/*`, and `crates
 ## 4. Strict `UI Sans` vs `Mono` Usage Rules
 
 1. **All UI Controls Use `UI Sans`**: `Button`, `IconButton`, `SegmentedControl`, `Select`, `Combobox`, `DropdownMenu`, `ContextMenu`, `TabBar`, `PaneTabStrip`, `Badge` (non-numeric labels), `Checkbox`, `RadioGroup`, `Switch`, `AlertBanner`, `Toast`, `Tooltip`, and `ModalShell` MUST use `Sans` (`ControlLabel`, `CompactLabel`, `Body`, `Meta`, `PanelTitle`, `SectionTitle`, `ModalTitle`).
-2. **When `Sans` Needs Digit Alignment**: If a `Sans` label displays a counter or percentage inside a button, badge, or status pill where column jitter must be avoided without switching to monospace glyphs, call `.tabular()` on the `Sans` `TextStyle`.
+2. **When `Sans` Needs Digit Alignment**: `TextRole::DisplayStage` provides built-in `32.0px` `Sans` + `tabular_nums = true` for stage-level percentage overlays; for smaller `Sans` labels displaying a counter or percentage inside a button, badge, or status pill where column jitter must be avoided without switching to monospace glyphs, call `.tabular()` on the `Sans` `TextStyle`.
 3. **Strict `Mono` Reservation**: `FontFamilyRole::Mono` (`DisplayKpi`, `Numeric`, `NumericCompact`, `Code`) is reserved **exclusively** for:
    - Orderbook bids/asks/depths
    - Candlestick OHLCV & chart axis readouts

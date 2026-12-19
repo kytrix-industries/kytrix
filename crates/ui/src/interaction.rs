@@ -960,15 +960,19 @@ pub(crate) fn dispatch_window_input(win: &mut Window, input: &InputKind) -> Disp
                     }
                 }
             }
-            let tgt = match (
-                win.interaction().focus.focused(),
-                win.interaction().popups.modal_gate_root(),
-            ) {
-                (f, Some(gate)) => Some(
-                    f.filter(|&n| win.tree().is_same_or_ancestor(gate, n))
+            let capture = win
+                .interaction()
+                .pointer_capture
+                .filter(|&c| win.tree().is_alive(c));
+            let focused = win.interaction().focus.focused();
+            let tgt = match win.interaction().popups.modal_gate_root() {
+                Some(gate) => Some(
+                    capture
+                        .filter(|&n| win.tree().is_same_or_ancestor(gate, n))
+                        .or_else(|| focused.filter(|&n| win.tree().is_same_or_ancestor(gate, n)))
                         .unwrap_or(gate),
                 ),
-                (f, None) => f.or_else(|| Some(win.tree().root())),
+                None => capture.or(focused).or_else(|| Some(win.tree().root())),
             };
             let ev = if state == KeyState::Down {
                 RoutedEvent::KeyDown {

@@ -137,6 +137,7 @@ pub enum TextRole {
     NumericCompact,
     Meta,
     Code,
+    DisplayStage,
 }
 
 default_tokens!(RadiusTokens {
@@ -626,7 +627,7 @@ impl Theme {
         (*self.overlay_surfaces[role as usize]).clone()
     }
     pub fn text_style(&self, role: TextRole, color: Color) -> TextStyle {
-        const SPEC: [(f32, u16, f32, FontFamilyRole, bool); 11] = [
+        const SPEC: [(f32, u16, f32, FontFamilyRole, bool); 12] = [
             (20.0, 600, 1.2, FontFamilyRole::Mono, true),
             (15.0, 600, 1.3, FontFamilyRole::Sans, false),
             (13.0, 600, 1.3, FontFamilyRole::Sans, false),
@@ -638,6 +639,7 @@ impl Theme {
             (11.0, 400, 1.2, FontFamilyRole::Mono, true),
             (11.0, 400, 1.3, FontFamilyRole::Sans, false),
             (12.0, 400, 1.35, FontFamilyRole::Mono, true),
+            (32.0, 600, 1.15, FontFamilyRole::Sans, true),
         ];
         let (sz, w, lh, family_role, tabular) = SPEC[role as usize];
         let mut ts = TextStyle::default()

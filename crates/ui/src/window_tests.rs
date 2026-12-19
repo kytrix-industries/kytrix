@@ -2262,3 +2262,151 @@ fn window_accessors_brand_loader_focus_and_animation_queries() {
     let _ = hw.hit_test(LogicalPoint::new(px(10.0), px(10.0)));
     let _ = hw.last_a11y_update_nodes();
 }
+
+#[test]
+fn window_pointer_capture_routes_key_events_and_respects_modal_gate() {
+    let (mut app, wid) = make_test_window();
+    let w = app.window_mut(wid).expect("win");
+    let root = w.root();
+    let capture_parent = w
+        .create_box(
+            root,
+            LayoutStyle::default().size(px(100.0), px(100.0)),
+            VisualStyle::default(),
+        )
+        .expect("capture_parent");
+    let capture_child = w
+        .create_box(
+            capture_parent,
+            LayoutStyle::default().size(px(20.0), px(20.0)),
+            VisualStyle::default(),
+        )
+        .expect("capture_child");
+    let other_focusable = w
+        .create_box(
+            root,
+            LayoutStyle::default().size(px(20.0), px(20.0)),
+            VisualStyle::default(),
+        )
+        .expect("other_focusable");
+    w.set_focus_policy(other_focusable, FocusPolicy::TabStop);
+
+    let log: Rc<RefCell<Vec<(NodeId, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+    let log_cap = Rc::clone(&log);
+    w.on_event(capture_parent, EventPhase::Bubble, move |ev, _| {
+        match ev.event {
+            RoutedEvent::KeyDown {
+                key: KeyCode::ShiftLeft,
+                ..
+            } => {
+                log_cap.borrow_mut().push((ev.target, true));
+                Propagation::Stop
+            }
+            RoutedEvent::KeyUp {
+                key: KeyCode::ShiftLeft,
+                ..
+            } => {
+                log_cap.borrow_mut().push((ev.target, false));
+                Propagation::Stop
+            }
+            _ => Propagation::Continue,
+        }
+    });
+
+    w.capture_pointer(capture_child);
+    assert!(w.focused_node().is_none());
+    let down = w.handle_input(&InputKind::Key {
+        code: KeyCode::ShiftLeft,
+        state: KeyState::Down,
+        modifiers: Modifiers::SHIFT,
+        repeat: false,
+        text: None,
+    });
+    assert_eq!(down.target, Some(capture_child));
+    assert!(down.handled);
+    assert!(w.focused_node().is_none());
+
+    let up = w.handle_input(&InputKind::Key {
+        code: KeyCode::ShiftLeft,
+        state: KeyState::Up,
+        modifiers: Modifiers::empty(),
+        repeat: false,
+        text: None,
+    });
+    assert_eq!(up.target, Some(capture_child));
+    assert!(up.handled);
+    assert!(w.focused_node().is_none());
+    assert_eq!(
+        *log.borrow(),
+        vec![(capture_child, true), (capture_child, false)]
+    );
+
+    assert!(w.focus_node(other_focusable, true));
+    let with_focus = w.handle_input(&InputKind::Key {
+        code: KeyCode::ShiftLeft,
+        state: KeyState::Down,
+        modifiers: Modifiers::SHIFT,
+        repeat: false,
+        text: None,
+    });
+    assert_eq!(with_focus.target, Some(capture_child));
+    assert_eq!(w.focused_node(), Some(other_focusable));
+
+    let (modal_id, _, modal_panel) = w.open_modal_overlay(
+        false,
+        Color::TRANSPARENT,
+        LayoutStyle::default().size(px(120.0), px(120.0)),
+        VisualStyle::default(),
+        None,
+    );
+    let modal_gate = w
+        .interaction()
+        .popups
+        .modal_gate_root()
+        .expect("modal_gate_root");
+    let gated_outside = w.handle_input(&InputKind::Key {
+        code: KeyCode::ShiftLeft,
+        state: KeyState::Down,
+        modifiers: Modifiers::SHIFT,
+        repeat: false,
+        text: None,
+    });
+    assert_eq!(gated_outside.target, Some(modal_gate));
+
+    let modal_focusable = w
+        .create_box(
+            modal_panel,
+            LayoutStyle::default().size(px(20.0), px(20.0)),
+            VisualStyle::default(),
+        )
+        .expect("modal_focusable");
+    w.set_focus_policy(modal_focusable, FocusPolicy::TabStop);
+    assert!(w.focus_node(modal_focusable, true));
+    let gated_focus = w.handle_input(&InputKind::Key {
+        code: KeyCode::ShiftLeft,
+        state: KeyState::Down,
+        modifiers: Modifiers::SHIFT,
+        repeat: false,
+        text: None,
+    });
+    assert_eq!(gated_focus.target, Some(modal_focusable));
+
+    let modal_capture = w
+        .create_box(
+            modal_panel,
+            LayoutStyle::default().size(px(20.0), px(20.0)),
+            VisualStyle::default(),
+        )
+        .expect("modal_capture");
+    w.capture_pointer(modal_capture);
+    let gated_capture = w.handle_input(&InputKind::Key {
+        code: KeyCode::ShiftLeft,
+        state: KeyState::Down,
+        modifiers: Modifiers::SHIFT,
+        repeat: false,
+        text: None,
+    });
+    assert_eq!(gated_capture.target, Some(modal_capture));
+    assert_eq!(w.focused_node(), Some(modal_focusable));
+    assert!(w.close_overlay_immediately(modal_id));
+}

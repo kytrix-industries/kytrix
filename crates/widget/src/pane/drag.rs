@@ -13,8 +13,8 @@ use ui::{
 use crate::{
     contract::DetachPreview,
     identity::SplitId,
-    pane::tree::DockZone,
-    persistence::{PaneId, SplitOrientation, SplitRatio},
+    pane::{sash_resize::SashDragSession, tree::DockZone},
+    persistence::{PaneId, SplitRatio},
     status::clear_children,
 };
 
@@ -128,38 +128,6 @@ pub struct PaneDragSession {
     pub last_pos: LogicalPoint,
     pub active: bool,
     pub drop_target: Option<DropTarget>,
-}
-
-#[derive(Clone, Debug)]
-pub struct SashDragSession {
-    pub split_id: SplitId,
-    pub orientation: SplitOrientation,
-    pub original_ratio: SplitRatio,
-    pub start_pos: LogicalPoint,
-    pub container_extent: f32,
-    pub head_min: f32,
-    pub tail_min: f32,
-}
-
-impl SashDragSession {
-    pub fn compute_ratio(&self, current_pos: LogicalPoint) -> SplitRatio {
-        if self.container_extent <= 1.0 {
-            return self.original_ratio;
-        }
-        let delta = match self.orientation {
-            SplitOrientation::Horizontal => current_pos.x.value() - self.start_pos.x.value(),
-            SplitOrientation::Vertical => current_pos.y.value() - self.start_pos.y.value(),
-        };
-        let raw = self.original_ratio.get() + delta / self.container_extent;
-        let min_r = (self.head_min / self.container_extent).clamp(0.05, 0.48);
-        let max_r = (1.0 - self.tail_min / self.container_extent).clamp(0.52, 0.95);
-        let clamped = if min_r <= max_r {
-            raw.clamp(min_r, max_r)
-        } else {
-            raw.clamp(0.05, 0.95)
-        };
-        SplitRatio::clamped(clamped)
-    }
 }
 
 #[derive(Default)]

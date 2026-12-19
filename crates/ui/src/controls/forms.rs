@@ -2,7 +2,7 @@ use smol_str::SmolStr;
 
 use crate::{
     app::Window,
-    kit::context::{UiContext, col_g, col_w, ls, row_c, row_w},
+    kit::context::{UiContext, border_vis, col_g, col_w, ls, row_c, row_w},
     math::{LogicalEdges, LogicalPx, px},
     theme::{SurfaceRole, TextRole, Theme},
     tree::NodeId,
@@ -209,6 +209,49 @@ impl FormField {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct KbdHandle {
+    root: NodeId,
+    label: NodeId,
+    active: bool,
+}
+
+impl KbdHandle {
+    pub const fn node(&self) -> NodeId {
+        self.root
+    }
+
+    pub const fn label_node(&self) -> NodeId {
+        self.label
+    }
+
+    pub fn set_active(&mut self, window: &mut Window, active: bool, theme: &Theme) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        self.refresh_theme(window, theme);
+    }
+
+    pub fn refresh_theme(&self, window: &mut Window, theme: &Theme) {
+        if !window.is_alive(self.root) {
+            return;
+        }
+        let p = theme.palette;
+        let (bg, border, text_color) = if self.active {
+            (p.accent_soft, p.accent_border, p.accent)
+        } else {
+            (p.control_subtle, p.border_default, p.text_secondary)
+        };
+        let _ = window.set_visual_style(self.root, border_vis(bg, theme.radius.base, border));
+        window.set_text_color(self.label, text_color);
+    }
+
+    pub fn set_keys(&self, window: &mut Window, keys: impl Into<SmolStr>) {
+        let _ = window.set_text(self.label, keys);
+    }
+}
+
 widget_struct! {
     #[derive(Clone, Debug)]
     pub struct Kbd {}
@@ -218,8 +261,12 @@ widget_struct! {
 
 impl Kbd {
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
+        self.mount_handle(ctx, parent).node()
+    }
+
+    pub fn mount_handle(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> KbdHandle {
         let (p, sp, r) = (ctx.theme.palette, ctx.theme.spacing, ctx.theme.radius.base);
-        let badge = ctx.box_bordered(
+        let root = ctx.box_bordered(
             parent,
             row_c(0.0)
                 .height(px(20.0))
@@ -231,12 +278,16 @@ impl Kbd {
             r,
             p.border_default,
         );
-        ctx.text(
-            badge,
+        let label = ctx.text(
+            root,
             self.keys.clone(),
             TextRole::CompactLabel,
             p.text_secondary,
         );
-        badge
+        KbdHandle {
+            root,
+            label,
+            active: false,
+        }
     }
 }

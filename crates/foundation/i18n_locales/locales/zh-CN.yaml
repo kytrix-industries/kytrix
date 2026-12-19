@@ -1394,6 +1394,8 @@ window:
     follow_group: 跟随分组
     follow_none: 无分组
     pin_tab: 固定标签
+    sash_snap_active: 已开启比例吸附
+    sash_snap_hint: 按住开启比例吸附
     select_instrument: 选择标的
     select_widget: 选择部件
     split: 拆分面板

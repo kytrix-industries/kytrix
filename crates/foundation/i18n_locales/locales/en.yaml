@@ -1394,6 +1394,8 @@ window:
     follow_group: Follow Group
     follow_none: None
     pin_tab: Pin tab
+    sash_snap_active: Ratio snap active
+    sash_snap_hint: Hold to snap ratios
     select_instrument: Select instrument
     select_widget: Select widget
     split: Split pane

@@ -836,6 +836,29 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             ts_code,
             LayoutStyle::default().width_percent(1.0),
         );
+        let stage_row = plain(
+            &mut ctx,
+            sec_type,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .align_center()
+                .justify_between(),
+        );
+        ctx.mount_text(
+            stage_row,
+            "DisplayStage 32/600 Sans tnum",
+            TextRole::Meta,
+            p.text_muted,
+            LayoutStyle::default(),
+        );
+        ctx.mount_text(
+            stage_row,
+            "50%",
+            TextRole::DisplayStage,
+            p.accent,
+            LayoutStyle::default(),
+        );
 
         let sec_fb = SectionCard::new()
             .title("Decoupled Status Tones, Progress & Alerts")

@@ -9,6 +9,7 @@ use ui::{
     },
     math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     reactive::ReactiveRuntime,
+    style::FontFamilyRole,
     theme::{
         ControlSize, FLOATING_BACKDROP_BLUR_PX, IconSize, MODAL_BACKDROP_BLUR_PX,
         MarketColorScheme, PANEL_BACKDROP_BLUR_PX, SurfaceRole, TextRole, Theme, ThemeConfig,
@@ -130,19 +131,83 @@ fn theme_surface_roles_radii_chrome_and_circadian_palettes() {
 fn text_roles_spec_and_theme_signal_swap() {
     let theme = Theme::dark();
     let roles = [
-        (TextRole::DisplayKpi, 20.0, 600, 1.2, true),
-        (TextRole::ModalTitle, 15.0, 600, 1.3, false),
-        (TextRole::SectionTitle, 13.0, 600, 1.3, false),
-        (TextRole::PanelTitle, 12.0, 600, 1.25, false),
-        (TextRole::Body, 12.0, 400, 1.4, false),
-        (TextRole::ControlLabel, 12.0, 500, 1.25, false),
-        (TextRole::CompactLabel, 11.0, 500, 1.25, false),
-        (TextRole::Numeric, 12.0, 400, 1.25, true),
-        (TextRole::NumericCompact, 11.0, 400, 1.2, true),
-        (TextRole::Meta, 11.0, 400, 1.3, false),
-        (TextRole::Code, 12.0, 400, 1.35, true),
+        (
+            TextRole::DisplayKpi,
+            20.0,
+            600,
+            1.2,
+            FontFamilyRole::Mono,
+            true,
+        ),
+        (
+            TextRole::ModalTitle,
+            15.0,
+            600,
+            1.3,
+            FontFamilyRole::Sans,
+            false,
+        ),
+        (
+            TextRole::SectionTitle,
+            13.0,
+            600,
+            1.3,
+            FontFamilyRole::Sans,
+            false,
+        ),
+        (
+            TextRole::PanelTitle,
+            12.0,
+            600,
+            1.25,
+            FontFamilyRole::Sans,
+            false,
+        ),
+        (TextRole::Body, 12.0, 400, 1.4, FontFamilyRole::Sans, false),
+        (
+            TextRole::ControlLabel,
+            12.0,
+            500,
+            1.25,
+            FontFamilyRole::Sans,
+            false,
+        ),
+        (
+            TextRole::CompactLabel,
+            11.0,
+            500,
+            1.25,
+            FontFamilyRole::Sans,
+            false,
+        ),
+        (
+            TextRole::Numeric,
+            12.0,
+            400,
+            1.25,
+            FontFamilyRole::Mono,
+            true,
+        ),
+        (
+            TextRole::NumericCompact,
+            11.0,
+            400,
+            1.2,
+            FontFamilyRole::Mono,
+            true,
+        ),
+        (TextRole::Meta, 11.0, 400, 1.3, FontFamilyRole::Sans, false),
+        (TextRole::Code, 12.0, 400, 1.35, FontFamilyRole::Mono, true),
+        (
+            TextRole::DisplayStage,
+            32.0,
+            600,
+            1.15,
+            FontFamilyRole::Sans,
+            true,
+        ),
     ];
-    for (role, size, weight, lh, tabular) in roles {
+    for (role, size, weight, lh, family_role, tabular) in roles {
         let spec = theme.text_style(role, theme.palette.text_primary);
         assert_eq!(spec.font_size.0, size, "role {role:?} size");
         assert_eq!(spec.font_weight, weight, "role {role:?} weight");
@@ -150,6 +215,7 @@ fn text_roles_spec_and_theme_signal_swap() {
             (spec.line_height - lh).abs() < 0.05,
             "role {role:?} line_height"
         );
+        assert_eq!(spec.family_role, family_role, "role {role:?} family_role");
         assert_eq!(spec.tabular_nums, tabular, "role {role:?} tabular");
     }
 

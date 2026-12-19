@@ -28,12 +28,15 @@ use widget::{
     contract::{DetachMode, DetachProbe, DetachedItem, Widget, WidgetContext, WidgetInit},
     descriptor::{InstrumentCapabilitySpec, InstrumentRole, WidgetCategory, WidgetDescriptor},
     follow::{FollowMissingTabPolicy, FollowOutcome},
-    identity::WidgetId,
+    identity::{SplitId, WidgetId},
     instrument_tabs::{
         DefaultTabConfig, InstrumentTabBehavior, InstrumentTabEntry, InstrumentTabSlot,
         InstrumentTabs, InstrumentTabsConfig, InstrumentTabsOptions, InstrumentTabsWarm,
     },
-    pane::workspace::{StageEnv, WorkspaceManager},
+    pane::{
+        sash_resize::{SashDragSession, SashSnapStop},
+        workspace::{SASH_THICKNESS_PX, StageEnv, WorkspaceManager},
+    },
     persistence::{
         PaneContentSpec, PaneId, PaneSpec, SplitOrientation, SplitRatio, TabId,
         VersionedWidgetConfig, WORKSPACES_SCHEMA_VERSION, WidgetConfigSchemaVersion,
@@ -808,6 +811,79 @@ fn main() {
         samples.sort();
         samples[samples.len() / 2].as_secs_f64() * 1_000_000.0
     });
+
+    let mut snap_session = SashDragSession::new(
+        SplitId::next(),
+        SplitOrientation::Horizontal,
+        SplitRatio::HALF,
+        LogicalPoint::new(px(720.0), px(400.0)),
+        LogicalSize::new(px(1440.0), px(820.0)),
+        (200.0, 200.0),
+        true,
+    );
+    let snap_sweep_x: [f32; 8] = [288.0, 360.0, 480.0, 720.0, 960.0, 1080.0, 1152.0, 728.0];
+    suite.measure_batched_us("sash_snap_solve_1000_iters_us", 10, 101, 15.0, || {
+        let mut acc = 0u32;
+        for iter in 0..1000usize {
+            let x = snap_sweep_x[iter & 7];
+            let outcome = snap_session.solve(LogicalPoint::new(px(x), px(400.0)), true);
+            acc = acc.wrapping_add(u32::from(outcome.ratio.bps()));
+        }
+        black_box(acc);
+    });
+
+    pump_idle(&mut headless, &mut manager);
+    let h_split = manager.stage().tree().split_ids()[1];
+    let h_sash = manager.stage().sash_node(h_split).expect("h sash");
+    let (h_sash_center, h_extent) = {
+        let w = headless.window(win).expect("win");
+        let sr = w.node_geometry(h_sash).expect("sash geom").world_rect;
+        let container = w.parent(h_sash).expect("container");
+        let cr = w
+            .node_geometry(container)
+            .expect("container geom")
+            .world_rect;
+        (sr.center(), cr.size.width.value() - SASH_THICKNESS_PX)
+    };
+    let h_orig = manager.stage().tree().ratio(h_split).expect("ratio");
+    let sweep_positions: Vec<LogicalPoint> = SashSnapStop::ALL
+        .iter()
+        .map(|stop| {
+            let dx = (stop.ratio().get() - h_orig.get()) * h_extent;
+            LogicalPoint::new(px(h_sash_center.x.value() + dx), h_sash_center.y)
+        })
+        .collect();
+    headless.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: h_sash_center,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::SHIFT,
+        },
+    );
+    pump_idle(&mut headless, &mut manager);
+    let mut stop_idx = 0usize;
+    suite.measure_us("sash_drag_resize_sweep_frame_us", 5, 31, 1500.0, || {
+        stop_idx = (stop_idx + 1) % sweep_positions.len();
+        headless.inject_input(
+            win,
+            InputKind::PointerMove {
+                position: sweep_positions[stop_idx],
+                modifiers: Modifiers::SHIFT,
+            },
+        );
+        let out = tick_and_step(&mut headless, &mut manager, 16.6);
+        black_box(out.did_paint);
+    });
+    headless.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: h_sash_center,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::SHIFT,
+        },
+    );
+    pump_idle(&mut headless, &mut manager);
 
     suite.finish();
 }

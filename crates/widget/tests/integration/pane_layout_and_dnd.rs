@@ -8,27 +8,34 @@ use market_model::{
     instrument::{InstrumentSelection, ListingKey},
     venue::{CapabilityId, VenueId, VenueRoute},
 };
+use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use ui::{
-    event::{InputKind, Modifiers, PointerButton},
+    app::LocalLayer,
+    event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton},
     headless::{HeadlessApp, HeadlessBackend},
     kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
     math::{CornerRadii, LogicalPoint, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle},
-    theme::{ThemeConfig, ThemeSignal},
+    theme::{TextRole, ThemeConfig, ThemeSignal, blend_over},
+    tree::{NodeId, WindowId},
 };
 use widget::{
     contract::{DetachMode, DetachProbe, DetachedItem, Widget, WidgetContext, WidgetInit},
     descriptor::{InstrumentCapabilitySpec, InstrumentRole, WidgetCategory, WidgetDescriptor},
     follow::{FollowMissingTabPolicy, FollowOutcome},
-    identity::WidgetId,
+    identity::{SplitId, WidgetId},
     instrument_tabs::{
         InstrumentTabBehavior, InstrumentTabEntry, InstrumentTabSlot, InstrumentTabs,
         InstrumentTabsConfig, InstrumentTabsOptions, InstrumentTabsWarm,
     },
     pane::{
+        sash_resize::{
+            OverlayPhase, PCT_LABELS, SASH_MIN_STOP_GAP_RATIO, SASH_SNAP_ENTER_PX,
+            SASH_SNAP_EXIT_PX, SashDragSession, SashSnapStop, percentage_label, ratio_percentages,
+        },
         tree::{DockZone, SplitPlacement},
         workspace::{SASH_THICKNESS_PX, StageEnv, WorkspaceManager},
     },
@@ -542,24 +549,36 @@ fn ratio_is_immutable_under_shrink_and_sash_drag_cancel_restores_exact_ratio() {
         Some(SplitRatio::new(0.35).expect("valid"))
     );
 
-    assert!(manager.stage_mut().begin_sash_drag(
-        h_split,
-        LogicalPoint::new(px(800.0), px(400.0)),
-        headless.window_mut(win).expect("win"),
-    ));
-    assert!(manager.stage_mut().update_sash_drag(
-        LogicalPoint::new(px(500.0), px(400.0)),
-        headless.window_mut(win).expect("win"),
-    ));
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        assert!(manager.stage_mut().begin_sash_drag(
+            h_split,
+            LogicalPoint::new(px(800.0), px(400.0)),
+            Modifiers::empty(),
+            window,
+            reactive,
+            &host,
+        ));
+        assert!(manager.stage_mut().update_sash_drag(
+            LogicalPoint::new(px(500.0), px(400.0)),
+            Modifiers::empty(),
+            window,
+            reactive,
+            &host,
+        ));
+    }
     assert_ne!(
         manager.stage().tree().ratio(h_split),
         Some(SplitRatio::new(0.68).expect("valid"))
     );
-    assert!(
-        manager
-            .stage_mut()
-            .cancel_sash_drag(headless.window_mut(win).expect("win"))
-    );
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        assert!(
+            manager
+                .stage_mut()
+                .cancel_sash_drag(window, reactive, &host)
+        );
+    }
     assert_eq!(
         manager.stage().tree().ratio(h_split),
         Some(SplitRatio::new(0.68).expect("valid"))
@@ -1271,4 +1290,1099 @@ fn sash_visual_states_and_drag_cursor_stay_locked_for_both_orientations() {
             .map_or(0.0, |c| c.alpha());
         assert!(rest_fill < 0.05);
     }
+}
+
+struct CompactWidget;
+
+impl Widget for CompactWidget {
+    type Config = ();
+    type Warm = ();
+
+    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
+        WidgetId::new_static("test.compact"),
+        "widget.mock.note",
+        WidgetCategory::Intelligence,
+        IconName::Info,
+        WidgetConfigSchemaVersion::V1,
+    )
+    .with_min_size(60.0, 50.0);
+
+    fn mount(_init: WidgetInit<Self::Config, Self::Warm>, _ctx: &mut WidgetContext<'_>) -> Self {
+        Self
+    }
+
+    fn config(&self) -> Self::Config {}
+}
+
+struct SashTestFixture {
+    _rt: tokio::runtime::Runtime,
+    headless: HeadlessApp,
+    win: WindowId,
+    host: WidgetHost,
+    registry: WidgetRegistry,
+    manager: WorkspaceManager,
+}
+
+impl SashTestFixture {
+    fn new(size: LogicalSize, scale: ScaleFactor, layout: WorkspaceLayout) -> Self {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+        let win = headless
+            .create_window("Sash Resize E2E", size, scale)
+            .expect("win");
+        let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
+        let translate = Translate::new(i18n_locales::catalog::embedded(), Locale::En);
+        let host = WidgetHost::new(
+            headless.reactive_mut(),
+            rt.handle().clone(),
+            Dispatcher::new(),
+            theme,
+            translate,
+        );
+        let mut registry = WidgetRegistry::new();
+        registry
+            .register_widget::<NoteWidget>()
+            .expect("register note");
+        registry
+            .register_widget::<CompactWidget>()
+            .expect("register compact");
+        let canvas = {
+            let th = host.current_theme(headless.reactive());
+            let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
+            CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        };
+        let ws_id = WorkspaceId::new_static("ws-sash-e2e");
+        let doc = WorkspacesDocument {
+            schema_version: WORKSPACES_SCHEMA_VERSION,
+            entries: vec![WorkspaceEntry {
+                id: ws_id.clone(),
+                name: SmolStr::new_static("Sash E2E"),
+                layout,
+            }],
+            active: Some(ws_id),
+            widget_defaults: Default::default(),
+        };
+        let manager = {
+            let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+            WorkspaceManager::mount(
+                window,
+                reactive,
+                canvas,
+                doc,
+                &registry,
+                &host,
+                FollowMissingTabPolicy::PreviewSlot,
+            )
+        };
+        let mut fixture = Self {
+            _rt: rt,
+            headless,
+            win,
+            host,
+            registry,
+            manager,
+        };
+        fixture.pump_idle();
+        fixture
+    }
+
+    fn window(&self) -> &ui::app::Window {
+        self.headless.window(self.win).expect("win")
+    }
+
+    fn step(&mut self, dt_ms: f64) -> ui::app::FrameOutcome {
+        {
+            let (window, reactive) = self
+                .headless
+                .window_and_reactive_mut(self.win)
+                .expect("win");
+            self.manager
+                .tick_pending(window, reactive, &self.registry, &self.host);
+        }
+        self.headless.step_window(self.win, dt_ms).expect("step")
+    }
+
+    fn pump_idle(&mut self) {
+        for _ in 0..45 {
+            let out = self.step(16.6);
+            if out.idle && !self.manager.is_animating(self.window()) {
+                break;
+            }
+        }
+    }
+
+    fn sash_center(&self, split_id: SplitId) -> LogicalPoint {
+        let sash = self.manager.stage().sash_node(split_id).expect("sash");
+        self.window()
+            .node_geometry(sash)
+            .expect("sash geom")
+            .world_rect
+            .center()
+    }
+
+    fn split_slots(&self, split_id: SplitId) -> (NodeId, NodeId, NodeId) {
+        let sash = self.manager.stage().sash_node(split_id).expect("sash");
+        let container = self.window().parent(sash).expect("container");
+        let children = self.window().children(container);
+        assert_eq!(children.len(), 3);
+        (children[0], children[1], children[2])
+    }
+
+    fn pointer_down(&mut self, pos: LogicalPoint, modifiers: Modifiers) {
+        self.headless.inject_input(
+            self.win,
+            InputKind::PointerDown {
+                position: pos,
+                button: PointerButton::Primary,
+                modifiers,
+            },
+        );
+    }
+
+    fn pointer_move(&mut self, pos: LogicalPoint, modifiers: Modifiers) {
+        self.headless.inject_input(
+            self.win,
+            InputKind::PointerMove {
+                position: pos,
+                modifiers,
+            },
+        );
+    }
+
+    fn pointer_up(&mut self, pos: LogicalPoint, modifiers: Modifiers) {
+        self.headless.inject_input(
+            self.win,
+            InputKind::PointerUp {
+                position: pos,
+                button: PointerButton::Primary,
+                modifiers,
+            },
+        );
+    }
+
+    fn key_event(&mut self, code: KeyCode, state: KeyState, modifiers: Modifiers) {
+        self.headless.inject_input(
+            self.win,
+            InputKind::Key {
+                code,
+                state,
+                modifiers,
+                repeat: false,
+                text: None,
+            },
+        );
+    }
+}
+
+fn three_pane_nested_layout() -> WorkspaceLayout {
+    WorkspaceLayout::Split {
+        orientation: SplitOrientation::Horizontal,
+        ratio: SplitRatio::HALF,
+        head: Box::new(WorkspaceLayout::Pane {
+            pane: PaneSpec::empty(),
+        }),
+        tail: Box::new(WorkspaceLayout::Split {
+            orientation: SplitOrientation::Vertical,
+            ratio: SplitRatio::HALF,
+            head: Box::new(WorkspaceLayout::Pane {
+                pane: PaneSpec::empty(),
+            }),
+            tail: Box::new(WorkspaceLayout::Pane {
+                pane: PaneSpec::empty(),
+            }),
+        }),
+    }
+}
+
+#[test]
+fn split_ratio_bps_and_percentages_and_thresholds_and_session() {
+    assert_eq!(SplitRatio::from_bps_clamped(0).bps(), 500);
+    assert_eq!(SplitRatio::from_bps_clamped(500).bps(), 500);
+    assert_eq!(SplitRatio::from_bps_clamped(5000).bps(), 5000);
+    assert_eq!(SplitRatio::from_bps_clamped(9500).bps(), 9500);
+    assert_eq!(SplitRatio::from_bps_clamped(10000).bps(), 9500);
+
+    for (bps, expected) in [
+        (500, (5, 95)),
+        (3333, (33, 67)),
+        (4949, (49, 51)),
+        (4950, (50, 50)),
+        (5000, (50, 50)),
+        (6667, (67, 33)),
+        (9500, (95, 5)),
+    ] {
+        let (h, t) = ratio_percentages(SplitRatio::from_bps_clamped(bps));
+        assert_eq!((h, t), expected);
+        assert_eq!(h + t, 100);
+        assert_eq!(percentage_label(h), PCT_LABELS[h as usize]);
+    }
+    assert_eq!(percentage_label(250), "100%");
+
+    let split_id = SplitId::next();
+    let make_session = |width: f32, height: f32, orig_bps: u16, mins: (f32, f32), snap: bool| {
+        SashDragSession::new(
+            split_id,
+            SplitOrientation::Horizontal,
+            SplitRatio::from_bps_clamped(orig_bps),
+            LogicalPoint::new(px(width * 0.5), px(height * 0.5)),
+            LogicalSize::new(px(width), px(height)),
+            mins,
+            snap,
+        )
+    };
+
+    let wide = make_session(1004.0, 500.0, 5000, (100.0, 100.0), false);
+    assert_eq!(
+        wide.effective_snap_thresholds(),
+        (SASH_SNAP_ENTER_PX, SASH_SNAP_EXIT_PX)
+    );
+
+    let narrow = make_session(104.0, 500.0, 5000, (10.0, 10.0), false);
+    let (enter_n, exit_n) = narrow.effective_snap_thresholds();
+    assert!((enter_n - 1.75).abs() < 1e-4);
+    assert!((exit_n - 2.4).abs() < 1e-4);
+    assert!(enter_n <= exit_n && exit_n < 5.0 * 0.5);
+
+    let zero = make_session(0.0, 0.0, 5000, (10.0, 10.0), true);
+    assert_eq!(zero.effective_snap_thresholds(), (0.0, 0.0));
+    assert_eq!(zero.snapped_stop, None);
+
+    let matched = make_session(1004.0, 500.0, 3338, (100.0, 100.0), true);
+    assert_eq!(matched.snapped_stop, Some(SashSnapStop::OneThird));
+    let unmatched = make_session(1004.0, 500.0, 3339, (100.0, 100.0), true);
+    assert_eq!(unmatched.snapped_stop, None);
+    let free_init = make_session(1004.0, 500.0, 5000, (100.0, 100.0), false);
+    assert_eq!(free_init.snapped_stop, None);
+
+    let mut session = make_session(1004.0, 500.0, 5000, (300.0, 300.0), false);
+    let out_free = session.solve(LogicalPoint::new(px(509.0), px(250.0)), false);
+    assert_eq!(out_free.snapped_stop, None);
+    assert_eq!(out_free.ratio.bps(), 5070);
+
+    let out_snap_half = session.resolve_for_modifiers(true);
+    assert_eq!(out_snap_half.snapped_stop, Some(SashSnapStop::Half));
+    assert_eq!(out_snap_half.ratio, SashSnapStop::Half.ratio());
+
+    let out_hold = session.solve(LogicalPoint::new(px(513.0), px(250.0)), true);
+    assert_eq!(out_hold.snapped_stop, Some(SashSnapStop::Half));
+    let out_exit = session.solve(LogicalPoint::new(px(515.0), px(250.0)), true);
+    assert_eq!(out_exit.snapped_stop, None);
+    assert_eq!(out_exit.ratio.bps(), 5130);
+
+    let out_skip_min = session.solve(LogicalPoint::new(px(202.0), px(250.0)), true);
+    assert_eq!(out_skip_min.snapped_stop, None);
+    assert_eq!(out_skip_min.ratio.bps(), 3000);
+
+    let out_reach_third = session.solve(LogicalPoint::new(px(338.3), px(250.0)), true);
+    assert_eq!(out_reach_third.snapped_stop, Some(SashSnapStop::OneThird));
+    let out_unsnap = session.resolve_for_modifiers(false);
+    assert_eq!(out_unsnap.snapped_stop, None);
+    assert!(out_unsnap.ratio.bps() != SashSnapStop::OneThird.ratio().bps());
+
+    let (hs, ts) = session.side_sizes(SplitRatio::HALF);
+    assert!((hs.width.value() - 500.0).abs() < 1e-3);
+    assert!((ts.width.value() - 500.0).abs() < 1e-3);
+    assert!((hs.height.value() - 500.0).abs() < 1e-3);
+
+    let vert = SashDragSession::new(
+        split_id,
+        SplitOrientation::Vertical,
+        SplitRatio::HALF,
+        LogicalPoint::new(px(200.0), px(400.0)),
+        LogicalSize::new(px(400.0), px(804.0)),
+        (100.0, 100.0),
+        false,
+    );
+    let (vhs, vts) = vert.side_sizes(SplitRatio::from_bps_clamped(2500));
+    assert!((vhs.height.value() - 200.0).abs() < 1e-3);
+    assert!((vts.height.value() - 600.0).abs() < 1e-3);
+}
+
+proptest! {
+    #[test]
+    fn sash_snap_hysteresis_and_percentage_invariants(
+        bps in 500u16..=9500u16,
+        extent in 60.0f32..=4000.0f32,
+        head_min_frac in 0.0f32..=0.45f32,
+        tail_min_frac in 0.0f32..=0.45f32,
+        orig_bps in 500u16..=9500u16,
+        deltas in prop::collection::vec(-1.0f32..=1.0f32, 4..16),
+        snap_enabled in any::<bool>(),
+    ) {
+        prop_assert_eq!(SashSnapStop::ALL.len(), 7);
+        for i in 0..7 {
+            let a = SashSnapStop::ALL[i];
+            let b = SashSnapStop::ALL[6 - i];
+            prop_assert_eq!(a.ratio().bps() + b.ratio().bps(), 10000);
+            prop_assert_eq!(a.head_fraction_label(), b.tail_fraction_label());
+        }
+
+        let (h, t) = ratio_percentages(SplitRatio::from_bps_clamped(bps));
+        prop_assert_eq!(h + t, 100);
+        prop_assert_eq!(percentage_label(h), PCT_LABELS[h as usize]);
+
+        let container_size = LogicalSize::new(px(extent + SASH_THICKNESS_PX), px(400.0));
+        let head_min = extent * head_min_frac;
+        let tail_min = extent * tail_min_frac;
+        let start = LogicalPoint::new(px(extent * 0.5), px(200.0));
+        let mut session = SashDragSession::new(
+            SplitId::next(),
+            SplitOrientation::Horizontal,
+            SplitRatio::from_bps_clamped(orig_bps),
+            start,
+            container_size,
+            (head_min, tail_min),
+            snap_enabled,
+        );
+
+        let min_r = (head_min / extent).clamp(0.05, 0.48);
+        let max_r = (1.0 - tail_min / extent).clamp(0.52, 0.95);
+        let min_bps = SplitRatio::clamped(min_r).bps();
+        let max_bps = SplitRatio::clamped(max_r).bps();
+        let min_gap_px = extent * SASH_MIN_STOP_GAP_RATIO;
+        let (enter_px, exit_px) = session.effective_snap_thresholds();
+        prop_assert!(enter_px <= exit_px);
+        prop_assert!(exit_px < min_gap_px * 0.5);
+
+        for d in deltas {
+            let pos = LogicalPoint::new(px(start.x.value() + d * extent), px(200.0));
+            let prev_snapped = session.snapped_stop;
+            let raw = (session.original_ratio.get() + d).clamp(min_r, max_r);
+            let raw_clamped = SplitRatio::clamped(raw);
+            let outcome = session.solve(pos, snap_enabled);
+            prop_assert!(outcome.ratio.bps() >= min_bps && outcome.ratio.bps() <= max_bps);
+            if !snap_enabled {
+                prop_assert_eq!(outcome.snapped_stop, None);
+                prop_assert_eq!(outcome.ratio, raw_clamped);
+            } else if let Some(stop) = outcome.snapped_stop {
+                prop_assert!(stop.ratio().bps() >= min_bps && stop.ratio().bps() <= max_bps);
+                prop_assert_eq!(outcome.ratio, stop.ratio());
+                let dist = (raw_clamped.get() - stop.ratio().get()).abs() * extent;
+                if prev_snapped == Some(stop) {
+                    prop_assert!(dist <= exit_px + 1e-3);
+                } else {
+                    prop_assert!(dist <= enter_px + 1e-3);
+                }
+            } else {
+                prop_assert_eq!(outcome.ratio, raw_clamped);
+                for &stop in &SashSnapStop::ALL {
+                    let sb = stop.ratio().bps();
+                    if sb >= min_bps && sb <= max_bps {
+                        let dist = (raw_clamped.get() - stop.ratio().get()).abs() * extent;
+                        prop_assert!(dist > enter_px - 1e-3);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sash_snap_all_seven_stops_both_orientations_and_visual_states() {
+    let mut fx = SashTestFixture::new(
+        LogicalSize::new(px(1200.0), px(800.0)),
+        ScaleFactor::ONE,
+        three_pane_nested_layout(),
+    );
+    let splits = fx.manager.stage().tree().split_ids();
+    assert_eq!(splits.len(), 2);
+    let theme = fx.host.current_theme(fx.headless.reactive());
+    let p = theme.palette;
+    let nodes = fx.manager.stage().sash_resize_overlay_nodes();
+
+    for (split_id, orientation) in [
+        (splits[0], SplitOrientation::Horizontal),
+        (splits[1], SplitOrientation::Vertical),
+    ] {
+        let (head_slot, sash, tail_slot) = fx.split_slots(split_id);
+        let container = fx.window().parent(sash).expect("container");
+        let container_rect = fx
+            .window()
+            .node_geometry(container)
+            .expect("crect")
+            .world_rect;
+        let extent = match orientation {
+            SplitOrientation::Horizontal => container_rect.size.width.value() - SASH_THICKNESS_PX,
+            SplitOrientation::Vertical => container_rect.size.height.value() - SASH_THICKNESS_PX,
+        };
+        let start = fx.sash_center(split_id);
+        let orig_ratio = fx.manager.stage().tree().ratio(split_id).expect("ratio");
+
+        fx.pointer_down(start, Modifiers::SHIFT);
+        fx.pump_idle();
+        assert_eq!(fx.window().parent(nodes.head_root), Some(head_slot));
+        assert_eq!(fx.window().parent(nodes.tail_root), Some(tail_slot));
+
+        let mut snapped_offset_y = None;
+        for &stop in &SashSnapStop::ALL {
+            let delta = (stop.ratio().get() - orig_ratio.get()) * extent;
+            let pos = match orientation {
+                SplitOrientation::Horizontal => {
+                    LogicalPoint::new(px(start.x.value() + delta), start.y)
+                }
+                SplitOrientation::Vertical => {
+                    LogicalPoint::new(start.x, px(start.y.value() + delta))
+                }
+            };
+            fx.pointer_move(pos, Modifiers::SHIFT);
+            fx.step(16.6);
+
+            assert_eq!(
+                fx.manager.stage().tree().ratio(split_id),
+                Some(stop.ratio())
+            );
+            let snap = fx.manager.stage().sash_resize_state(fx.window());
+            assert_eq!(snap.snapped_stop, Some(stop));
+            let (exp_h, exp_t) = ratio_percentages(stop.ratio());
+            assert_eq!(snap.head_pct, Some(exp_h));
+            assert_eq!(snap.tail_pct, Some(exp_t));
+
+            let w = fx.window();
+            assert_eq!(
+                w.text(nodes.head_pct_text),
+                Some(PCT_LABELS[exp_h as usize])
+            );
+            assert_eq!(
+                w.text(nodes.tail_pct_text),
+                Some(PCT_LABELS[exp_t as usize])
+            );
+            assert_eq!(
+                w.text(nodes.head_frac_text),
+                Some(stop.head_fraction_label())
+            );
+            assert_eq!(
+                w.text(nodes.tail_frac_text),
+                Some(stop.tail_fraction_label())
+            );
+            let head_vis = w.visual_style(nodes.head_root).expect("hvis");
+            assert_eq!(head_vis.border.color, p.accent.with_opacity(0.82));
+            assert_eq!(head_vis.border.width, px(1.5));
+            assert_eq!(head_vis.corner_radius, CornerRadii::all(theme.radius.base));
+            assert_eq!(
+                head_vis.background,
+                blend_over(p.accent.with_opacity(0.14), p.scrim.with_opacity(0.38))
+            );
+            assert_eq!(
+                w.text_content(nodes.head_pct_text)
+                    .and_then(|c| c.style_override.as_ref())
+                    .map(|s| s.color),
+                Some(p.accent)
+            );
+            assert_eq!(
+                w.text_content(nodes.head_frac_text)
+                    .and_then(|c| c.style_override.as_ref())
+                    .map(|s| s.color),
+                Some(p.accent.with_opacity(0.88))
+            );
+            if stop == SashSnapStop::Half {
+                let slot_cy = w
+                    .node_geometry(head_slot)
+                    .expect("slot geom")
+                    .world_rect
+                    .center()
+                    .y
+                    .value();
+                let pct_cy = w
+                    .node_geometry(nodes.head_pct_text)
+                    .expect("pct geom")
+                    .world_rect
+                    .center()
+                    .y
+                    .value();
+                snapped_offset_y = Some(pct_cy - slot_cy);
+            }
+        }
+
+        let free_delta = (0.49 - orig_ratio.get()) * extent;
+        let free_pos = match orientation {
+            SplitOrientation::Horizontal => {
+                LogicalPoint::new(px(start.x.value() + free_delta), start.y)
+            }
+            SplitOrientation::Vertical => {
+                LogicalPoint::new(start.x, px(start.y.value() + free_delta))
+            }
+        };
+        fx.pointer_move(free_pos, Modifiers::empty());
+        fx.step(16.6);
+        let snap = fx.manager.stage().sash_resize_state(fx.window());
+        assert_eq!(snap.snapped_stop, None);
+        let w = fx.window();
+        assert_eq!(w.text(nodes.head_frac_text), Some(""));
+        assert_eq!(w.text(nodes.tail_frac_text), Some(""));
+        let unsnapped_vis = w.visual_style(nodes.head_root).expect("uvis");
+        assert_eq!(unsnapped_vis.border.color, p.accent_border);
+        assert_eq!(unsnapped_vis.border.width, px(1.0));
+        assert_eq!(
+            unsnapped_vis.corner_radius,
+            CornerRadii::all(theme.radius.base)
+        );
+        assert_eq!(
+            w.text_content(nodes.head_pct_text)
+                .and_then(|c| c.style_override.as_ref())
+                .map(|s| s.color),
+            Some(p.text_primary)
+        );
+        let unsnapped_slot_cy = w
+            .node_geometry(head_slot)
+            .expect("slot geom")
+            .world_rect
+            .center()
+            .y
+            .value();
+        let unsnapped_center_y = w
+            .node_geometry(nodes.head_pct_text)
+            .expect("pct geom")
+            .world_rect
+            .center()
+            .y
+            .value();
+        let half_offset_y = snapped_offset_y.expect("half offset y");
+        assert!((half_offset_y - (unsnapped_center_y - unsnapped_slot_cy)).abs() <= 0.5);
+
+        fx.pointer_up(free_pos, Modifiers::empty());
+        fx.pump_idle();
+    }
+}
+
+#[test]
+fn sash_resize_nested_split_covers_entire_subtrees_and_multi_dpi() {
+    for scale in [ScaleFactor::ONE, ScaleFactor::new(1.5)] {
+        let mut fx = SashTestFixture::new(
+            LogicalSize::new(px(1200.0), px(800.0)),
+            scale,
+            three_pane_nested_layout(),
+        );
+        let splits = fx.manager.stage().tree().split_ids();
+        let outer_split = splits[0];
+        let (head_slot, _, tail_slot) = fx.split_slots(outer_split);
+        let nodes = fx.manager.stage().sash_resize_overlay_nodes();
+        let start = fx.sash_center(outer_split);
+        let moved = LogicalPoint::new(px(start.x.value() - 90.0), start.y);
+
+        fx.pointer_down(start, Modifiers::empty());
+        fx.pointer_move(moved, Modifiers::empty());
+        fx.pump_idle();
+
+        let w = fx.window();
+        assert_eq!(w.parent(nodes.head_root), Some(head_slot));
+        assert_eq!(w.parent(nodes.tail_root), Some(tail_slot));
+
+        let head_slot_r = w.node_geometry(head_slot).expect("hs").world_rect;
+        let head_ov_r = w.node_geometry(nodes.head_root).expect("ho").world_rect;
+        let tail_slot_r = w.node_geometry(tail_slot).expect("ts").world_rect;
+        let tail_ov_r = w.node_geometry(nodes.tail_root).expect("to").world_rect;
+        for (a, b) in [(head_slot_r, head_ov_r), (tail_slot_r, tail_ov_r)] {
+            assert!((a.origin.x.value() - b.origin.x.value()).abs() <= 0.5);
+            assert!((a.origin.y.value() - b.origin.y.value()).abs() <= 0.5);
+            assert!((a.size.width.value() - b.size.width.value()).abs() <= 0.5);
+            assert!((a.size.height.value() - b.size.height.value()).abs() <= 0.5);
+        }
+
+        let overlay_layer = LocalLayer::Overlay as i32;
+        let dom = fx.headless.dump_dom(fx.win);
+        let overlay_roots: Vec<NodeId> = dom
+            .iter()
+            .filter(|n| n.z_index == overlay_layer && n.visible)
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(overlay_roots.len(), 2);
+        assert!(overlay_roots.contains(&nodes.head_root));
+        assert!(overlay_roots.contains(&nodes.tail_root));
+
+        fx.pointer_up(moved, Modifiers::empty());
+        fx.pump_idle();
+    }
+}
+
+#[test]
+fn sash_resize_shift_snap_stationary_toggle_and_bottom_hint_hud() {
+    let mut fx = SashTestFixture::new(
+        LogicalSize::new(px(1200.0), px(800.0)),
+        ScaleFactor::ONE,
+        three_pane_nested_layout(),
+    );
+    let splits = fx.manager.stage().tree().split_ids();
+    let outer_split = splits[0];
+    let nodes = fx.manager.stage().sash_resize_overlay_nodes();
+    let start = fx.sash_center(outer_split);
+
+    let (_, sash, _) = fx.split_slots(outer_split);
+    let container = fx.window().parent(sash).expect("container");
+    let extent = fx
+        .window()
+        .node_geometry(container)
+        .expect("c")
+        .world_rect
+        .size
+        .width
+        .value()
+        - SASH_THICKNESS_PX;
+    let pt_49 = LogicalPoint::new(px(start.x.value() - 0.01 * extent), start.y);
+
+    fx.pointer_down(start, Modifiers::empty());
+    fx.pointer_move(pt_49, Modifiers::empty());
+    fx.pump_idle();
+    assert_eq!(
+        fx.manager.stage().sash_resize_state(fx.window()).head_pct,
+        Some(49)
+    );
+    assert_eq!(
+        fx.manager.stage().sash_resize_state(fx.window()).tail_pct,
+        Some(51)
+    );
+    assert_eq!(
+        fx.manager
+            .stage()
+            .sash_resize_state(fx.window())
+            .snapped_stop,
+        None
+    );
+
+    let stage_root = fx.manager.stage().stage_root();
+    assert_eq!(fx.window().parent(nodes.hint_wrapper), Some(stage_root));
+    let dom = fx.headless.dump_dom(fx.win);
+    let hint_dom = dom
+        .iter()
+        .find(|n| n.id == nodes.hint_wrapper)
+        .expect("hint dom");
+    assert_eq!(hint_dom.z_index, LocalLayer::Hud as i32);
+    let stage_rect = fx
+        .window()
+        .node_geometry(stage_root)
+        .expect("sr")
+        .world_rect;
+    let pill_rect = fx
+        .window()
+        .node_geometry(nodes.hint_pill)
+        .expect("pr")
+        .world_rect;
+    assert!((pill_rect.center().x.value() - stage_rect.center().x.value()).abs() <= 1.0);
+    assert!(((stage_rect.bottom().value() - pill_rect.bottom().value()) - 12.0).abs() <= 0.5);
+    assert_eq!(fx.window().text(nodes.hint_kbd_label), Some("Shift"));
+    assert_eq!(
+        fx.window().text(nodes.hint_label),
+        Some("Hold to snap ratios")
+    );
+
+    let near_half = LogicalPoint::new(px(start.x.value() + 6.0), start.y);
+    fx.pointer_move(near_half, Modifiers::empty());
+    fx.pump_idle();
+    assert_eq!(fx.headless.focused_node(fx.win), None);
+    assert_ne!(
+        fx.manager.stage().tree().ratio(outer_split),
+        Some(SplitRatio::HALF)
+    );
+
+    fx.key_event(KeyCode::ShiftLeft, KeyState::Down, Modifiers::SHIFT);
+    fx.step(16.6);
+    assert_eq!(
+        fx.manager.stage().tree().ratio(outer_split),
+        Some(SplitRatio::HALF)
+    );
+    assert_eq!(
+        fx.manager
+            .stage()
+            .sash_resize_state(fx.window())
+            .snapped_stop,
+        Some(SashSnapStop::Half)
+    );
+    let theme = fx.host.current_theme(fx.headless.reactive());
+    assert_eq!(
+        fx.window().text(nodes.hint_label),
+        Some("Ratio snap active")
+    );
+    assert_eq!(
+        fx.window()
+            .visual_style(nodes.hint_kbd)
+            .expect("kbd vis")
+            .border
+            .color,
+        theme.palette.accent_border
+    );
+
+    fx.key_event(KeyCode::ShiftLeft, KeyState::Up, Modifiers::empty());
+    fx.step(16.6);
+    assert_ne!(
+        fx.manager.stage().tree().ratio(outer_split),
+        Some(SplitRatio::HALF)
+    );
+    assert_eq!(
+        fx.manager
+            .stage()
+            .sash_resize_state(fx.window())
+            .snapped_stop,
+        None
+    );
+    assert_eq!(
+        fx.window().text(nodes.hint_label),
+        Some("Hold to snap ratios")
+    );
+
+    fx.key_event(KeyCode::ShiftRight, KeyState::Down, Modifiers::SHIFT);
+    fx.step(16.6);
+    assert_eq!(
+        fx.manager.stage().tree().ratio(outer_split),
+        Some(SplitRatio::HALF)
+    );
+
+    {
+        let (window, reactive) = fx.headless.window_and_reactive_mut(fx.win).expect("win");
+        fx.host.language.set_language(reactive, Locale::ZhCn);
+        fx.host.theme.toggle_market_scheme(reactive);
+        fx.manager
+            .refresh_theme_or_locale(window, reactive, &fx.host);
+    }
+    fx.step(16.6);
+    assert_eq!(
+        fx.manager.stage().sash_resize_state(fx.window()).phase,
+        OverlayPhase::Active
+    );
+    assert_eq!(fx.window().text(nodes.hint_label), Some("已开启比例吸附"));
+
+    fx.key_event(KeyCode::ShiftRight, KeyState::Up, Modifiers::empty());
+    fx.step(16.6);
+    assert_eq!(fx.window().text(nodes.hint_label), Some("按住开启比例吸附"));
+
+    fx.pointer_up(near_half, Modifiers::empty());
+    fx.pump_idle();
+}
+
+#[test]
+fn sash_resize_fade_reduce_motion_cancel_interruption_and_no_double_click_reset() {
+    let mut fx = SashTestFixture::new(
+        LogicalSize::new(px(1200.0), px(800.0)),
+        ScaleFactor::ONE,
+        three_pane_nested_layout(),
+    );
+    let splits = fx.manager.stage().tree().split_ids();
+    let outer_split = splits[0];
+    let inner_split = splits[1];
+    let nodes = fx.manager.stage().sash_resize_overlay_nodes();
+    let hidden_park = fx.manager.stage().hidden_park_node();
+    let start = fx.sash_center(outer_split);
+    let moved = LogicalPoint::new(px(start.x.value() - 120.0), start.y);
+
+    fx.pointer_down(start, Modifiers::empty());
+    fx.step(16.6);
+    let mid_in = fx.manager.stage().sash_resize_state(fx.window());
+    assert_eq!(mid_in.phase, OverlayPhase::Active);
+    assert!(mid_in.head_opacity > 0.0 && mid_in.head_opacity < 1.0);
+    fx.pump_idle();
+    assert!(
+        (fx.manager
+            .stage()
+            .sash_resize_state(fx.window())
+            .head_opacity
+            - 1.0)
+            .abs()
+            < 1e-3
+    );
+
+    fx.pointer_move(moved, Modifiers::empty());
+    fx.step(16.6);
+    let moved_ratio = fx.manager.stage().tree().ratio(outer_split).expect("ratio");
+    assert_ne!(moved_ratio, SplitRatio::HALF);
+    fx.pointer_up(moved, Modifiers::empty());
+    fx.step(16.6);
+    let fading = fx.manager.stage().sash_resize_state(fx.window());
+    assert_eq!(fading.phase, OverlayPhase::FadingOut);
+    assert!(fading.head_opacity > 0.0 && fading.head_opacity < 1.0);
+    fx.pump_idle();
+    let hidden = fx.manager.stage().sash_resize_state(fx.window());
+    assert_eq!(hidden.phase, OverlayPhase::Hidden);
+    assert_eq!(fx.window().parent(nodes.head_root), Some(hidden_park));
+    assert_eq!(fx.window().parent(nodes.tail_root), Some(hidden_park));
+    assert_eq!(fx.window().parent(nodes.hint_wrapper), Some(hidden_park));
+
+    let cur_center = fx.sash_center(outer_split);
+    fx.pointer_down(cur_center, Modifiers::empty());
+    fx.step(16.6);
+    fx.pointer_up(cur_center, Modifiers::empty());
+    fx.step(16.6);
+    fx.pointer_down(cur_center, Modifiers::empty());
+    fx.step(16.6);
+    fx.pointer_up(cur_center, Modifiers::empty());
+    fx.pump_idle();
+    assert_eq!(
+        fx.manager.stage().tree().ratio(outer_split),
+        Some(moved_ratio)
+    );
+
+    fx.pointer_down(cur_center, Modifiers::empty());
+    fx.pointer_move(
+        LogicalPoint::new(px(cur_center.x.value() + 140.0), cur_center.y),
+        Modifiers::empty(),
+    );
+    fx.step(16.6);
+    assert_ne!(
+        fx.manager.stage().tree().ratio(outer_split),
+        Some(moved_ratio)
+    );
+    fx.key_event(KeyCode::Escape, KeyState::Down, Modifiers::empty());
+    fx.step(16.6);
+    assert_eq!(
+        fx.manager.stage().tree().ratio(outer_split),
+        Some(moved_ratio)
+    );
+    assert_eq!(
+        fx.manager.stage().sash_resize_state(fx.window()).phase,
+        OverlayPhase::FadingOut
+    );
+    fx.pump_idle();
+    assert_eq!(
+        fx.manager.stage().sash_resize_state(fx.window()).phase,
+        OverlayPhase::Hidden
+    );
+
+    fx.pointer_down(cur_center, Modifiers::empty());
+    fx.pointer_move(
+        LogicalPoint::new(px(cur_center.x.value() + 140.0), cur_center.y),
+        Modifiers::empty(),
+    );
+    fx.step(16.6);
+    fx.headless.inject_input(fx.win, InputKind::PointerCancel);
+    fx.step(16.6);
+    assert_eq!(
+        fx.manager.stage().tree().ratio(outer_split),
+        Some(moved_ratio)
+    );
+    fx.pump_idle();
+    assert_eq!(fx.window().parent(nodes.head_root), Some(hidden_park));
+
+    fx.pointer_down(cur_center, Modifiers::empty());
+    fx.pump_idle();
+    fx.pointer_up(cur_center, Modifiers::empty());
+    fx.step(32.0);
+    let fade_op = fx
+        .manager
+        .stage()
+        .sash_resize_state(fx.window())
+        .head_opacity;
+    assert!(fade_op > 0.05 && fade_op < 0.95);
+    fx.pointer_down(cur_center, Modifiers::empty());
+    fx.step(16.6);
+    let interrupted = fx.manager.stage().sash_resize_state(fx.window());
+    assert_eq!(interrupted.phase, OverlayPhase::Active);
+    assert!(interrupted.head_opacity >= fade_op);
+    fx.pointer_up(cur_center, Modifiers::empty());
+    fx.step(32.0);
+    let inner_center = fx.sash_center(inner_split);
+    fx.pointer_down(inner_center, Modifiers::empty());
+    fx.step(16.6);
+    let other_snap = fx.manager.stage().sash_resize_state(fx.window());
+    assert_eq!(other_snap.phase, OverlayPhase::Active);
+    assert_eq!(other_snap.split_id, Some(inner_split));
+    fx.pointer_up(inner_center, Modifiers::empty());
+    fx.pump_idle();
+
+    {
+        let (window, reactive) = fx.headless.window_and_reactive_mut(fx.win).expect("win");
+        fx.host.theme.set_config(
+            reactive,
+            ThemeConfig {
+                reduce_motion: true,
+                ..ThemeConfig::default()
+            },
+        );
+        window.set_reduce_motion(true);
+    }
+    fx.pointer_down(cur_center, Modifiers::empty());
+    fx.step(16.6);
+    assert_eq!(
+        fx.manager
+            .stage()
+            .sash_resize_state(fx.window())
+            .head_opacity,
+        1.0
+    );
+    fx.pointer_up(cur_center, Modifiers::empty());
+    fx.step(16.6);
+    assert_eq!(
+        fx.manager.stage().sash_resize_state(fx.window()).phase,
+        OverlayPhase::Hidden
+    );
+    assert_eq!(fx.window().parent(nodes.head_root), Some(hidden_park));
+    {
+        let (window, reactive) = fx.headless.window_and_reactive_mut(fx.win).expect("win");
+        fx.host.theme.set_config(reactive, ThemeConfig::default());
+        window.set_reduce_motion(false);
+    }
+
+    let pane_ids = fx.manager.stage().pane_ids();
+    let p_target = pane_ids[0].clone();
+    let p_close = pane_ids[2].clone();
+    fx.pointer_down(cur_center, Modifiers::empty());
+    fx.step(16.6);
+    {
+        let (window, reactive) = fx.headless.window_and_reactive_mut(fx.win).expect("win");
+        assert!(
+            fx.manager
+                .stage_mut()
+                .toggle_maximize(&p_target, window, reactive, &fx.host)
+        );
+    }
+    fx.pump_idle();
+    assert_eq!(
+        fx.manager.stage().sash_resize_state(fx.window()).phase,
+        OverlayPhase::Hidden
+    );
+    assert_eq!(fx.window().parent(nodes.head_root), Some(hidden_park));
+    {
+        let (window, reactive) = fx.headless.window_and_reactive_mut(fx.win).expect("win");
+        assert!(
+            fx.manager
+                .stage_mut()
+                .toggle_maximize(&p_target, window, reactive, &fx.host)
+        );
+    }
+    fx.pump_idle();
+
+    let cur_center = fx.sash_center(outer_split);
+    fx.pointer_down(cur_center, Modifiers::empty());
+    fx.step(16.6);
+    {
+        let (window, reactive) = fx.headless.window_and_reactive_mut(fx.win).expect("win");
+        let mut env = StageEnv::new(window, reactive, &fx.registry, &fx.host);
+        assert!(fx.manager.stage_mut().open_gallery(&p_target, &mut env));
+    }
+    fx.pump_idle();
+    assert_eq!(
+        fx.manager.stage().sash_resize_state(fx.window()).phase,
+        OverlayPhase::Hidden
+    );
+    {
+        let (window, reactive) = fx.headless.window_and_reactive_mut(fx.win).expect("win");
+        let mut env = StageEnv::new(window, reactive, &fx.registry, &fx.host);
+        let mut warm = WorkspaceWarmCache::default();
+        assert!(
+            fx.manager
+                .stage_mut()
+                .close_gallery(None, &mut env, &mut warm)
+        );
+    }
+    fx.pump_idle();
+
+    fx.pointer_down(cur_center, Modifiers::empty());
+    fx.step(16.6);
+    {
+        let (window, reactive) = fx.headless.window_and_reactive_mut(fx.win).expect("win");
+        let mut env = StageEnv::new(window, reactive, &fx.registry, &fx.host);
+        let added = fx
+            .manager
+            .split_pane(
+                &p_target,
+                SplitOrientation::Vertical,
+                SplitPlacement::After,
+                &mut env,
+            )
+            .expect("split");
+        assert!(
+            fx.manager
+                .close_pane(&added, env.window, env.reactive, env.host)
+        );
+    }
+    fx.pump_idle();
+    assert_eq!(fx.window().parent(nodes.head_root), Some(hidden_park));
+
+    let cur_center = fx.sash_center(outer_split);
+    fx.pointer_down(cur_center, Modifiers::empty());
+    fx.step(16.6);
+    fx.pointer_up(cur_center, Modifiers::empty());
+    fx.step(16.6);
+    {
+        let (window, reactive) = fx.headless.window_and_reactive_mut(fx.win).expect("win");
+        assert!(fx.manager.close_pane(&p_close, window, reactive, &fx.host));
+    }
+    fx.pump_idle();
+    assert_eq!(
+        fx.manager.stage().sash_resize_state(fx.window()).phase,
+        OverlayPhase::Hidden
+    );
+    assert_eq!(fx.window().parent(nodes.head_root), Some(hidden_park));
+
+    let remaining_split = fx.manager.stage().tree().split_ids()[0];
+    let rem_center = fx.sash_center(remaining_split);
+    fx.pointer_down(rem_center, Modifiers::empty());
+    fx.step(16.6);
+    {
+        let (window, reactive) = fx.headless.window_and_reactive_mut(fx.win).expect("win");
+        let mut warm = WorkspaceWarmCache::default();
+        let _ = fx
+            .manager
+            .stage_mut()
+            .dehydrate_and_unmount(window, reactive, &fx.host, &mut warm);
+    }
+}
+
+#[test]
+fn sash_resize_compact_typography_fallback_in_narrow_pane() {
+    let p_head = PaneSpec::widget("test.compact", None);
+    let p_tail = PaneSpec::widget("test.compact", None);
+    let layout = WorkspaceLayout::Split {
+        orientation: SplitOrientation::Horizontal,
+        ratio: SplitRatio::HALF,
+        head: Box::new(WorkspaceLayout::Pane { pane: p_head }),
+        tail: Box::new(WorkspaceLayout::Pane { pane: p_tail }),
+    };
+    let mut fx = SashTestFixture::new(
+        LogicalSize::new(px(600.0), px(400.0)),
+        ScaleFactor::ONE,
+        layout,
+    );
+    let split_id = fx.manager.stage().tree().split_ids()[0];
+    let nodes = fx.manager.stage().sash_resize_overlay_nodes();
+    let start = fx.sash_center(split_id);
+
+    fx.pointer_down(start, Modifiers::SHIFT);
+    fx.pump_idle();
+    let wide_snap = fx.manager.stage().sash_resize_state(fx.window());
+    assert!(!wide_snap.head_compact);
+    assert_eq!(
+        fx.window()
+            .text_content(nodes.head_pct_text)
+            .and_then(|c| c.style_override.as_ref())
+            .map(|s| s.font_size),
+        Some(px(32.0))
+    );
+    assert!(
+        !fx.window()
+            .layout_style(nodes.head_frac_text)
+            .expect("fl")
+            .is_display_none()
+    );
+
+    let narrow_pt = LogicalPoint::new(px(80.0), start.y);
+    fx.pointer_move(narrow_pt, Modifiers::empty());
+    fx.step(16.6);
+    let narrow_snap = fx.manager.stage().sash_resize_state(fx.window());
+    assert!(narrow_snap.head_compact);
+    assert!(!narrow_snap.tail_compact);
+    let w = fx.window();
+    let theme = fx.host.current_theme(fx.headless.reactive());
+    assert_eq!(
+        w.text_content(nodes.head_pct_text)
+            .and_then(|c| c.style_override.as_ref())
+            .map(|s| s.font_size),
+        Some(
+            theme
+                .text_style(TextRole::DisplayKpi, theme.palette.text_primary)
+                .font_size
+        )
+    );
+    assert!(
+        w.layout_style(nodes.head_top_spacer)
+            .expect("ts")
+            .is_display_none()
+    );
+    assert!(
+        w.layout_style(nodes.head_frac_text)
+            .expect("ft")
+            .is_display_none()
+    );
+
+    fx.pointer_up(narrow_pt, Modifiers::empty());
+    fx.pump_idle();
 }

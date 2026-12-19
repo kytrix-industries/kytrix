@@ -32,6 +32,7 @@ use widget::{
         InstrumentTabs, InstrumentTabsConfig, InstrumentTabsOptions, InstrumentTabsWarm,
     },
     pane::{
+        sash_resize::{OverlayPhase, PCT_LABELS, SashSnapStop},
         tree::DockZone,
         workspace::{StageEnv, WorkspaceManager},
     },
@@ -1299,4 +1300,332 @@ fn widget_engine_structural_perf_invariants() {
             "transitioning WidgetSurface to Ready(has_content=true) must settle immediately"
         );
     }
+
+    pump_idle(&mut headless, &mut manager);
+    let splits = manager.stage().tree().split_ids();
+    assert_eq!(splits.len(), 2);
+    let h_split = splits[1];
+    let h_sash = manager.stage().sash_node(h_split).expect("h sash");
+    let h_sash_center = headless
+        .window(win)
+        .expect("win")
+        .node_geometry(h_sash)
+        .expect("h sash geom")
+        .world_rect
+        .center();
+    let overlay_nodes_baseline = manager.stage().sash_resize_overlay_nodes();
+    let nodes_before_sash_cycles = headless.window(win).expect("win").live_node_count();
+    let mut sash_drag_lifecycle_zero_node_churn = 0u64;
+    for cycle in 0..10usize {
+        let mods = if cycle % 2 == 0 {
+            Modifiers::SHIFT
+        } else {
+            Modifiers::empty()
+        };
+        let cur_center = headless
+            .window(win)
+            .expect("win")
+            .node_geometry(manager.stage().sash_node(h_split).expect("sash"))
+            .expect("geom")
+            .world_rect
+            .center();
+        headless.inject_input(
+            win,
+            InputKind::PointerDown {
+                position: cur_center,
+                button: PointerButton::Primary,
+                modifiers: mods,
+            },
+        );
+        let _ = tick_and_step(&mut headless, &mut manager, 16.6);
+        for offset in [-45.0, 20.0, 0.0] {
+            headless.inject_input(
+                win,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(h_sash_center.x.value() + offset), cur_center.y),
+                    modifiers: mods,
+                },
+            );
+            let _ = tick_and_step(&mut headless, &mut manager, 16.6);
+        }
+        headless.inject_input(
+            win,
+            InputKind::PointerUp {
+                position: LogicalPoint::new(h_sash_center.x, cur_center.y),
+                button: PointerButton::Primary,
+                modifiers: mods,
+            },
+        );
+        pump_idle(&mut headless, &mut manager);
+        sash_drag_lifecycle_zero_node_churn += headless
+            .window(win)
+            .expect("win")
+            .live_node_count()
+            .abs_diff(nodes_before_sash_cycles)
+            as u64;
+        if manager.stage().sash_resize_overlay_nodes() != overlay_nodes_baseline {
+            sash_drag_lifecycle_zero_node_churn += 1;
+        }
+    }
+    assert_eq!(
+        sash_drag_lifecycle_zero_node_churn, 0,
+        "sash_drag_lifecycle_zero_node_churn"
+    );
+
+    pump_idle(&mut headless, &mut manager);
+    let fade_center = headless
+        .window(win)
+        .expect("win")
+        .node_geometry(manager.stage().sash_node(h_split).expect("sash"))
+        .expect("geom")
+        .world_rect
+        .center();
+    headless.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: fade_center,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = tick_and_step(&mut headless, &mut manager, 16.6);
+    let rebuilds_before_fade_in = headless.batch_rebuilds(win);
+    let mut sash_drag_fade_motion_only_zero_layout_zero_paint = 0u64;
+    for _ in 0..3 {
+        let out = tick_and_step(&mut headless, &mut manager, 16.6);
+        if !out.motion_only_update || out.did_layout || out.did_paint {
+            sash_drag_fade_motion_only_zero_layout_zero_paint += 1;
+        }
+    }
+    sash_drag_fade_motion_only_zero_layout_zero_paint += headless
+        .batch_rebuilds(win)
+        .saturating_sub(rebuilds_before_fade_in);
+    pump_idle(&mut headless, &mut manager);
+    headless.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: fade_center,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = tick_and_step(&mut headless, &mut manager, 16.6);
+    let rebuilds_before_fade_out = headless.batch_rebuilds(win);
+    for _ in 0..3 {
+        let out = tick_and_step(&mut headless, &mut manager, 16.6);
+        if !out.motion_only_update || out.did_layout || out.did_paint {
+            sash_drag_fade_motion_only_zero_layout_zero_paint += 1;
+        }
+    }
+    sash_drag_fade_motion_only_zero_layout_zero_paint += headless
+        .batch_rebuilds(win)
+        .saturating_sub(rebuilds_before_fade_out);
+    pump_idle(&mut headless, &mut manager);
+    assert_eq!(
+        sash_drag_fade_motion_only_zero_layout_zero_paint, 0,
+        "sash_drag_fade_motion_only_zero_layout_zero_paint"
+    );
+
+    pump_idle(&mut headless, &mut manager);
+    let detent_center = headless
+        .window(win)
+        .expect("win")
+        .node_geometry(manager.stage().sash_node(h_split).expect("sash"))
+        .expect("geom")
+        .world_rect
+        .center();
+    headless.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: detent_center,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::SHIFT,
+        },
+    );
+    pump_idle(&mut headless, &mut manager);
+    let rebuilds_before_detent = headless.batch_rebuilds(win);
+    let mut sash_drag_detent_hold_zero_layout_zero_paint = 0u64;
+    for step in 0..12 {
+        let dx = ((step % 5) as f32 - 2.0) * 1.5;
+        headless.inject_input(
+            win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(detent_center.x.value() + dx), detent_center.y),
+                modifiers: Modifiers::SHIFT,
+            },
+        );
+        let out = tick_and_step(&mut headless, &mut manager, 16.6);
+        if !out.idle || out.did_layout || out.did_paint {
+            sash_drag_detent_hold_zero_layout_zero_paint += 1;
+        }
+        if manager
+            .stage()
+            .sash_resize_state(headless.window(win).expect("win"))
+            .snapped_stop
+            != Some(SashSnapStop::Half)
+        {
+            sash_drag_detent_hold_zero_layout_zero_paint += 1;
+        }
+    }
+    sash_drag_detent_hold_zero_layout_zero_paint += headless
+        .batch_rebuilds(win)
+        .saturating_sub(rebuilds_before_detent);
+    headless.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: detent_center,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::SHIFT,
+        },
+    );
+    pump_idle(&mut headless, &mut manager);
+    assert_eq!(
+        sash_drag_detent_hold_zero_layout_zero_paint, 0,
+        "sash_drag_detent_hold_zero_layout_zero_paint"
+    );
+
+    pump_idle(&mut headless, &mut manager);
+    let sub_center = headless
+        .window(win)
+        .expect("win")
+        .node_geometry(manager.stage().sash_node(h_split).expect("sash"))
+        .expect("geom")
+        .world_rect
+        .center();
+    headless.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: sub_center,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    pump_idle(&mut headless, &mut manager);
+    let nodes_during_free = headless.window(win).expect("win").live_node_count();
+    let mut sash_drag_subpercent_and_percent_update_zero_overlay_node_churn = 0u64;
+    let pct_ver_before_sub = headless
+        .window(win)
+        .expect("win")
+        .text_content(overlay_nodes_baseline.head_pct_text)
+        .map_or(0, |c| c.version);
+    for dx in [0.5f32, 1.0, 1.5, 2.0] {
+        headless.inject_input(
+            win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(sub_center.x.value() + dx), sub_center.y),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let _ = tick_and_step(&mut headless, &mut manager, 16.6);
+        let w = headless.window(win).expect("win");
+        if w.live_node_count() != nodes_during_free
+            || manager.stage().sash_resize_overlay_nodes() != overlay_nodes_baseline
+        {
+            sash_drag_subpercent_and_percent_update_zero_overlay_node_churn += 1;
+        }
+        if w.text_content(overlay_nodes_baseline.head_pct_text)
+            .map_or(0, |c| c.version)
+            != pct_ver_before_sub
+        {
+            sash_drag_subpercent_and_percent_update_zero_overlay_node_churn += 1;
+        }
+    }
+    for dx in [-15.0f32, -30.0, -45.0] {
+        headless.inject_input(
+            win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(sub_center.x.value() + dx), sub_center.y),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let _ = tick_and_step(&mut headless, &mut manager, 16.6);
+        let w = headless.window(win).expect("win");
+        let snap = manager.stage().sash_resize_state(w);
+        let head_pct = snap.head_pct.expect("head_pct") as usize;
+        if w.live_node_count() != nodes_during_free
+            || manager.stage().sash_resize_overlay_nodes() != overlay_nodes_baseline
+            || w.text(overlay_nodes_baseline.head_pct_text) != Some(PCT_LABELS[head_pct])
+        {
+            sash_drag_subpercent_and_percent_update_zero_overlay_node_churn += 1;
+        }
+    }
+    headless.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: sub_center,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    pump_idle(&mut headless, &mut manager);
+    assert_eq!(
+        sash_drag_subpercent_and_percent_update_zero_overlay_node_churn, 0,
+        "sash_drag_subpercent_and_percent_update_zero_overlay_node_churn"
+    );
+
+    pump_idle(&mut headless, &mut manager);
+    let shift_center = headless
+        .window(win)
+        .expect("win")
+        .node_geometry(manager.stage().sash_node(h_split).expect("sash"))
+        .expect("geom")
+        .world_rect
+        .center();
+    headless.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: shift_center,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let unsnapped_pt = LogicalPoint::new(px(shift_center.x.value() - 95.0), shift_center.y);
+    headless.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: unsnapped_pt,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    pump_idle(&mut headless, &mut manager);
+    assert_eq!(
+        manager
+            .stage()
+            .sash_resize_state(headless.window(win).expect("win"))
+            .phase,
+        OverlayPhase::Active
+    );
+    let mut sash_drag_shift_toggle_isolated_from_pane_body_layout = 0u64;
+    for (code, state, mods) in [
+        (KeyCode::ShiftLeft, KeyState::Down, Modifiers::SHIFT),
+        (KeyCode::ShiftLeft, KeyState::Up, Modifiers::empty()),
+    ] {
+        headless.inject_input(
+            win,
+            InputKind::Key {
+                code,
+                state,
+                modifiers: mods,
+                repeat: false,
+                text: None,
+            },
+        );
+        let out = tick_and_step(&mut headless, &mut manager, 16.6);
+        if out.did_layout && out.layout_report.nodes_snapped >= 80 {
+            sash_drag_shift_toggle_isolated_from_pane_body_layout += 1;
+        }
+    }
+    headless.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: unsnapped_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    pump_idle(&mut headless, &mut manager);
+    assert_eq!(
+        sash_drag_shift_toggle_isolated_from_pane_body_layout, 0,
+        "sash_drag_shift_toggle_isolated_from_pane_body_layout"
+    );
 }

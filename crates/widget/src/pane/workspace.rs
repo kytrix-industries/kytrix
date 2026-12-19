@@ -5,7 +5,7 @@ use market_model::venue::VenueMask;
 use smol_str::SmolStr;
 use ui::{
     app::Window,
-    event::{KeyCode, PointerButton},
+    event::{KeyCode, Modifiers, PointerButton},
     interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
     kit::context::UiContext,
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
@@ -33,7 +33,6 @@ use crate::{
         drag::{
             CachedDropPane, DragOrigin, DropPreviewOverlay, FloatingDragOverlay,
             PaneDragController, PaneDragPhase, PaneDragStateSnapshot, PaneFlightAnim,
-            SashDragSession,
         },
         gallery::{
             state::{GalleryAction, GalleryPhase, GalleryStateSnapshot},
@@ -45,6 +44,10 @@ use crate::{
             SplitAnimKind, SplitFlexAnim, SplitFlexSpec, clear_pane_transition_motion,
             find_ready_collapses, handles_finished, start_pane_enter_motion,
             start_pane_exit_motion,
+        },
+        sash_resize::{
+            SashDragOutcome, SashDragSession, SashResizeOverlay, SashResizeOverlayNodes,
+            SashResizeStateSnapshot, SashSnapStop,
         },
         tree::{DockZone, ParentSplitInfo, SplitNode, SplitPlacement, SplitSide, SplitTree},
     },
@@ -67,9 +70,17 @@ enum StagePointerEvent {
     SashDown {
         split_id: SplitId,
         position: LogicalPoint,
+        modifiers: Modifiers,
     },
-    PointerMove(LogicalPoint),
-    PointerUp(LogicalPoint),
+    PointerMove {
+        position: LogicalPoint,
+        modifiers: Modifiers,
+    },
+    PointerUp {
+        position: LogicalPoint,
+        modifiers: Modifiers,
+    },
+    ShiftModifierChanged(bool),
     PointerCancel,
     Escape,
 }
@@ -198,6 +209,7 @@ pub struct WorkspaceStage {
     lifecycle: PaneLifecycleState<PaneRuntime>,
     drop_overlay: DropPreviewOverlay,
     floating_drag: FloatingDragOverlay,
+    sash_resize_overlay: SashResizeOverlay,
     gallery: GalleryOverlay,
     gallery_needs_refresh: bool,
     active_popover: Option<ActivePanePopover>,
@@ -239,6 +251,8 @@ impl WorkspaceStage {
         );
         let drop_overlay = DropPreviewOverlay::mount(&mut ui, stage_root);
         let floating_drag = FloatingDragOverlay::mount(&mut ui, stage_root);
+        let sash_resize_overlay =
+            SashResizeOverlay::mount(&mut ui, stage_root, hidden_park, &env.host.language);
         let gallery = GalleryOverlay::mount(&mut ui, stage_root);
 
         let pointer_events: PointerEventQueue = Rc::new(RefCell::new(Vec::new()));
@@ -266,6 +280,7 @@ impl WorkspaceStage {
             lifecycle: PaneLifecycleState::default(),
             drop_overlay,
             floating_drag,
+            sash_resize_overlay,
             gallery,
             gallery_needs_refresh: false,
             active_popover: None,
@@ -333,6 +348,7 @@ impl WorkspaceStage {
             || self.drag_state.phase.is_settling()
             || self.drop_overlay.is_animating(window)
             || self.floating_drag.is_host_animating(window)
+            || self.sash_resize_overlay.is_animating(window)
     }
 
     pub fn lifecycle_state(&self) -> PaneLifecycleSnapshot {
@@ -375,6 +391,14 @@ impl WorkspaceStage {
 
     pub fn gallery_state(&self, registry: &WidgetRegistry) -> GalleryStateSnapshot {
         self.gallery.snapshot(registry)
+    }
+
+    pub fn sash_resize_state(&self, window: &Window) -> SashResizeStateSnapshot {
+        self.sash_resize_overlay.snapshot(window)
+    }
+
+    pub const fn sash_resize_overlay_nodes(&self) -> SashResizeOverlayNodes {
+        self.sash_resize_overlay.nodes()
     }
 
     pub fn open_gallery(&mut self, pane_id: &PaneId, env: &mut StageEnv<'_>) -> bool {
@@ -1391,7 +1415,10 @@ impl WorkspaceStage {
         &mut self,
         split_id: SplitId,
         start_pos: LogicalPoint,
+        modifiers: Modifiers,
         window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
     ) -> bool {
         let Some(ratio) = self.tree.ratio(split_id) else {
             return false;
@@ -1400,6 +1427,8 @@ impl WorkspaceStage {
             return false;
         };
         let sash = nodes.sash;
+        let head_slot = nodes.head_slot;
+        let tail_slot = nodes.tail_slot;
         let container_rect = window
             .node_geometry(nodes.container)
             .map_or(LogicalRect::default(), |g| g.world_rect);
@@ -1415,48 +1444,120 @@ impl WorkspaceStage {
         ) else {
             return false;
         };
-        let (container_extent, head_min, tail_min) = match orientation {
-            SplitOrientation::Horizontal => (
-                (container_rect.size.width.value() - SASH_THICKNESS_PX).max(1.0),
-                head_min_sz.width.value(),
-                tail_min_sz.width.value(),
-            ),
-            SplitOrientation::Vertical => (
-                (container_rect.size.height.value() - SASH_THICKNESS_PX).max(1.0),
-                head_min_sz.height.value(),
-                tail_min_sz.height.value(),
-            ),
+        let (head_min, tail_min) = match orientation {
+            SplitOrientation::Horizontal => (head_min_sz.width.value(), tail_min_sz.width.value()),
+            SplitOrientation::Vertical => (head_min_sz.height.value(), tail_min_sz.height.value()),
         };
-        self.drag.begin_sash(SashDragSession {
+        let snap_enabled = modifiers.contains(Modifiers::SHIFT);
+        let session = SashDragSession::new(
             split_id,
             orientation,
-            original_ratio: ratio,
+            ratio,
             start_pos,
-            container_extent,
-            head_min,
-            tail_min,
-        });
+            container_rect.size,
+            (head_min, tail_min),
+            snap_enabled,
+        );
+        let initial_ratio = session.snapped_stop.map_or(ratio, SashSnapStop::ratio);
+        let outcome = SashDragOutcome {
+            ratio: initial_ratio,
+            snapped_stop: session.snapped_stop,
+            snap_enabled,
+        };
+        let side_sizes = session.side_sizes(outcome.ratio);
+        self.drag.begin_sash(session);
+        self.apply_split_ratio(split_id, outcome.ratio, window);
+        {
+            let theme = host.current_theme(reactive);
+            let mut ui = UiContext::new(window, theme);
+            self.sash_resize_overlay.activate(
+                &mut ui,
+                &host.language,
+                split_id,
+                (head_slot, tail_slot),
+                outcome,
+                side_sizes,
+            );
+        }
         window.capture_pointer(sash);
         true
     }
 
-    pub fn update_sash_drag(&mut self, current_pos: LogicalPoint, window: &mut Window) -> bool {
-        let Some(session) = self.drag.sash_drag.as_ref() else {
+    pub fn update_sash_drag(
+        &mut self,
+        current_pos: LogicalPoint,
+        modifiers: Modifiers,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) -> bool {
+        let Some(session) = self.drag.sash_drag.as_mut() else {
             return false;
         };
         let split_id = session.split_id;
-        let next_ratio = session.compute_ratio(current_pos);
-        self.apply_split_ratio(split_id, next_ratio, window)
+        let snap_enabled = modifiers.contains(Modifiers::SHIFT);
+        let outcome = session.solve(current_pos, snap_enabled);
+        let side_sizes = session.side_sizes(outcome.ratio);
+        let applied = self.apply_split_ratio(split_id, outcome.ratio, window);
+        let theme = host.current_theme(reactive);
+        let mut ui = UiContext::new(window, theme);
+        self.sash_resize_overlay
+            .update(&mut ui, &host.language, outcome, side_sizes);
+        applied
     }
 
-    pub fn cancel_sash_drag(&mut self, window: &mut Window) -> bool {
-        let Some((split_id, original)) = self.drag.cancel_sash() else {
+    pub fn update_sash_drag_modifiers(
+        &mut self,
+        snap_enabled: bool,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) -> bool {
+        let Some(session) = self.drag.sash_drag.as_mut() else {
             return false;
         };
-        if let Some(nodes) = self.split_containers.get(&split_id) {
+        if session.snap_enabled == snap_enabled {
+            return true;
+        }
+        let split_id = session.split_id;
+        let outcome = session.resolve_for_modifiers(snap_enabled);
+        let side_sizes = session.side_sizes(outcome.ratio);
+        let applied = self.apply_split_ratio(split_id, outcome.ratio, window);
+        let theme = host.current_theme(reactive);
+        let mut ui = UiContext::new(window, theme);
+        self.sash_resize_overlay
+            .update(&mut ui, &host.language, outcome, side_sizes);
+        applied
+    }
+
+    pub fn cancel_sash_drag(
+        &mut self,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) -> bool {
+        let Some(session) = self.drag.sash_drag.take() else {
+            return false;
+        };
+        if let Some(nodes) = self.split_containers.get(&session.split_id) {
             window.release_pointer(nodes.sash);
         }
-        self.apply_split_ratio(split_id, original, window)
+        let outcome = SashDragOutcome {
+            ratio: session.original_ratio,
+            snapped_stop: None,
+            snap_enabled: session.snap_enabled,
+        };
+        let side_sizes = session.side_sizes(session.original_ratio);
+        let applied = self.apply_split_ratio(session.split_id, session.original_ratio, window);
+        {
+            let theme = host.current_theme(reactive);
+            let mut ui = UiContext::new(window, theme);
+            self.sash_resize_overlay
+                .update(&mut ui, &host.language, outcome, side_sizes);
+        }
+        self.sash_resize_overlay
+            .begin_fade_out(window, self.hidden_park);
+        applied
     }
 
     pub fn finish_sash_drag(&mut self, window: &mut Window) -> bool {
@@ -1466,6 +1567,8 @@ impl WorkspaceStage {
         if let Some(nodes) = self.split_containers.get(&split_id) {
             window.release_pointer(nodes.sash);
         }
+        self.sash_resize_overlay
+            .begin_fade_out(window, self.hidden_park);
         self.document_dirty = true;
         true
     }
@@ -1577,7 +1680,7 @@ impl WorkspaceStage {
         host: &WidgetHost,
     ) -> bool {
         if self.drag.sash_drag.is_some() {
-            return self.cancel_sash_drag(window);
+            return self.cancel_sash_drag(window, reactive, host);
         }
         if self.drag.pane_drag.is_some() {
             return self.cancel_pane_drag(window, reactive, host);
@@ -2244,6 +2347,7 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) {
+        self.sash_resize_overlay.tick(window, self.hidden_park);
         if !self.drag_state.phase.is_visual_active() {
             return;
         }
@@ -2368,6 +2472,14 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) {
+        if let Some((split_id, original)) = self.drag.cancel_sash() {
+            if let Some(nodes) = self.split_containers.get(&split_id) {
+                window.release_pointer(nodes.sash);
+            }
+            self.apply_split_ratio(split_id, original, window);
+        }
+        self.sash_resize_overlay
+            .deactivate_immediate(window, self.hidden_park);
         window.release_pointer(self.floating_drag.capture_node());
         let _ = self.drag.cancel_pane_drag();
         let was_phase = self.drag_state.phase;
@@ -2532,6 +2644,7 @@ impl WorkspaceStage {
             SplitOrientation::Horizontal => (
                 LayoutStyle::default()
                     .column()
+                    .relative()
                     .height_percent(1.0)
                     .flex_grow(r)
                     .flex_basis(px(0.0))
@@ -2542,6 +2655,7 @@ impl WorkspaceStage {
                     .flex_shrink(0.0),
                 LayoutStyle::default()
                     .column()
+                    .relative()
                     .height_percent(1.0)
                     .flex_grow(1.0 - r)
                     .flex_basis(px(0.0))
@@ -2550,6 +2664,7 @@ impl WorkspaceStage {
             SplitOrientation::Vertical => (
                 LayoutStyle::default()
                     .column()
+                    .relative()
                     .width_percent(1.0)
                     .flex_grow(r)
                     .flex_basis(px(0.0))
@@ -2560,6 +2675,7 @@ impl WorkspaceStage {
                     .flex_shrink(0.0),
                 LayoutStyle::default()
                     .column()
+                    .relative()
                     .width_percent(1.0)
                     .flex_grow(1.0 - r)
                     .flex_basis(px(0.0))
@@ -2601,30 +2717,50 @@ impl WorkspaceStage {
             std::mem::take(&mut *self.pointer_events.borrow_mut());
         for ev in pointer_events {
             match ev {
-                StagePointerEvent::SashDown { split_id, position } => {
-                    self.finalize_drag_immediate(window, reactive, host);
+                StagePointerEvent::SashDown {
+                    split_id,
+                    position,
+                    modifiers,
+                } => {
+                    if self.drag.sash_drag.is_some()
+                        || self.drag.pane_drag.is_some()
+                        || self.drag_state.phase.is_visual_active()
+                    {
+                        self.finalize_drag_immediate(window, reactive, host);
+                    }
                     self.finalize_lifecycle_immediate(window, reactive, host);
-                    self.begin_sash_drag(split_id, position, window);
+                    self.begin_sash_drag(split_id, position, modifiers, window, reactive, host);
                 }
-                StagePointerEvent::PointerMove(pos) => {
+                StagePointerEvent::PointerMove {
+                    position,
+                    modifiers,
+                } => {
                     if self.drag.sash_drag.is_some() {
-                        self.update_sash_drag(pos, window);
+                        self.update_sash_drag(position, modifiers, window, reactive, host);
                     } else if self.drag.pane_drag.is_some() {
-                        self.update_pane_drag(pos, window, reactive, host);
+                        self.update_pane_drag(position, window, reactive, host);
                     }
                 }
-                StagePointerEvent::PointerUp(pos) => {
+                StagePointerEvent::PointerUp {
+                    position,
+                    modifiers,
+                } => {
                     if self.drag.sash_drag.is_some() {
-                        self.update_sash_drag(pos, window);
+                        self.update_sash_drag(position, modifiers, window, reactive, host);
                         self.finish_sash_drag(window);
                     } else if self.drag.pane_drag.is_some() {
-                        self.update_pane_drag(pos, window, reactive, host);
+                        self.update_pane_drag(position, window, reactive, host);
                         self.finish_pane_drag(window, reactive, registry, host, warm_cache);
+                    }
+                }
+                StagePointerEvent::ShiftModifierChanged(snap_enabled) => {
+                    if self.drag.sash_drag.is_some() {
+                        self.update_sash_drag_modifiers(snap_enabled, window, reactive, host);
                     }
                 }
                 StagePointerEvent::PointerCancel | StagePointerEvent::Escape => {
                     if self.drag.sash_drag.is_some() {
-                        self.cancel_sash_drag(window);
+                        self.cancel_sash_drag(window, reactive, host);
                     } else if self.drag.pane_drag.is_some() {
                         self.cancel_pane_drag(window, reactive, host);
                     } else if self.active_popover.is_some() {
@@ -2875,6 +3011,8 @@ impl WorkspaceStage {
             let mut ui = UiContext::new(window, theme);
             self.drop_overlay.refresh_theme(&mut ui);
             self.floating_drag.refresh_theme(&mut ui);
+            self.sash_resize_overlay
+                .refresh_theme_or_locale(&mut ui, &host.language);
         }
         self.rebuild_split_dom(window, reactive, host);
         let lifecycle_specs: Vec<(SplitId, SplitFlexSpec, f32)> = self
@@ -3153,9 +3291,13 @@ impl WorkspaceStage {
         ratio: SplitRatio,
         window: &mut Window,
     ) -> bool {
-        if !self.tree.set_ratio(split_id, ratio) {
+        let Some(prev) = self.tree.ratio(split_id) else {
             return false;
+        };
+        if prev == ratio {
+            return true;
         }
+        self.tree.set_ratio(split_id, ratio);
         if let Some(nodes) = self.split_containers.get(&split_id) {
             let r = ratio.get();
             if let Some(mut next) = window.layout_style(nodes.head_slot) {
@@ -3166,7 +3308,6 @@ impl WorkspaceStage {
                 next.taffy.flex_grow = 1.0 - r;
                 let _ = window.set_layout_style(nodes.tail_slot, next);
             }
-            window.mark_scene_dirty();
         }
         true
     }
@@ -3177,6 +3318,15 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) {
+        let parked_sash_split = self
+            .sash_resize_overlay
+            .park_before_split_dom_rebuild(window, self.hidden_park);
+        let recapture_sash = self.drag.sash_drag.as_ref().and_then(|s| {
+            self.split_containers
+                .get(&s.split_id)
+                .filter(|n| window.pointer_capture() == Some(n.sash))
+                .map(|_| s.split_id)
+        });
         let active_gallery_pane = self.gallery.active_pane().cloned();
         let morph_pane_layer = self.gallery.morph_pane_layer();
         let hoisted_drag_pane = self.drag_state.hoisted_pane.clone();
@@ -3206,6 +3356,10 @@ impl WorkspaceStage {
         if let Some(max_id) = &self.maximized
             && let Some(pane) = self.panes.get(max_id)
         {
+            if parked_sash_split.is_some() {
+                self.sash_resize_overlay
+                    .deactivate_immediate(window, self.hidden_park);
+            }
             if active_gallery_pane.as_ref() == Some(max_id) {
                 let mut ui = UiContext::new(window, theme);
                 self.gallery
@@ -3230,9 +3384,28 @@ impl WorkspaceStage {
             pane_mins.insert(id.clone(), sz);
         }
         let root_clone = self.tree.root().clone();
-        let mut ui = UiContext::new(window, theme);
-        self.mount_split_node(&mut ui, self.layout_root, &root_clone, &pane_mins);
-        ui.window.mark_scene_dirty();
+        {
+            let mut ui = UiContext::new(window, theme);
+            self.mount_split_node(&mut ui, self.layout_root, &root_clone, &pane_mins);
+        }
+        if let Some(split_id) = parked_sash_split {
+            if let Some(nodes) = self.split_containers.get(&split_id) {
+                self.sash_resize_overlay.reattach_after_split_dom_rebuild(
+                    window,
+                    nodes.head_slot,
+                    nodes.tail_slot,
+                );
+            } else {
+                self.sash_resize_overlay
+                    .deactivate_immediate(window, self.hidden_park);
+            }
+        }
+        if let Some(split_id) = recapture_sash
+            && let Some(nodes) = self.split_containers.get(&split_id)
+        {
+            window.capture_pointer(nodes.sash);
+        }
+        window.mark_scene_dirty();
     }
 
     fn mount_split_container(
@@ -3264,6 +3437,7 @@ impl WorkspaceStage {
             SplitOrientation::Horizontal => (
                 LayoutStyle::default()
                     .column()
+                    .relative()
                     .height_percent(1.0)
                     .flex_grow(r)
                     .flex_basis(px(0.0))
@@ -3274,6 +3448,7 @@ impl WorkspaceStage {
                     .flex_shrink(0.0),
                 LayoutStyle::default()
                     .column()
+                    .relative()
                     .height_percent(1.0)
                     .flex_grow(1.0 - r)
                     .flex_basis(px(0.0))
@@ -3283,6 +3458,7 @@ impl WorkspaceStage {
             SplitOrientation::Vertical => (
                 LayoutStyle::default()
                     .column()
+                    .relative()
                     .width_percent(1.0)
                     .flex_grow(r)
                     .flex_basis(px(0.0))
@@ -3293,6 +3469,7 @@ impl WorkspaceStage {
                     .flex_shrink(0.0),
                 LayoutStyle::default()
                     .column()
+                    .relative()
                     .width_percent(1.0)
                     .flex_grow(1.0 - r)
                     .flex_basis(px(0.0))
@@ -3600,6 +3777,12 @@ impl WorkspaceStage {
             .tree
             .collect_split_ids_in_side(split_id, collapsed_side);
         let ancestors = self.tree.ancestor_splits_of_split(split_id);
+        self.sash_resize_overlay
+            .handle_split_removed(window, self.hidden_park, split_id);
+        for &nested_id in &dead_nested {
+            self.sash_resize_overlay
+                .handle_split_removed(window, self.hidden_park, nested_id);
+        }
         for nested_id in dead_nested {
             self.split_containers.remove(&nested_id);
             self.lifecycle.split_anims.remove(&nested_id);
@@ -4060,13 +4243,16 @@ fn wire_sash_pointer_down(
         if let RoutedEvent::PointerDown {
             position,
             button: PointerButton::Primary,
+            modifiers,
             ..
         } = ev.event
         {
             win.capture_pointer(sash);
-            queue
-                .borrow_mut()
-                .push(StagePointerEvent::SashDown { split_id, position });
+            queue.borrow_mut().push(StagePointerEvent::SashDown {
+                split_id,
+                position,
+                modifiers,
+            });
             return Propagation::Stop;
         }
         Propagation::Continue
@@ -4076,16 +4262,25 @@ fn wire_sash_pointer_down(
 fn wire_stage_pointer_events(window: &mut Window, stage_root: NodeId, queue: PointerEventQueue) {
     let handler = Rc::new(RefCell::new(
         move |ev: &ui::interaction::DispatchedEvent| match ev.event {
-            RoutedEvent::PointerMove { position, .. } => {
-                queue
-                    .borrow_mut()
-                    .push(StagePointerEvent::PointerMove(position));
+            RoutedEvent::PointerMove {
+                position,
+                modifiers,
+            } => {
+                queue.borrow_mut().push(StagePointerEvent::PointerMove {
+                    position,
+                    modifiers,
+                });
                 Propagation::Continue
             }
-            RoutedEvent::PointerUp { position, .. } => {
-                queue
-                    .borrow_mut()
-                    .push(StagePointerEvent::PointerUp(position));
+            RoutedEvent::PointerUp {
+                position,
+                modifiers,
+                ..
+            } => {
+                queue.borrow_mut().push(StagePointerEvent::PointerUp {
+                    position,
+                    modifiers,
+                });
                 Propagation::Continue
             }
             RoutedEvent::PointerCancel => {
@@ -4097,6 +4292,27 @@ fn wire_stage_pointer_events(window: &mut Window, stage_root: NodeId, queue: Poi
                 ..
             } => {
                 queue.borrow_mut().push(StagePointerEvent::Escape);
+                Propagation::Continue
+            }
+            RoutedEvent::KeyDown {
+                key: KeyCode::ShiftLeft | KeyCode::ShiftRight,
+                repeat: false,
+                ..
+            } => {
+                queue
+                    .borrow_mut()
+                    .push(StagePointerEvent::ShiftModifierChanged(true));
+                Propagation::Continue
+            }
+            RoutedEvent::KeyUp {
+                key: KeyCode::ShiftLeft | KeyCode::ShiftRight,
+                modifiers,
+            } => {
+                queue
+                    .borrow_mut()
+                    .push(StagePointerEvent::ShiftModifierChanged(
+                        modifiers.contains(Modifiers::SHIFT),
+                    ));
                 Propagation::Continue
             }
             _ => Propagation::Continue,

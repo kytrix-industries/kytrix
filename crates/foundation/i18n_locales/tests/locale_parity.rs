@@ -186,6 +186,30 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
     );
     assert_eq!(
         catalog
+            .try_text(Locale::ZhCn, "window.pane.sash_snap_hint")
+            .as_deref(),
+        Some("按住开启比例吸附")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "window.pane.sash_snap_hint")
+            .as_deref(),
+        Some("Hold to snap ratios")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "window.pane.sash_snap_active")
+            .as_deref(),
+        Some("已开启比例吸附")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "window.pane.sash_snap_active")
+            .as_deref(),
+        Some("Ratio snap active")
+    );
+    assert_eq!(
+        catalog
             .try_text(Locale::ZhCn, "window.pane.select_instrument")
             .as_deref(),
         Some("选择标的")
