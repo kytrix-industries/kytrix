@@ -19,10 +19,11 @@ use crate::{
     services::LanguageState,
 };
 
-pub const SASH_SNAP_ENTER_PX: f32 = 8.0;
-pub const SASH_SNAP_EXIT_PX: f32 = 12.0;
-pub const SASH_MIN_STOP_GAP_RATIO: f32 = 0.05;
+pub const SASH_SNAP_ENTER_PX: f32 = 16.0;
+pub const SASH_SNAP_EXIT_PX: f32 = 28.0;
 
+const SASH_ENTER_GAP_FRACTION: f32 = 0.35;
+const SASH_EXIT_GAP_FRACTION: f32 = 0.48;
 const SASH_INITIAL_MATCH_TOLERANCE_BPS: u16 = 5;
 const SASH_OVERLAY_FADE_IN_S: f64 = 0.10;
 const SASH_OVERLAY_FADE_OUT_S: f64 = 0.10;
@@ -42,61 +43,35 @@ pub const PCT_LABELS: [&str; 101] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SashSnapStop {
-    OneFifth,
     OneFourth,
     OneThird,
     Half,
     TwoThirds,
     ThreeFourths,
-    FourFifths,
 }
 
 impl SashSnapStop {
-    pub const ALL: [Self; 7] = [
-        Self::OneFifth,
+    pub const ALL: [Self; 5] = [
         Self::OneFourth,
         Self::OneThird,
         Self::Half,
         Self::TwoThirds,
         Self::ThreeFourths,
-        Self::FourFifths,
     ];
 
     pub const fn ratio(self) -> SplitRatio {
         let bps = match self {
-            Self::OneFifth => 2000,
             Self::OneFourth => 2500,
             Self::OneThird => 3333,
             Self::Half => 5000,
             Self::TwoThirds => 6667,
             Self::ThreeFourths => 7500,
-            Self::FourFifths => 8000,
         };
         SplitRatio::from_bps_clamped(bps)
     }
 
-    pub const fn head_fraction_label(self) -> &'static str {
-        match self {
-            Self::OneFifth => "1/5",
-            Self::OneFourth => "1/4",
-            Self::OneThird => "1/3",
-            Self::Half => "1/2",
-            Self::TwoThirds => "2/3",
-            Self::ThreeFourths => "3/4",
-            Self::FourFifths => "4/5",
-        }
-    }
-
-    pub const fn tail_fraction_label(self) -> &'static str {
-        match self {
-            Self::OneFifth => "4/5",
-            Self::OneFourth => "3/4",
-            Self::OneThird => "2/3",
-            Self::Half => "1/2",
-            Self::TwoThirds => "1/3",
-            Self::ThreeFourths => "1/4",
-            Self::FourFifths => "1/5",
-        }
+    pub const fn min_neighbor_gap_ratio(self) -> f32 {
+        STOP_MIN_GAP_RATIO[self as usize]
     }
 }
 
@@ -117,7 +92,17 @@ pub fn percentage_label(pct: u8) -> &'static str {
     PCT_LABELS[(pct as usize).min(100)]
 }
 
-const STOP_BPS: [u16; 7] = [2000, 2500, 3333, 5000, 6667, 7500, 8000];
+const STOP_BPS: [u16; 5] = [2500, 3333, 5000, 6667, 7500];
+const STOP_MIN_GAP_RATIO: [f32; 5] = [0.0833, 0.0833, 0.1667, 0.0833, 0.0833];
+
+fn clamp_stop_thresholds_px(container_extent: f32, stop: SashSnapStop) -> (f32, f32) {
+    let gap_px = container_extent.max(0.0) * stop.min_neighbor_gap_ratio();
+    let enter_px = SASH_SNAP_ENTER_PX.min(gap_px * SASH_ENTER_GAP_FRACTION);
+    let exit_px = SASH_SNAP_EXIT_PX
+        .min(gap_px * SASH_EXIT_GAP_FRACTION)
+        .max(enter_px);
+    (enter_px, exit_px)
+}
 
 #[derive(Clone, Debug)]
 pub struct SashDragSession {
@@ -137,8 +122,8 @@ pub struct SashDragSession {
     inv_extent: f32,
     min_r: f32,
     max_r: f32,
-    enter_bps: u16,
-    exit_bps: u16,
+    enter_bps: [u16; 5],
+    exit_bps: [u16; 5],
     reachable_mask: u8,
 }
 
@@ -165,24 +150,24 @@ impl SashDragSession {
                 let max_r = (1.0 - min_extents.1 * inv).clamp(0.52, 0.95);
                 let min_bps = SplitRatio::clamped(min_r).bps();
                 let max_bps = SplitRatio::clamped(max_r).bps();
-                let min_gap_px = container_extent * SASH_MIN_STOP_GAP_RATIO;
-                let enter_px = SASH_SNAP_ENTER_PX.min(min_gap_px * 0.35);
-                let exit_px = SASH_SNAP_EXIT_PX.min(min_gap_px * 0.48).max(enter_px);
-                let enter_bps = ((enter_px * 10_000.0) / container_extent + 1e-4)
-                    .floor()
-                    .clamp(0.0, 10_000.0) as u16;
-                let exit_bps = ((exit_px * 10_000.0) / container_extent + 1e-4)
-                    .floor()
-                    .clamp(0.0, 10_000.0) as u16;
+                let mut enter_bps = [0u16; 5];
+                let mut exit_bps = [0u16; 5];
                 let mut mask = 0u8;
-                for (idx, &bps) in STOP_BPS.iter().enumerate() {
+                for (idx, (&stop, &bps)) in SashSnapStop::ALL.iter().zip(&STOP_BPS).enumerate() {
+                    let (enter_px, exit_px) = clamp_stop_thresholds_px(container_extent, stop);
+                    enter_bps[idx] = ((enter_px * 10_000.0) / container_extent + 1e-4)
+                        .floor()
+                        .clamp(0.0, 10_000.0) as u16;
+                    exit_bps[idx] = ((exit_px * 10_000.0) / container_extent + 1e-4)
+                        .floor()
+                        .clamp(0.0, 10_000.0) as u16;
                     if bps >= min_bps && bps <= max_bps {
                         mask |= 1u8 << idx;
                     }
                 }
                 (inv, min_r, max_r, enter_bps, exit_bps, mask)
             } else {
-                (0.0, 0.05, 0.95, 0, 0, 0)
+                (0.0, 0.05, 0.95, [0; 5], [0; 5], 0)
             };
         let mut session = Self {
             split_id,
@@ -223,11 +208,11 @@ impl SashDragSession {
         session
     }
 
-    pub fn effective_snap_thresholds(&self) -> (f32, f32) {
-        let min_gap_px = self.container_extent.max(0.0) * SASH_MIN_STOP_GAP_RATIO;
-        let enter_px = SASH_SNAP_ENTER_PX.min(min_gap_px * 0.35);
-        let exit_px = SASH_SNAP_EXIT_PX.min(min_gap_px * 0.48).max(enter_px);
-        (enter_px, exit_px)
+    pub fn effective_snap_thresholds(&self, stop: SashSnapStop) -> (f32, f32) {
+        if self.container_extent <= 1.0 {
+            return (0.0, 0.0);
+        }
+        clamp_stop_thresholds_px(self.container_extent, stop)
     }
 
     #[inline]
@@ -265,7 +250,7 @@ impl SashDragSession {
         let mask = self.reachable_mask;
         if let Some(cur) = self.snapped_stop {
             let idx = cur as usize;
-            if (mask & (1u8 << idx)) != 0 && raw_bps.abs_diff(STOP_BPS[idx]) <= self.exit_bps {
+            if (mask & (1u8 << idx)) != 0 && raw_bps.abs_diff(STOP_BPS[idx]) <= self.exit_bps[idx] {
                 return SashDragOutcome {
                     ratio: cur.ratio(),
                     snapped_stop: Some(cur),
@@ -275,7 +260,7 @@ impl SashDragSession {
         }
 
         for (idx, &bps) in STOP_BPS.iter().enumerate() {
-            if (mask & (1u8 << idx)) != 0 && raw_bps.abs_diff(bps) <= self.enter_bps {
+            if (mask & (1u8 << idx)) != 0 && raw_bps.abs_diff(bps) <= self.enter_bps[idx] {
                 let stop = SashSnapStop::ALL[idx];
                 self.snapped_stop = Some(stop);
                 return SashDragOutcome {
@@ -333,13 +318,9 @@ pub enum OverlayPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SashResizeOverlayNodes {
     pub head_root: NodeId,
-    pub head_top_spacer: NodeId,
     pub head_pct_text: NodeId,
-    pub head_frac_text: NodeId,
     pub tail_root: NodeId,
-    pub tail_top_spacer: NodeId,
     pub tail_pct_text: NodeId,
-    pub tail_frac_text: NodeId,
     pub hint_wrapper: NodeId,
     pub hint_pill: NodeId,
     pub hint_kbd: NodeId,
@@ -365,11 +346,8 @@ pub struct SashResizeStateSnapshot {
 
 struct SideOverlayNodes {
     root: NodeId,
-    top_spacer: NodeId,
     pct_text: NodeId,
-    frac_text: NodeId,
     last_pct: Option<u8>,
-    last_frac: Option<&'static str>,
     last_snapped: Option<bool>,
     last_compact: Option<bool>,
 }
@@ -401,13 +379,6 @@ impl SideOverlayNodes {
         ctx.window
             .set_motion_scalar(root, PropertyKind::Opacity, 0.0);
 
-        let top_spacer = ctx.mount_box(
-            root,
-            LayoutStyle::default().height(px(18.0)),
-            VisualStyle::default(),
-        );
-        ctx.window.set_pointer_transparent(top_spacer, true);
-
         let pct_style = ctx
             .theme
             .text_style(TextRole::DisplayStage, p.text_primary)
@@ -421,40 +392,16 @@ impl SideOverlayNodes {
         );
         ctx.window.set_pointer_transparent(pct_text, true);
 
-        let frac_style = ctx
-            .theme
-            .text_style(TextRole::ControlLabel, p.accent.with_opacity(0.88))
-            .tabular()
-            .with_align(TextAlign::Center)
-            .with_wrap(TextWrap::NoWrap);
-        let frac_text = ctx.mount_text_styled(
-            root,
-            SmolStr::new_static(""),
-            frac_style,
-            LayoutStyle::default().width_percent(1.0).height(px(18.0)),
-        );
-        ctx.window.set_pointer_transparent(frac_text, true);
-
         Self {
             root,
-            top_spacer,
             pct_text,
-            frac_text,
             last_pct: None,
-            last_frac: None,
             last_snapped: None,
             last_compact: Some(false),
         }
     }
 
-    fn sync(
-        &mut self,
-        ctx: &mut UiContext<'_>,
-        pct: u8,
-        frac_label: &'static str,
-        snapped: bool,
-        size: LogicalSize,
-    ) {
+    fn sync(&mut self, ctx: &mut UiContext<'_>, pct: u8, snapped: bool, size: LogicalSize) {
         let p = ctx.theme.palette;
         let compact = size.width.value() < COMPACT_MIN_WIDTH_PX
             || size.height.value() < COMPACT_MIN_HEIGHT_PX;
@@ -468,24 +415,18 @@ impl SideOverlayNodes {
 
         if self.last_compact != Some(compact) {
             self.last_compact = Some(compact);
-            let (spacer_layout, pct_layout, frac_layout, role) = if compact {
+            let (pct_layout, role) = if compact {
                 (
-                    LayoutStyle::default().display_none(),
                     LayoutStyle::default().width_percent(1.0).height(px(24.0)),
-                    LayoutStyle::default().display_none(),
                     TextRole::DisplayKpi,
                 )
             } else {
                 (
-                    LayoutStyle::default().height(px(18.0)),
                     LayoutStyle::default().width_percent(1.0).height(px(38.0)),
-                    LayoutStyle::default().width_percent(1.0).height(px(18.0)),
                     TextRole::DisplayStage,
                 )
             };
-            let _ = ctx.window.set_layout_style(self.top_spacer, spacer_layout);
             let _ = ctx.window.set_layout_style(self.pct_text, pct_layout);
-            let _ = ctx.window.set_layout_style(self.frac_text, frac_layout);
             let style = ctx
                 .theme
                 .text_style(role, pct_color)
@@ -502,14 +443,6 @@ impl SideOverlayNodes {
             self.last_snapped = Some(snapped);
             ctx.set_visual_style(self.root, side_overlay_visual(ctx, snapped));
             ctx.window.set_text_color(self.pct_text, pct_color);
-            ctx.window
-                .set_text_color(self.frac_text, p.accent.with_opacity(0.88));
-        }
-
-        if self.last_frac != Some(frac_label) {
-            self.last_frac = Some(frac_label);
-            ctx.window
-                .set_text_paint_only(self.frac_text, SmolStr::new_static(frac_label));
         }
     }
 
@@ -533,17 +466,6 @@ impl SideOverlayNodes {
             );
             content.version = content.version.wrapping_add(1);
             ctx.window.set_text_content(self.pct_text, content);
-        }
-        if let Some(mut content) = ctx.window.text_content(self.frac_text).cloned() {
-            content.style_override = Some(
-                ctx.theme
-                    .text_style(TextRole::ControlLabel, p.accent.with_opacity(0.88))
-                    .tabular()
-                    .with_align(TextAlign::Center)
-                    .with_wrap(TextWrap::NoWrap),
-            );
-            content.version = content.version.wrapping_add(1);
-            ctx.window.set_text_content(self.frac_text, content);
         }
     }
 }
@@ -795,14 +717,8 @@ impl SashResizeOverlay {
     ) {
         let (head_pct, tail_pct) = ratio_percentages(outcome.ratio);
         let snapped = outcome.snapped_stop.is_some();
-        let (head_frac, tail_frac) = match outcome.snapped_stop {
-            Some(stop) => (stop.head_fraction_label(), stop.tail_fraction_label()),
-            None => ("", ""),
-        };
-        self.head
-            .sync(ctx, head_pct, head_frac, snapped, side_sizes.0);
-        self.tail
-            .sync(ctx, tail_pct, tail_frac, snapped, side_sizes.1);
+        self.head.sync(ctx, head_pct, snapped, side_sizes.0);
+        self.tail.sync(ctx, tail_pct, snapped, side_sizes.1);
         self.hint.sync(ctx, lang, outcome.snap_enabled);
     }
 
@@ -928,13 +844,9 @@ impl SashResizeOverlay {
     pub const fn nodes(&self) -> SashResizeOverlayNodes {
         SashResizeOverlayNodes {
             head_root: self.head.root,
-            head_top_spacer: self.head.top_spacer,
             head_pct_text: self.head.pct_text,
-            head_frac_text: self.head.frac_text,
             tail_root: self.tail.root,
-            tail_top_spacer: self.tail.top_spacer,
             tail_pct_text: self.tail.pct_text,
-            tail_frac_text: self.tail.frac_text,
             hint_wrapper: self.hint.wrapper,
             hint_pill: self.hint.pill,
             hint_kbd: self.hint.kbd.node(),

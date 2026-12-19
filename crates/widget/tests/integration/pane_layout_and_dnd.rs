@@ -33,8 +33,8 @@ use widget::{
     },
     pane::{
         sash_resize::{
-            OverlayPhase, PCT_LABELS, SASH_MIN_STOP_GAP_RATIO, SASH_SNAP_ENTER_PX,
-            SASH_SNAP_EXIT_PX, SashDragSession, SashSnapStop, percentage_label, ratio_percentages,
+            OverlayPhase, PCT_LABELS, SASH_SNAP_ENTER_PX, SASH_SNAP_EXIT_PX, SashDragSession,
+            SashSnapStop, percentage_label, ratio_percentages,
         },
         tree::{DockZone, SplitPlacement},
         workspace::{SASH_THICKNESS_PX, StageEnv, WorkspaceManager},
@@ -1535,19 +1535,37 @@ fn split_ratio_bps_and_percentages_and_thresholds_and_session() {
     };
 
     let wide = make_session(1004.0, 500.0, 5000, (100.0, 100.0), false);
+    for &stop in &SashSnapStop::ALL {
+        assert_eq!(
+            wide.effective_snap_thresholds(stop),
+            (SASH_SNAP_ENTER_PX, SASH_SNAP_EXIT_PX)
+        );
+    }
+
+    let medium = make_session(404.0, 500.0, 5000, (40.0, 40.0), false);
     assert_eq!(
-        wide.effective_snap_thresholds(),
+        medium.effective_snap_thresholds(SashSnapStop::Half),
         (SASH_SNAP_ENTER_PX, SASH_SNAP_EXIT_PX)
     );
+    let (enter_m, exit_m) = medium.effective_snap_thresholds(SashSnapStop::OneFourth);
+    assert!((enter_m - (400.0 * 0.0833 * 0.35)).abs() < 1e-4);
+    assert!((exit_m - (400.0 * 0.0833 * 0.48)).abs() < 1e-4);
+    assert!(enter_m < SASH_SNAP_ENTER_PX && exit_m < SASH_SNAP_EXIT_PX);
 
     let narrow = make_session(104.0, 500.0, 5000, (10.0, 10.0), false);
-    let (enter_n, exit_n) = narrow.effective_snap_thresholds();
-    assert!((enter_n - 1.75).abs() < 1e-4);
-    assert!((exit_n - 2.4).abs() < 1e-4);
-    assert!(enter_n <= exit_n && exit_n < 5.0 * 0.5);
+    let (enter_n, exit_n) = narrow.effective_snap_thresholds(SashSnapStop::OneFourth);
+    assert!((enter_n - (100.0 * 0.0833 * 0.35)).abs() < 1e-4);
+    assert!((exit_n - (100.0 * 0.0833 * 0.48)).abs() < 1e-4);
+    assert!(enter_n <= exit_n && exit_n < 8.33 * 0.5);
+    let (enter_nh, exit_nh) = narrow.effective_snap_thresholds(SashSnapStop::Half);
+    assert!((enter_nh - (100.0 * 0.1667 * 0.35)).abs() < 1e-4);
+    assert!((exit_nh - (100.0 * 0.1667 * 0.48)).abs() < 1e-4);
+    assert!(exit_nh > exit_n && exit_nh < 16.67 * 0.5);
 
     let zero = make_session(0.0, 0.0, 5000, (10.0, 10.0), true);
-    assert_eq!(zero.effective_snap_thresholds(), (0.0, 0.0));
+    for &stop in &SashSnapStop::ALL {
+        assert_eq!(zero.effective_snap_thresholds(stop), (0.0, 0.0));
+    }
     assert_eq!(zero.snapped_stop, None);
 
     let matched = make_session(1004.0, 500.0, 3338, (100.0, 100.0), true);
@@ -1558,25 +1576,25 @@ fn split_ratio_bps_and_percentages_and_thresholds_and_session() {
     assert_eq!(free_init.snapped_stop, None);
 
     let mut session = make_session(1004.0, 500.0, 5000, (300.0, 300.0), false);
-    let out_free = session.solve(LogicalPoint::new(px(509.0), px(250.0)), false);
+    let out_free = session.solve(LogicalPoint::new(px(516.0), px(250.0)), false);
     assert_eq!(out_free.snapped_stop, None);
-    assert_eq!(out_free.ratio.bps(), 5070);
+    assert_eq!(out_free.ratio.bps(), 5140);
 
     let out_snap_half = session.resolve_for_modifiers(true);
     assert_eq!(out_snap_half.snapped_stop, Some(SashSnapStop::Half));
     assert_eq!(out_snap_half.ratio, SashSnapStop::Half.ratio());
 
-    let out_hold = session.solve(LogicalPoint::new(px(513.0), px(250.0)), true);
+    let out_hold = session.solve(LogicalPoint::new(px(530.0), px(250.0)), true);
     assert_eq!(out_hold.snapped_stop, Some(SashSnapStop::Half));
-    let out_exit = session.solve(LogicalPoint::new(px(515.0), px(250.0)), true);
+    let out_exit = session.solve(LogicalPoint::new(px(531.0), px(250.0)), true);
     assert_eq!(out_exit.snapped_stop, None);
-    assert_eq!(out_exit.ratio.bps(), 5130);
+    assert_eq!(out_exit.ratio.bps(), 5290);
 
-    let out_skip_min = session.solve(LogicalPoint::new(px(202.0), px(250.0)), true);
+    let out_skip_min = session.solve(LogicalPoint::new(px(252.0), px(250.0)), true);
     assert_eq!(out_skip_min.snapped_stop, None);
     assert_eq!(out_skip_min.ratio.bps(), 3000);
 
-    let out_reach_third = session.solve(LogicalPoint::new(px(338.3), px(250.0)), true);
+    let out_reach_third = session.solve(LogicalPoint::new(px(345.3), px(250.0)), true);
     assert_eq!(out_reach_third.snapped_stop, Some(SashSnapStop::OneThird));
     let out_unsnap = session.resolve_for_modifiers(false);
     assert_eq!(out_unsnap.snapped_stop, None);
@@ -1612,12 +1630,12 @@ proptest! {
         deltas in prop::collection::vec(-1.0f32..=1.0f32, 4..16),
         snap_enabled in any::<bool>(),
     ) {
-        prop_assert_eq!(SashSnapStop::ALL.len(), 7);
-        for i in 0..7 {
+        prop_assert_eq!(SashSnapStop::ALL.len(), 5);
+        for i in 0..5 {
             let a = SashSnapStop::ALL[i];
-            let b = SashSnapStop::ALL[6 - i];
+            let b = SashSnapStop::ALL[4 - i];
             prop_assert_eq!(a.ratio().bps() + b.ratio().bps(), 10000);
-            prop_assert_eq!(a.head_fraction_label(), b.tail_fraction_label());
+            prop_assert_eq!(a.min_neighbor_gap_ratio(), b.min_neighbor_gap_ratio());
         }
 
         let (h, t) = ratio_percentages(SplitRatio::from_bps_clamped(bps));
@@ -1642,10 +1660,18 @@ proptest! {
         let max_r = (1.0 - tail_min / extent).clamp(0.52, 0.95);
         let min_bps = SplitRatio::clamped(min_r).bps();
         let max_bps = SplitRatio::clamped(max_r).bps();
-        let min_gap_px = extent * SASH_MIN_STOP_GAP_RATIO;
-        let (enter_px, exit_px) = session.effective_snap_thresholds();
-        prop_assert!(enter_px <= exit_px);
-        prop_assert!(exit_px < min_gap_px * 0.5);
+        for &stop in &SashSnapStop::ALL {
+            let gap_px = extent * stop.min_neighbor_gap_ratio();
+            let (enter_px, exit_px) = session.effective_snap_thresholds(stop);
+            prop_assert!(enter_px <= exit_px);
+            prop_assert!(exit_px < gap_px * 0.5);
+        }
+        for pair in SashSnapStop::ALL.windows(2) {
+            let (_, exit_a) = session.effective_snap_thresholds(pair[0]);
+            let (_, exit_b) = session.effective_snap_thresholds(pair[1]);
+            let pair_gap_px = (pair[1].ratio().get() - pair[0].ratio().get()) * extent;
+            prop_assert!(exit_a + exit_b < pair_gap_px);
+        }
 
         for d in deltas {
             let pos = LogicalPoint::new(px(start.x.value() + d * extent), px(200.0));
@@ -1660,6 +1686,7 @@ proptest! {
             } else if let Some(stop) = outcome.snapped_stop {
                 prop_assert!(stop.ratio().bps() >= min_bps && stop.ratio().bps() <= max_bps);
                 prop_assert_eq!(outcome.ratio, stop.ratio());
+                let (enter_px, exit_px) = session.effective_snap_thresholds(stop);
                 let dist = (raw_clamped.get() - stop.ratio().get()).abs() * extent;
                 if prev_snapped == Some(stop) {
                     prop_assert!(dist <= exit_px + 1e-3);
@@ -1671,6 +1698,7 @@ proptest! {
                 for &stop in &SashSnapStop::ALL {
                     let sb = stop.ratio().bps();
                     if sb >= min_bps && sb <= max_bps {
+                        let (enter_px, _) = session.effective_snap_thresholds(stop);
                         let dist = (raw_clamped.get() - stop.ratio().get()).abs() * extent;
                         prop_assert!(dist > enter_px - 1e-3);
                     }
@@ -1681,7 +1709,7 @@ proptest! {
 }
 
 #[test]
-fn sash_snap_all_seven_stops_both_orientations_and_visual_states() {
+fn sash_snap_all_five_stops_both_orientations_and_visual_states() {
     let mut fx = SashTestFixture::new(
         LogicalSize::new(px(1200.0), px(800.0)),
         ScaleFactor::ONE,
@@ -1715,6 +1743,14 @@ fn sash_snap_all_seven_stops_both_orientations_and_visual_states() {
         fx.pump_idle();
         assert_eq!(fx.window().parent(nodes.head_root), Some(head_slot));
         assert_eq!(fx.window().parent(nodes.tail_root), Some(tail_slot));
+        assert_eq!(
+            fx.window().children(nodes.head_root),
+            &[nodes.head_pct_text]
+        );
+        assert_eq!(
+            fx.window().children(nodes.tail_root),
+            &[nodes.tail_pct_text]
+        );
 
         let mut snapped_offset_y = None;
         for &stop in &SashSnapStop::ALL {
@@ -1749,14 +1785,6 @@ fn sash_snap_all_seven_stops_both_orientations_and_visual_states() {
                 w.text(nodes.tail_pct_text),
                 Some(PCT_LABELS[exp_t as usize])
             );
-            assert_eq!(
-                w.text(nodes.head_frac_text),
-                Some(stop.head_fraction_label())
-            );
-            assert_eq!(
-                w.text(nodes.tail_frac_text),
-                Some(stop.tail_fraction_label())
-            );
             let head_vis = w.visual_style(nodes.head_root).expect("hvis");
             assert_eq!(head_vis.border.color, p.accent.with_opacity(0.82));
             assert_eq!(head_vis.border.width, px(1.5));
@@ -1770,12 +1798,6 @@ fn sash_snap_all_seven_stops_both_orientations_and_visual_states() {
                     .and_then(|c| c.style_override.as_ref())
                     .map(|s| s.color),
                 Some(p.accent)
-            );
-            assert_eq!(
-                w.text_content(nodes.head_frac_text)
-                    .and_then(|c| c.style_override.as_ref())
-                    .map(|s| s.color),
-                Some(p.accent.with_opacity(0.88))
             );
             if stop == SashSnapStop::Half {
                 let slot_cy = w
@@ -1792,6 +1814,7 @@ fn sash_snap_all_seven_stops_both_orientations_and_visual_states() {
                     .center()
                     .y
                     .value();
+                assert!((pct_cy - slot_cy).abs() <= 0.5);
                 snapped_offset_y = Some(pct_cy - slot_cy);
             }
         }
@@ -1810,8 +1833,6 @@ fn sash_snap_all_seven_stops_both_orientations_and_visual_states() {
         let snap = fx.manager.stage().sash_resize_state(fx.window());
         assert_eq!(snap.snapped_stop, None);
         let w = fx.window();
-        assert_eq!(w.text(nodes.head_frac_text), Some(""));
-        assert_eq!(w.text(nodes.tail_frac_text), Some(""));
         let unsnapped_vis = w.visual_style(nodes.head_root).expect("uvis");
         assert_eq!(unsnapped_vis.border.color, p.accent_border);
         assert_eq!(unsnapped_vis.border.width, px(1.0));
@@ -1839,6 +1860,7 @@ fn sash_snap_all_seven_stops_both_orientations_and_visual_states() {
             .center()
             .y
             .value();
+        assert!((unsnapped_center_y - unsnapped_slot_cy).abs() <= 0.5);
         let half_offset_y = snapped_offset_y.expect("half offset y");
         assert!((half_offset_y - (unsnapped_center_y - unsnapped_slot_cy)).abs() <= 0.5);
 
@@ -1967,7 +1989,7 @@ fn sash_resize_shift_snap_stationary_toggle_and_bottom_hint_hud() {
         Some("Hold to snap ratios")
     );
 
-    let near_half = LogicalPoint::new(px(start.x.value() + 6.0), start.y);
+    let near_half = LogicalPoint::new(px(start.x.value() + 14.0), start.y);
     fx.pointer_move(near_half, Modifiers::empty());
     fx.pump_idle();
     assert_eq!(fx.headless.focused_node(fx.win), None);
@@ -2331,6 +2353,7 @@ fn sash_resize_compact_typography_fallback_in_narrow_pane() {
     let nodes = fx.manager.stage().sash_resize_overlay_nodes();
     let start = fx.sash_center(split_id);
 
+    let (head_slot, _, _) = fx.split_slots(split_id);
     fx.pointer_down(start, Modifiers::SHIFT);
     fx.pump_idle();
     let wide_snap = fx.manager.stage().sash_resize_state(fx.window());
@@ -2342,12 +2365,23 @@ fn sash_resize_compact_typography_fallback_in_narrow_pane() {
             .map(|s| s.font_size),
         Some(px(32.0))
     );
-    assert!(
-        !fx.window()
-            .layout_style(nodes.head_frac_text)
-            .expect("fl")
-            .is_display_none()
-    );
+    let wide_slot_cy = fx
+        .window()
+        .node_geometry(head_slot)
+        .expect("slot")
+        .world_rect
+        .center()
+        .y
+        .value();
+    let wide_pct_cy = fx
+        .window()
+        .node_geometry(nodes.head_pct_text)
+        .expect("pct")
+        .world_rect
+        .center()
+        .y
+        .value();
+    assert!((wide_pct_cy - wide_slot_cy).abs() <= 0.5);
 
     let narrow_pt = LogicalPoint::new(px(80.0), start.y);
     fx.pointer_move(narrow_pt, Modifiers::empty());
@@ -2367,16 +2401,21 @@ fn sash_resize_compact_typography_fallback_in_narrow_pane() {
                 .font_size
         )
     );
-    assert!(
-        w.layout_style(nodes.head_top_spacer)
-            .expect("ts")
-            .is_display_none()
-    );
-    assert!(
-        w.layout_style(nodes.head_frac_text)
-            .expect("ft")
-            .is_display_none()
-    );
+    let narrow_slot_cy = w
+        .node_geometry(head_slot)
+        .expect("slot")
+        .world_rect
+        .center()
+        .y
+        .value();
+    let narrow_pct_cy = w
+        .node_geometry(nodes.head_pct_text)
+        .expect("pct")
+        .world_rect
+        .center()
+        .y
+        .value();
+    assert!((narrow_pct_cy - narrow_slot_cy).abs() <= 0.5);
 
     fx.pointer_up(narrow_pt, Modifiers::empty());
     fx.pump_idle();

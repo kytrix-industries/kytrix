@@ -821,7 +821,7 @@ fn main() {
         (200.0, 200.0),
         true,
     );
-    let snap_sweep_x: [f32; 8] = [288.0, 360.0, 480.0, 720.0, 960.0, 1080.0, 1152.0, 728.0];
+    let snap_sweep_x: [f32; 8] = [360.0, 480.0, 720.0, 740.0, 755.0, 960.0, 1080.0, 732.0];
     suite.measure_batched_us("sash_snap_solve_1000_iters_us", 10, 101, 15.0, || {
         let mut acc = 0u32;
         for iter in 0..1000usize {
